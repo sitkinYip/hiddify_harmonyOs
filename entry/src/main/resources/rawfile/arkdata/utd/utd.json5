@@ -1,0 +1,12 @@
+{
+  "UniformDataTypeDeclarations": [
+    {
+      "TypeId": "com.sitkinyip.hiddify.ovpn",
+      "BelongingToTypes": ["general.text"],
+      "FilenameExtensions": [".ovpn"],
+      "MIMETypes": ["application/x-openvpn-profile"],
+      "Description": "OpenVPN 配置文件",
+      "ReferenceURL": ""
+    }
+  ]
+}

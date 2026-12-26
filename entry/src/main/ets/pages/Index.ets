@@ -1,0 +1,2372 @@
+import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
+import { vibrator } from '@kit.SensorServiceKit';
+import { HdyLog, SessionEvent } from '../components/HdyLog';
+import { uiMaterial } from '@kit.ArkUI';
+import { nodeMaterial, USE_FLAT_PANELS } from '../components/Material';
+import { pasteError, profileText } from '../profiles/ProfilePaste';
+import { BusinessError } from '@kit.BasicServicesKit';
+import core from 'libhiddify.so';
+import { HdyConnectionButton } from '../components/HdyConnectionButton';
+import { HdyNodes, NodesController } from '../components/HdyNodes';
+import { KeepTop } from '../profiles/KeepTop';
+import { HdyLeakTest } from '../components/HdyLeakTest';
+import { HdyConnections } from '../components/HdyConnections';
+import { HdyNodeInfo } from '../components/HdyNodeInfo';
+import { HdyHealth } from '../components/HdyHealth';
+import { activeMember, eligibleDelays, failedPool, FlagInfo, flagFor, InfoReply, rememberFlag, statusDelay } from '../profiles/NodeDiagnostics';
+import { HdyNodeIcon } from '../components/HdyNodeIcon';
+import { nodeLabel } from '../components/NodeRegion';
+import { HdyProfileCard, displaySize } from '../components/HdyProfileCard';
+import { requestNotice } from '../notifications/TunnelNotice';
+import { AppSettings, autoModeLabel, defaultSettings, loadSettings, saveSettings, SubscriptionIdentity,
+  AUTO_MODES, MODE_LABELS, copySettings, hasCustomInterval, defaultCheckInterval, needsTransferConsent,
+  transferBudget, validateSettings, validateChainSelection } from '../settings/SettingsStore';
+import { SettingsPage, parentSection } from '../settings/SettingsPage';
+import { discardRules, ensureRules } from '../settings/RuleFiles';
+import { RuleSet } from '../settings/SettingsStore';
+import { RuleSchedule } from '../settings/RuleSchedule';
+import { NodeSession, NodeView, idleView } from '../profiles/NodeSession';
+import { ProfileDetailsController, HdyProfileDetails } from '../components/HdyProfileDetails';
+import { HdyProtocolForm } from '../components/HdyProtocolForm';
+import { ProtocolDraft } from '../profiles/ProtocolDraft';
+import { HdyImportOptions } from '../components/HdyImportOptions';
+import { actionLabel } from '../components/HdyActions';
+import { CHECK_MS, isDue, isStale } from '../profiles/ProfileSchedule';
+import { consumeIncoming, normalizeProfileLink, pickProfiles, ProfileInput, scanProfile } from '../profiles/ProfileInputs';
+import { displayProfiles, needsRestart, refreshBatch, savedRow, UpdateRow, updateSummary } from '../profiles/ProfileManagement';
+import { importLabel, nodeReport, profileFailure, skippedNodes } from '../profiles/ProfileReport';
+import { AUTO_NODE, bestNode, ProfileAuth, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
+import { ProfileFilter } from '../profiles/ProfileFilter';
+import { VpnController, VpnState } from '../vpn/VpnController';
+
+enum HdyPanel {
+  Add,
+  Profiles,
+  Details,
+  Updates,
+  Nodes,
+  Info,
+  Health,
+  Logs,
+  Quick
+}
+
+enum HdyCoreState {
+  Loading,
+  Ready,
+  Failed
+}
+
+PersistentStorage.persistProp('hdyProfileOrder', 'newest');
+PersistentStorage.persistProp('hdyFlagStyle', 'bubble');
+
+@Entry
+@Component
+struct Index {
+  @StorageProp('hdyTop') private insetTop: number = 0;
+  @StorageProp('hdyBottom') private insetBottom: number = 0;
+  @StorageProp('hdyKeyboard') private keyboard: number = 0;
+  @StorageProp('hdyLeft') private insetLeft: number = 0;
+  @StorageProp('hdyRight') private insetRight: number = 0;
+  @StorageProp('hdyDark') private darkMode: boolean = false;
+
+  @StorageProp('hdyVisible') @Watch('pageVisibility') private visible: boolean = true;
+  @State private config: AppSettings = defaultSettings();
+  @State private section: string = '';
+  @State private quickSection: string = '';
+  @State private nodeView: NodeView = idleView();
+  @State private events: SessionEvent[] = [];
+  private eventId: number = 0;
+  @State private protocols: string[] = [];
+  @State private flags: FlagInfo[] = [];
+  @State private infoIndex: number = -1;
+  private fromList: boolean = false;
+  private lastHop: AppSettings | undefined;
+  @State private switching: number = -2;
+  @State private tab: number = 0;
+  @State private connections: boolean = false;
+  @State private leakTest: boolean = false;
+  @State private networkPage: boolean = false;
+  private nodesController: NodesController = new NodesController();
+  @State private panel: HdyPanel = HdyPanel.Add;
+  @State private sheetVisible: boolean = false;
+  @State private profiles: VpnProfile[] = [];
+  @State private inputText: string = '';
+  @State private inputName: string = '';
+  @State private needsUnlock: boolean = false;
+  @State private unlockPassword: string = '';
+  @State private unlockRefresh: string = '';
+  @State private saving: boolean = false;
+  @State private pasting: boolean = false;
+  private pasteTicket: number = 0;
+  @State private refreshingId: string = '';
+  @State private issue: string = '';
+  @State private versionName: string = '';
+  @State private coreStatus: HdyCoreState = HdyCoreState.Loading;
+  @State private vpnStatus: VpnState = VpnState.Idle;
+  @State private vpnDetail: string = '';
+  @State private upBytes: number = 0;
+  @State private downBytes: number = 0;
+  @State private upLight: number = 0;
+  @State private downLight: number = 0;
+
+  private store?: ProfileStore;
+  private session?: NodeSession;
+  private writing: boolean = false;
+  private attached: boolean = false;
+  private active: boolean = false;
+  private ruleSchedule: RuleSchedule = new RuleSchedule((): void => this.rulesUpdated());
+  @StorageProp('hdyIncoming') @Watch('incoming') private incomingSerial: number = 0;
+  @StorageLink('hdyProfileOrder') private order: string = 'newest';
+  @State private picking: boolean = false;
+  @State private manual: boolean = false;
+  @State private creatingNode: boolean = false;
+  private newNode: ProtocolDraft | undefined;
+  @State private freeExpanded: boolean = false;
+  @State private authRequired: boolean = false;
+  @State private username: string = '';
+  @State private password: string = '';
+  @State private files: ProfileInput[] = [];
+  @State private importRows: UpdateRow[] = [];
+  @State private detailId: string = '';
+  @State private shareFirst: boolean = false;
+  @State private outcomeId: string = '';
+  @State private outcome: number = 0;
+  @State private batchRows: UpdateRow[] = [];
+  @State private batchRunning: boolean = false;
+  private detailsController: ProfileDetailsController = new ProfileDetailsController();
+  private receiving: boolean = false;
+  private pendingInputs: ProfileInput[] = [];
+  private unchanged: string[] = [];
+  private flashTimer: number = -1;
+  private updateTimer: number = -1;
+  private previousTime: number = 0;
+  private readonly nodeSurface: uiMaterial.Material | undefined = nodeMaterial();
+  private controller: VpnController = new VpnController((state: VpnState, detail: string): void => {
+    if (state !== this.vpnStatus || state === VpnState.Connected) {
+      this.record(this.eventMessage(state, detail), state === VpnState.Failed ||
+        (state === VpnState.Connected && !!detail && !detail.includes('正在验证')));
+    }
+    if (state === VpnState.Connected && this.vpnStatus === VpnState.Reloading && !detail) {
+      this.toast('已应用到当前连接');
+    } else if (state !== this.vpnStatus && this.visible && (this.tab === 1 || this.sheetVisible)) {
+      if (state === VpnState.Blocked) {
+        this.toast('连接失败，断网保护已拦截流量');
+      } else if (state === VpnState.Failed || state === VpnState.Unconfirmed) {
+        this.toast(detail || '连接失败，请返回首页重试');
+      }
+    }
+    if (state !== VpnState.Connected || detail.includes('切换')) {
+      this.flags = [];
+      if (detail.includes('切换') && this.panel === HdyPanel.Info && this.sheetVisible) {
+        this.sheetVisible = false;
+      }
+    }
+    this.vpnStatus = state;
+    this.session?.connect(state === VpnState.Connected);
+    this.vpnDetail = detail;
+  }, (up: number, down: number): void => {
+    const now = Date.now();
+    const seconds = this.previousTime > 0 ? Math.max(1, (now - this.previousTime) / 1000) : 2;
+    this.upLight = this.light((up - this.upBytes) / seconds);
+    this.downLight = this.light((down - this.downBytes) / seconds);
+    this.previousTime = up + down === 0 ? 0 : now;
+    this.upBytes = up;
+    this.downBytes = down;
+  });
+
+  private eventMessage(state: VpnState, detail: string): string {
+    if (state === VpnState.Connected) {
+      if (!detail) {
+        return '隧道 HTTPS 验证通过';
+      }
+      if (detail.includes('正在验证')) {
+        return '网络已切换，正在验证连接';
+      }
+      return detail.includes('断开') ? '等待网络恢复' : '隧道未通过连通性检查';
+    }
+    switch (state) {
+      case VpnState.Starting: return '正在启动 VPN';
+      case VpnState.Reloading: return '正在应用连接设置';
+      case VpnState.Blocked: return '断网保护已拦截流量';
+      case VpnState.Unconfirmed: return '无法确认 VPN 保护状态';
+      case VpnState.Stopping: return '正在关闭 VPN';
+      case VpnState.Failed: return 'VPN 连接失败';
+      default: return 'VPN 已断开';
+    }
+  }
+
+  private record(text: string, warning: boolean = false): void {
+    const event: SessionEvent = {
+      id: ++this.eventId, time: new Date().toTimeString().slice(0, 8), message: text, warning: warning
+    };
+    this.events = [event].concat(this.events.slice(0, 149));
+  }
+
+  private feedback(): void {
+    if (this.config.haptics) {
+      try {
+        vibrator.startVibration({ type: 'time', duration: 12 }, { usage: 'touch' }).catch((): void => {});
+      } catch {
+        // Vibration may be disabled or unsupported.
+      }
+    }
+  }
+
+  aboutToAppear(): void {
+    this.active = true;
+    try {
+      this.versionName = bundleManager.getBundleInfoForSelfSync(
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
+    } catch {
+      this.versionName = '';
+    }
+    this.prepare();
+  }
+
+  aboutToDisappear(): void {
+    this.active = false;
+    this.ruleSchedule.stop();
+    clearTimeout(this.updateTimer);
+    clearTimeout(this.flashTimer);
+    this.pendingInputs = [];
+    this.session?.display(false, false);
+    this.session?.cancelOffline();
+    this.controller.detach();
+    this.attached = false;
+    this.clearDraft();
+  }
+
+  onBackPress(): boolean {
+    if (this.sheetVisible && this.panel === HdyPanel.Nodes && this.nodesController.back()) {
+      return true;
+    }
+    if (!this.sheetVisible && this.leakTest) {
+      this.closeTest();
+      return true;
+    }
+    if (!this.sheetVisible && this.connections) {
+      this.connections = false;
+      return true;
+    }
+    if (!this.sheetVisible && this.tab === 1) {
+      if (this.section) {
+        this.section = parentSection(this.section);
+      } else {
+        this.tab = 0;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  private closeTest(): void {
+    if (this.networkPage) {
+      this.networkPage = false;
+    } else {
+      this.leakTest = false;
+    }
+  }
+
+  private light(bytesPerSecond: number): number {
+    return Math.min(1, Math.log10(1 + Math.max(0, bytesPerSecond) / 100) / 3);
+  }
+
+  private async prepare(): Promise<void> {
+    this.coreStatus = HdyCoreState.Loading;
+    this.vpnDetail = '';
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.store = new ProfileStore(context);
+      this.config = await loadSettings(context);
+      this.theme(this.config.theme);
+      this.session = new NodeSession(context, this.store, this.controller, (view: NodeView, selected: string): void => {
+        if (this.active) {
+          if (this.nodeView.testing && !view.testing && view.values.delays.length > 0) {
+            const count = view.values.delays.filter((ms: number): boolean => ms > 0).length;
+            this.record('可用节点 ' + count + ' / ' + view.values.delays.length);
+          }
+          if (view.active >= 0 && this.nodeView.active !== view.active && selected === AUTO_NODE) {
+            this.record('自动选择已更新');
+          }
+          this.nodeView = view;
+          const current = this.profiles[0];
+          if (current && selected && current.selected !== selected) {
+            current.selected = selected;
+            this.profiles = this.profiles.slice();
+          }
+        }
+      }, (message: string): void => this.notifyFailure(message));
+      this.session.connect(this.vpnStatus === VpnState.Connected);
+      if (!this.attached) {
+        await this.controller.attach(context);
+        if (!this.active) {
+          return;
+        }
+        this.attached = true;
+      }
+      await this.reloadProfiles();
+    } catch {
+      this.vpnDetail = '无法加载配置或 VPN 状态，请重试';
+      this.coreStatus = HdyCoreState.Failed;
+      return;
+    }
+    try {
+      this.coreStatus = (await core.check()) === 42 ? HdyCoreState.Ready : HdyCoreState.Failed;
+    } catch {
+      this.coreStatus = HdyCoreState.Failed;
+    }
+    this.record(this.coreStatus === HdyCoreState.Ready ? 'Hiddify Core 自检通过' : '核心自检失败',
+      this.coreStatus === HdyCoreState.Failed);
+    this.incoming();
+    this.scheduleUpdates(1500);
+    if (this.active && this.coreStatus === HdyCoreState.Ready) {
+      this.ruleSchedule.configure(this.inputContext(), this.config, this.visible);
+    }
+  }
+
+  private async reloadProfiles(): Promise<void> {
+    if (this.store) {
+      this.profiles = await this.store.list();
+      this.protocols = [];
+      await this.session?.reset(this.profiles[0]);
+    }
+  }
+
+  private pageVisibility(): void {
+    this.incoming();
+    this.scheduleUpdates(1500);
+    if (this.active && this.coreStatus === HdyCoreState.Ready) {
+      this.ruleSchedule.configure(this.inputContext(), this.config, this.visible);
+    }
+    this.session?.display(this.visible, this.sheetVisible && this.panel === HdyPanel.Nodes);
+  }
+
+  private theme(name: string): void {
+    try {
+      const mode = name === 'light' ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
+        (name === 'dark' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK :
+          ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+      this.getUIContext().getHostContext()?.getApplicationContext().setColorMode(mode);
+    } catch {
+      this.notifyFailure('无法应用外观设置');
+    }
+  }
+
+  private async saveAutoMode(context: common.Context, value: AppSettings, identity?: SubscriptionIdentity,
+    rebuild: boolean = false): Promise<void> {
+    const profile = this.profiles[0];
+    const store = this.store;
+    if (!store || !profile) {
+      throw new Error('当前配置已变更，请重新打开设置');
+    }
+    const session = this.controller.settingsSession();
+    await this.session?.cancelOffline();
+    const previous = profile.selected;
+    if (previous !== AUTO_NODE) {
+      await store.select(profile.id, AUTO_NODE, previous);
+    }
+    try {
+      await saveSettings(context, value, identity);
+    } catch (reason) {
+      // Profile and settings live in different databases. Only undo our own selection.
+      if (previous !== AUTO_NODE) {
+        try {
+          await store.select(profile.id, previous, AUTO_NODE);
+        } catch {
+          await this.reloadProfiles();
+          throw new Error('策略未保存，请重新确认所选节点');
+        }
+      }
+      throw reason as Error;
+    }
+    profile.selected = AUTO_NODE;
+    this.profiles = this.profiles.slice();
+    if (this.active && session && this.controller.settingsSession() === session) {
+      this.record('自动选择策略已更改，正在重新连接');
+      this.controller.restart(session, rebuild);
+    }
+  }
+
+  private rulesUpdated(): void {
+    if (this.active && this.vpnStatus !== VpnState.Blocked && this.vpnStatus !== VpnState.Unconfirmed) {
+      this.controller.reload();
+    }
+  }
+
+  private networkOptions(value: AppSettings): string {
+    const exclude = ['theme', 'haptics', 'quickItems', 'userAgent', 'ruleUpdateHours', 'intervalCustom',
+      'killSwitchHold', 'killSwitchInQuickSettings'];
+    const names = Object.keys(value).filter((key: string) => !exclude.includes(key)).sort();
+    const fields = value as Object as Record<string, Object>;
+    return JSON.stringify(names.map((key: string) => key + '=' + JSON.stringify(fields[key])));
+  }
+
+  private confirmRebuild(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      this.getUIContext().showAlertDialog({
+        title: '重建系统 VPN？',
+        message: '更改应用范围或 MTU 需要重建网卡。期间断网保护会短暂失效，流量可能直连。',
+        primaryButton: { value: '取消', action: (): void => resolve(false) },
+        secondaryButton: { value: '重建', action: (): void => resolve(true) },
+        cancel: (): void => resolve(false)
+      });
+    });
+  }
+
+  private async persistSettings(value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> {
+    if (this.writing) {
+      this.notifyFailure('正在保存设置，请稍后重试');
+      return false;
+    }
+    const sessionId = this.controller.settingsSession();
+    const rebuild = value.mtu !== this.config.mtu || value.appMode !== this.config.appMode ||
+      (value.appMode !== 'all' && JSON.stringify(value.apps) !== JSON.stringify(this.config.apps));
+    const changed = this.networkOptions(this.config) !== this.networkOptions(value);
+    // Hot reload applies to new flows. Replace the engine without releasing
+    // the TUN when tightening protection so old direct sockets cannot linger.
+    const tighten = !!value.killSwitch && (!this.config.killSwitch ||
+      (!!this.config.killSwitchCustomRouting && !value.killSwitchCustomRouting));
+    if (changed && (this.switching !== -2 || this.saving || this.vpnStatus === VpnState.Starting ||
+      this.vpnStatus === VpnState.Unconfirmed || (rebuild && this.vpnStatus === VpnState.Reloading))) {
+      this.notifyFailure('请等待当前操作完成');
+      return false;
+    }
+    const changeMode = this.profiles.length > 0 && ((this.config.autoMode ?? 'lowest') !== (value.autoMode ?? 'lowest') ||
+      (value.autoMode === 'spread' && (this.config.balancerStrategy ?? '') !== (value.balancerStrategy ?? '')));
+    if (changeMode) {
+      if (!this.canChange()) {
+        return false;
+      }
+      if (value.chainStatus === 'extra_security' && (value.chainMode ?? 'profile') !== 'profile') {
+        this.notifyFailure('服务商作为出口时需要手动选择主节点，请先更改链式代理');
+        return false;
+      }
+      this.saving = true;
+    }
+    this.writing = true;
+    try {
+      if (rebuild && sessionId && (this.config.killSwitch || value.killSwitch) && !await this.confirmRebuild()) {
+        return false;
+      }
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      if (value.notify && !this.config.notify && !await requestNotice(context)) {
+        this.notifyFailure('请在系统设置中允许 Hiddify 发送通知');
+        return false;
+      }
+      await ensureRules(context, value);
+      const expired = (this.config.ruleSets ?? []).filter((item: RuleSet): boolean =>
+        !value.ruleSets?.some((next: RuleSet): boolean => next.file === item.file));
+      if (changeMode) {
+        await this.saveAutoMode(context, value, identity, rebuild);
+      } else {
+        await saveSettings(context, value, identity);
+      }
+      if (value.theme !== this.config.theme) {
+        this.theme(value.theme);
+      }
+      const switchedOn = !this.config.haptics && value.haptics;
+      this.config = value;
+      if (this.active && sessionId && changed && !changeMode && this.controller.settingsSession() === sessionId) {
+        if (this.vpnStatus === VpnState.Blocked && !value.killSwitch) {
+          await this.controller.disconnect();
+        } else if (rebuild) {
+          this.controller.restart(sessionId, true);
+        } else {
+          this.controller.reload(tighten);
+        }
+      }
+      this.ruleSchedule.configure(context, value, this.active && this.visible && this.coreStatus === HdyCoreState.Ready);
+      try {
+        await this.session?.settingsChanged(value);
+      } catch {
+        this.notifyFailure('设置已保存，测速结果将在下次打开时重置');
+      }
+      await discardRules(context, expired);
+      if (switchedOn) {
+        this.feedback();
+      }
+      return true;
+    } catch (reason) {
+      this.notifyFailure((reason as Error).message || '无法保存设置');
+      return false;
+    } finally {
+      this.writing = false;
+      if (changeMode) {
+        this.saving = false;
+        this.session?.display(this.visible, this.sheetVisible && this.panel === HdyPanel.Nodes);
+      }
+    }
+  }
+
+  private async nodeAction(op: string, index: number): Promise<void> {
+    if (this.switching !== -2 || this.saving || !this.session || !this.profiles.length) {
+      return;
+    }
+    if (this.vpnStatus === VpnState.Starting || this.vpnStatus === VpnState.Stopping ||
+      this.vpnStatus === VpnState.Reloading || this.vpnStatus === VpnState.Unconfirmed) {
+      this.notifyFailure('请等待 VPN 状态更新');
+      return;
+    }
+    if (op === 'select') {
+      const current = this.profiles[0];
+      if (current.selected === (index === -1 ? AUTO_NODE : current.nodes[index])) {
+        this.sheetVisible = false;
+        return;
+      }
+      this.switching = index;
+    }
+    this.issue = '';
+    try {
+      this.feedback();
+      await this.session.run(op, index, this.config);
+      if (op === 'select') {
+        this.record(index === -1 ? '启用自动选择' : '已手动选择节点');
+      } else {
+        this.record(op === 'wake' ? '已请求唤醒节点' :
+          (op === 'test' ? '开始测试延迟' : (op === 'speed' ? '开始测试带宽' : '已取消测速')));
+      }
+      if (op === 'select' && this.panel === HdyPanel.Nodes) {
+        this.sheetVisible = false;
+      }
+    } catch (reason) {
+      this.record(op === 'select' ? '节点切换未完成' : '测速未完成', true);
+      this.notifyFailure((reason as Error).message || '节点操作失败');
+    } finally {
+      this.switching = -2;
+    }
+  }
+
+  private activeLabel(): string {
+    const current = this.profiles[0];
+    if (current.selected !== AUTO_NODE) {
+      return current.selected;
+    }
+    if (this.vpnStatus !== VpnState.Connected) {
+      return '';
+    }
+    const index = this.nodeView.distributed ? (this.nodeView.recent ?? -1) : this.nodeView.active;
+    return current.nodes[index] ?? '';
+  }
+
+  private member(): number {
+    const profile = this.profiles[0];
+    return profile ? activeMember(profile.selected, profile.nodes, AUTO_NODE, this.nodeView.active,
+      !!this.nodeView.distributed, this.nodeView.recent ?? -1) : -1;
+  }
+
+  private showInfo(index: number): void {
+    if (!this.profiles.length || this.saving || this.switching !== -2) {
+      return;
+    }
+    this.fromList = this.sheetVisible && this.panel === HdyPanel.Nodes;
+    this.infoIndex = index;
+    this.showPanel(HdyPanel.Info);
+  }
+
+  private async inspect(op: string, index: number, sites: string[] = []): Promise<InfoReply> {
+    const profile = this.profiles[0];
+    const session = this.controller.connectedSession();
+    const stale: InfoReply = { code: 14 };
+    if (!this.store || !profile || index < -1 || index >= profile.nodes.length) {
+      return stale;
+    }
+    try {
+      let raw: string;
+      if (this.vpnStatus === VpnState.Connected) {
+        raw = await this.controller.diagnostics(JSON.stringify({ op: op, index: index, sites: sites }));
+      } else if (op === 'metadata' && index >= 0) {
+        const current = await this.store.active();
+        if (current.id !== profile.id || current.nodes[index] !== profile.nodes[index]) {
+          return stale;
+        }
+        const task: Promise<string> = core.command(JSON.stringify({ op: 'metadata', content: current.content,
+          index: index, hidden: !!current.protectedConfig }));
+        raw = await task;
+      } else {
+        return { code: 19 };
+      }
+      if (session !== this.controller.connectedSession() || this.profiles[0]?.id !== profile.id ||
+        this.profiles[0]?.updatedAt !== profile.updatedAt) {
+        return stale;
+      }
+      const reply = JSON.parse(raw) as InfoReply;
+      if (reply.code === 0 && reply.meta && (!reply.meta.running || op === 'locate' || op === 'services')) {
+        this.flags = rememberFlag(this.flags, reply.meta, profile.nodes.length);
+      }
+      return reply;
+    } catch {
+      return { code: 20 };
+    }
+  }
+
+  private activeName(): string {
+    const label = this.activeLabel();
+    return label ? nodeLabel(label) : '自动选择 · ' + autoModeLabel(this.config);
+  }
+
+  private chooseGoal(mode: string): void {
+    if (!AUTO_MODES.includes(mode) || !this.profiles.length || !this.canChange()) {
+      return;
+    }
+    if (this.config.chainStatus === 'extra_security' && (this.config.chainMode ?? 'profile') !== 'profile') {
+      this.notifyFailure('服务商作为出口时需要手动选择主节点');
+      return;
+    }
+    if ((this.config.autoMode ?? 'lowest') === mode) {
+      if (this.profiles[0].selected !== AUTO_NODE) {
+        this.nodeAction('select', -1);
+      }
+      return;
+    }
+    const next = copySettings(this.config);
+    if (!hasCustomInterval(this.config)) {
+      next.intervalSec = defaultCheckInterval(mode);
+    }
+    next.autoMode = mode;
+    if (mode !== 'spread') {
+      next.balancerStrategy = '';
+    }
+    const warning = validateSettings(next, this.inputContext().applicationInfo.name);
+    if (warning) {
+      this.notifyFailure(warning);
+      return;
+    }
+    if (needsTransferConsent(this.config, next)) {
+      this.getUIContext().showAlertDialog({
+        title: '启用自动传输测速？',
+        message: '连接时及之后每 ' + next.intervalSec + ' 秒测速，每轮最多 ' + displaySize(transferBudget(next)) +
+          '，另有协议开销。可能消耗移动数据。',
+        primaryButton: { value: '取消', action: (): void => {} },
+        secondaryButton: { value: '启用', action: (): void => { this.persistSettings(next); } }
+      });
+    } else {
+      this.persistSettings(next);
+    }
+  }
+
+  private openSetting(section: string): void {
+    this.sheetVisible = false;
+    this.section = section;
+    this.tab = 1;
+  }
+
+  private changeHop(edit: boolean): void {
+    if (edit) {
+      this.openSetting('chain');
+      return;
+    }
+    const next = copySettings(this.config);
+    if (!next.chainStatus || next.chainStatus === 'off') {
+      const last = this.lastHop;
+      if (!last || last.chainMode !== 'profile') {
+        this.openSetting('chain');
+        return;
+      }
+      const extra = this.profiles.find((item: VpnProfile) => item.id === last.chainProfileId);
+      next.chainStatus = last.chainStatus;
+      next.chainNode = last.chainNode;
+      next.chainProfileId = last.chainProfileId;
+      if (validateChainSelection(next, this.profiles[0].id, this.profiles[0].selected, extra?.nodes ?? [])) {
+        this.openSetting('chain');
+        return;
+      }
+      this.persistSettings(next);
+      return;
+    }
+    const previous = this.config;
+    next.chainStatus = 'off';
+    next.chainMode = 'profile';
+    next.chainConsent = '';
+    next.chainNode = '';
+    next.chainProfileId = '';
+    next.psiphonRegion = '';
+    this.getUIContext().showAlertDialog({
+      title: '关闭链式代理？',
+      message: '当前连接将只使用主节点。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '关闭', action: (): void => {
+        this.lastHop = previous;
+        this.persistSettings(next);
+      } }
+    });
+  }
+
+  private activeMode(): string {
+    return this.profiles[0].selected === AUTO_NODE && this.activeLabel() ? autoModeLabel(this.config) : '';
+  }
+
+  private activeDescription(): string {
+    const mode = this.activeMode();
+    const prefix = mode && this.nodeView.distributed ? '最近分配，' : '';
+    return '选择节点，' + prefix + this.activeName() + (mode ? '，自动选择，' + mode : '');
+  }
+
+  private async toggleVpn(): Promise<void> {
+    if ((this.saving && this.vpnStatus !== VpnState.Connected) || this.switching !== -2 || this.vpnStatus === VpnState.Stopping) {
+      return;
+    }
+    this.feedback();
+    if (this.vpnStatus === VpnState.Connected || this.vpnStatus === VpnState.Starting ||
+      this.vpnStatus === VpnState.Blocked || this.vpnStatus === VpnState.Reloading ||
+      this.vpnStatus === VpnState.Unconfirmed) {
+      await this.stop();
+      return;
+    }
+    if (this.coreStatus === HdyCoreState.Loading) {
+      return;
+    }
+    if (this.coreStatus === HdyCoreState.Failed) {
+      await this.prepare();
+      return;
+    }
+    if (this.profiles.length === 0) {
+      this.showPanel(HdyPanel.Add);
+      return;
+    }
+    try {
+      this.saving = true;
+      await this.session?.cancelOffline();
+      if (this.active) {
+        await this.controller.connect();
+      }
+    } catch {
+      this.vpnStatus = VpnState.Failed;
+      this.vpnDetail = '无法启动 VPN，请重试';
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  private async stop(): Promise<void> {
+    try {
+      await this.controller.disconnect();
+    } catch {
+      this.saving = false;
+      this.refreshingId = '';
+      this.vpnDetail = '未能断开 VPN，请重试';
+      this.issue = this.vpnDetail;
+    }
+  }
+
+  private clearDraft(): void {
+    this.needsUnlock = false;
+    this.unlockPassword = '';
+    this.unlockRefresh = '';
+    this.manual = false;
+    this.creatingNode = false;
+    this.newNode = undefined;
+    this.authRequired = false;
+    this.username = '';
+    this.password = '';
+    this.files = [];
+    this.importRows = [];
+    this.freeExpanded = false;
+    this.editContent('');
+    this.inputName = '';
+    this.issue = '';
+  }
+
+  private editContent(text: string): void {
+    if (text !== this.inputText) {
+      this.needsUnlock = false;
+      this.unlockPassword = '';
+      this.unlockRefresh = '';
+      this.authRequired = false;
+      this.username = '';
+      this.password = '';
+    }
+    // Typing or closing the sheet supersedes any delayed clipboard response.
+    ++this.pasteTicket;
+    this.pasting = false;
+    this.inputText = text;
+  }
+
+  private showPanel(panel: HdyPanel): void {
+    if (this.saving && !(this.batchRunning && panel === HdyPanel.Profiles)) {
+      return;
+    }
+    this.clearDraft();
+    this.panel = this.profiles.length === 0 && panel !== HdyPanel.Quick &&
+      panel !== HdyPanel.Logs ? HdyPanel.Add : panel;
+    this.quickSection = '';
+    this.sheetVisible = true;
+    this.pageVisibility();
+    if (this.panel === HdyPanel.Nodes && this.store && !this.protocols.length) {
+      const profile = this.profiles[0];
+      this.store.types(profile).then((types: string[]): void => {
+        if (this.profiles[0]?.id === profile.id && this.profiles[0].updatedAt === profile.updatedAt) {
+          this.protocols = types;
+        }
+      }).catch((): void => {});
+    }
+  }
+
+  private async paste(result: PasteButtonOnClickResult): Promise<void> {
+    if (result !== PasteButtonOnClickResult.SUCCESS ||
+      this.pasting || this.saving || !this.sheetVisible || this.panel !== HdyPanel.Add) {
+      return;
+    }
+    const ticket = ++this.pasteTicket;
+    this.pasting = true;
+    this.issue = '';
+    try {
+      // Read only in response to an authorized click. Never poll the clipboard.
+      const task: Promise<string[]> = core.readPaste();
+      const data = await task;
+      if (ticket !== this.pasteTicket || !this.sheetVisible || this.panel !== HdyPanel.Add) {
+        return;
+      }
+      const text = profileText(data);
+      if (text) {
+        this.showManual(text, this.inputName);
+      } else {
+        this.issue = '剪贴板中没有可粘贴的文本或链接';
+      }
+    } catch (err) {
+      if (ticket === this.pasteTicket && this.sheetVisible && this.panel === HdyPanel.Add) {
+        this.issue = pasteError((err as BusinessError).code);
+      }
+    } finally {
+      if (ticket === this.pasteTicket) {
+        this.pasting = false;
+      }
+    }
+  }
+
+  private inputContext(): common.UIAbilityContext {
+    return this.getUIContext().getHostContext() as common.UIAbilityContext;
+  }
+
+  private showManual(text: string = '', name: string = ''): void {
+    this.editContent(text);
+    this.creatingNode = false;
+    this.inputName = name;
+    this.manual = true;
+    this.issue = '';
+  }
+
+  private leaveNodeForm(): void {
+    if (!this.creatingNode) {
+      this.clearDraft();
+      return;
+    }
+    this.getUIContext().getFocusController().clearFocus();
+    this.showManual('', this.inputName);
+  }
+
+  private previewNode(): void {
+    if (!this.newNode) {
+      return;
+    }
+    try {
+      const content = '{"outbounds":[' + this.newNode.render() + ']}';
+      this.getUIContext().getFocusController().clearFocus();
+      this.showManual(content, this.inputName || this.newNode.name);
+    } catch (reason) {
+      this.issue = (reason as Error).message || '请检查节点设置';
+    }
+  }
+
+  private pasteClicked(result: PasteButtonOnClickResult, code: number): void {
+    if (result === PasteButtonOnClickResult.SUCCESS) {
+      this.paste(result);
+    } else {
+      this.issue = code === 2 ? '请收起键盘后重试，或长按输入框粘贴' : '未获得粘贴授权，请长按输入框粘贴';
+    }
+  }
+
+  private async chooseImport(action: string): Promise<void> {
+    if (this.picking || this.pasting || this.saving) {
+      return;
+    }
+    if (action === 'manual') {
+      this.showManual();
+      return;
+    }
+    this.picking = true;
+    this.issue = '';
+    const ticket = this.pasteTicket;
+    try {
+      const context = this.inputContext();
+      const items = action === 'file' ? await pickProfiles(context) : await scanProfile(context, action === 'album');
+      if (this.active && this.sheetVisible && this.panel === HdyPanel.Add && this.pasteTicket === ticket) {
+        this.preview(items);
+      }
+    } catch (reason) {
+      if (this.pasteTicket === ticket) {
+        this.issue = (reason as Error).message || '无法读取配置';
+      }
+    } finally {
+      this.picking = false;
+    }
+  }
+
+  private preview(items: ProfileInput[]): void {
+    if (items.length === 1 && !items[0].error) {
+      this.showManual(items[0].text, items[0].name);
+    } else if (items.length) {
+      this.files = items;
+      this.manual = true;
+      this.issue = '';
+    }
+  }
+
+  // Never replace an open editor or fetch a URL supplied by another application
+  // before the user has seen the import and explicitly pressed Add.
+  private async incoming(): Promise<void> {
+    if (!this.active || !this.visible || this.sheetVisible || this.saving || this.receiving ||
+      this.coreStatus !== HdyCoreState.Ready || !this.incomingSerial) {
+      return;
+    }
+    this.receiving = true;
+    try {
+      const items = await consumeIncoming();
+      if (items.length && this.active) {
+        this.pendingInputs = this.pendingInputs.concat(items);
+      }
+      if (this.active && this.visible && !this.sheetVisible && !this.saving && this.pendingInputs.length) {
+        this.showPanel(HdyPanel.Add);
+        this.preview(this.pendingInputs);
+        this.pendingInputs = [];
+      }
+    } catch (reason) {
+      this.notifyFailure((reason as Error).message || '无法打开配置');
+    } finally {
+      this.receiving = false;
+    }
+  }
+
+  private toast(message: string): void {
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: message.includes('\n') ? 5000 : 2200 });
+    } catch {
+      // The window can be destroyed while a network request is outstanding.
+    }
+  }
+
+  private notifyFailure(detail: string): void {
+    this.toast(detail);
+  }
+
+  private refreshed(id: string): void {
+    const item = this.profiles.find((profile: VpnProfile): boolean => profile.id === id);
+    const message = item ? '订阅已更新，共 ' + nodeReport(item.nodes.length, item.omissions, true) : '订阅已更新';
+    this.record(message, skippedNodes(item?.omissions) > 0);
+    this.toast(message);
+    this.flash(id, false);
+  }
+
+  private flash(id: string, failed: boolean): void {
+    clearTimeout(this.flashTimer);
+    this.outcome = failed ? -1 : 1;
+    this.outcomeId = id;
+    this.flashTimer = setTimeout((): void => {
+      this.outcomeId = '';
+      this.outcome = 0;
+    }, 2000);
+  }
+
+  private canChange(): boolean {
+    if (!this.active) {
+      return false;
+    }
+    if (!this.store || this.saving || this.switching !== -2) {
+      this.notifyFailure(this.switching !== -2 ? '请等待节点切换完成' : '配置正在处理中，请稍后重试');
+      return false;
+    }
+    if (this.vpnStatus === VpnState.Stopping || this.vpnStatus === VpnState.Starting ||
+      this.vpnStatus === VpnState.Reloading || this.vpnStatus === VpnState.Unconfirmed) {
+      this.notifyFailure('请等待 VPN 状态更新');
+      return false;
+    }
+    return true;
+  }
+
+  private async saveKeep(profile: VpnProfile, value: KeepTop): Promise<boolean> {
+    const store = this.store;
+    if (!store) {
+      return false;
+    }
+    const ok = await this.apply((): Promise<void> => store.saveKeep(profile, value), 'keep', profile.id);
+    if (ok) {
+      this.toast('已保存');
+    }
+    return ok;
+  }
+
+  // Commit and validate while the old tunnel still works. Collapse changes to the
+  // active profile and its fixed hop into at most one restart per operation.
+  private async apply(task: () => Promise<void>, kind: string, id: string = ''): Promise<boolean> {
+    if (!this.canChange() || !this.store) {
+      return false;
+    }
+    this.saving = true;
+    this.refreshingId = kind === 'refresh' ? id : '';
+    this.issue = '';
+    this.unchanged = [];
+    const session = this.controller.settingsSession();
+    const before = this.profiles;
+    try {
+      if (kind !== 'pin') {
+        await this.session?.cancelOffline();
+      }
+      if (!this.active) {
+        return false;
+      }
+      await task();
+      if (!this.active) {
+        return false;
+      }
+      const updated = await this.store.list();
+      if (!this.active) {
+        return false;
+      }
+      const chainId = this.config.chainStatus !== 'off' ? this.config.chainProfileId || '' : '';
+      const restart = needsRestart(before, updated, chainId, this.unchanged);
+      if (kind === 'remove' && this.detailId === id) {
+        this.panel = HdyPanel.Profiles;
+      }
+      if (kind === 'remove') {
+        this.batchRows = this.batchRows.filter((row: UpdateRow): boolean => row.id !== id);
+      }
+      this.profiles = updated;
+      if (restart) {
+        this.flags = [];
+        if (this.panel === HdyPanel.Info && this.sheetVisible) {
+          this.sheetVisible = false;
+        }
+      }
+      if (session && this.controller.settingsSession() === session) {
+        if (kind === 'remove' && id === before[0]?.id) {
+          await this.stop();
+        } else if (restart) {
+          this.record('配置已更改，正在重新连接');
+          this.controller.restart(session);
+        }
+      }
+      if (kind !== 'pin') {
+        if (kind !== 'keep') {
+          this.protocols = [];
+        }
+        await this.session?.reset(this.profiles[0]);
+      }
+      if (kind === 'refresh') {
+        this.refreshed(id);
+      } else if (kind === 'edit' || kind === 'remove') {
+        const edited = updated.find((item: VpnProfile): boolean => item.id === id);
+        const changed = edited && before.some((item: VpnProfile): boolean =>
+          item.id === id && item.updatedAt !== edited.updatedAt);
+        this.toast(edited && changed ? '已保存，' + nodeReport(edited.nodes.length, edited.omissions, true) :
+          (kind === 'edit' ? '已保存' : '已删除'));
+        this.backToProfiles();
+      } else if (kind === 'import' || kind === 'select') {
+        this.tab = 0;
+        this.section = '';
+        if (!this.importRows.length) {
+          this.sheetVisible = false;
+          this.clearDraft();
+        }
+      }
+      return true;
+    } catch (err) {
+      if (!this.active) {
+        return false;
+      }
+      const detail = profileFailure((err as Error)?.message, '未能保存配置，请重试');
+      const needsPassword = detail === '请使用服务商提供的解锁密码' ||
+        detail === '解锁失败，请检查密码和应用密钥是否匹配';
+      if (kind === 'refresh') {
+        this.record('订阅更新失败', true);
+        this.notifyFailure('更新失败，' + detail);
+        this.flash(id, true);
+        try {
+          this.profiles = await this.store.list();
+        } catch {
+          // Keep the previous list when storage itself is unavailable.
+        }
+        if (needsPassword && this.active && this.visible) {
+          this.clearDraft();
+          this.panel = HdyPanel.Add;
+          this.manual = true;
+          this.needsUnlock = true;
+          this.unlockRefresh = id;
+          this.sheetVisible = true;
+          this.issue = detail;
+        }
+      } else if (kind === 'import' && this.sheetVisible) {
+        this.issue = this.importRows.length ? '' : detail;
+        if (needsPassword && !this.files.length && !this.importRows.length) {
+          this.needsUnlock = true;
+        }
+        if (detail === '订阅需要用户名和密码' && !this.files.length && !this.importRows.length) {
+          this.authRequired = true;
+        }
+      } else {
+        this.notifyFailure(detail);
+      }
+      this.session?.display(this.visible, this.panel === HdyPanel.Nodes && this.sheetVisible);
+      return false;
+    } finally {
+      this.saving = false;
+      this.refreshingId = '';
+      this.incoming();
+    }
+  }
+
+  private chooseDuplicate(): Promise<number> {
+    return new Promise<number>((resolve: (choice: number) => void): void => {
+      this.getUIContext().showAlertDialog({
+        title: '配置文件已存在',
+        message: this.files.length > 1 ? '本次选择将用于这批文件中的所有重复配置。' :
+          '更新并使用已有配置，还是另存一份副本？',
+        primaryButton: { value: '另存副本', action: (): void => resolve(2) },
+        secondaryButton: { value: '使用已有配置', action: (): void => resolve(1) },
+        cancel: (): void => resolve(0)
+      });
+    });
+  }
+
+  private async importCurrent(): Promise<void> {
+    if (!this.store || this.saving) {
+      return;
+    }
+    const items: ProfileInput[] = this.files.length ? this.files :
+      [{ name: this.inputName.trim(), text: this.inputText.trim() }];
+    const secret = this.needsUnlock && !this.files.length ? this.unlockPassword : '';
+    this.unlockPassword = '';
+    const auth: ProfileAuth | undefined = this.authRequired && !this.files.length ?
+      { username: this.username.trim(), password: this.password } : undefined;
+    const store = this.store;
+    await this.apply(async (): Promise<void> => {
+      let decision = -1;
+      const rows: UpdateRow[] = [];
+      let totalNodes = 0;
+      for (const item of items) {
+        if (!this.active) {
+          return;
+        }
+        const title = importLabel(item.fileName || item.name, rows.length);
+        const rowId = 'import-' + rows.length;
+        try {
+          if (item.error) {
+            throw new Error(item.error);
+          }
+          const input = normalizeProfileLink(item.text.trim());
+          const existing = await store.findSource(input);
+          if (existing && decision === -1) {
+            decision = await this.chooseDuplicate();
+          }
+          if (existing && decision === 0) {
+            throw new Error('已取消重复导入');
+          }
+          if (!this.active) {
+            return;
+          }
+          let result: VpnProfile;
+          if (existing && decision === 1) {
+            const list = await store.list();
+            const match = list.find((value: VpnProfile): boolean => value.id === existing);
+            if (!match) {
+              throw new Error('配置已失效');
+            }
+            result = match.remote ? await store.refresh(existing, this.config.userAgent, auth, secret) : match;
+            if (result.contentChanged === false) {
+              this.unchanged.push(existing);
+            }
+            if (existing !== list[0].id) {
+              await store.select(existing, result.selected);
+            }
+          } else if (secret) {
+            result = await store.importProfile(input, item.name.trim(), this.config.userAgent, !!existing, auth, secret);
+          } else {
+            result = await store.importProfile(input, item.name.trim(), this.config.userAgent, !!existing, auth);
+          }
+          rows.push(savedRow(rowId, title, result, items.length === 1));
+          totalNodes += result.nodes.length;
+        } catch (reason) {
+          rows.push({ id: rowId, name: title, failed: true,
+            result: profileFailure((reason as Error)?.message, '导入失败，请检查配置') });
+        }
+      }
+      if (!this.active) {
+        return;
+      }
+      if (rows.length > 1 && rows.some((row: UpdateRow): boolean => row.failed || !!row.skipped || !!row.filtered)) {
+        // Keep the individual outcomes available without retaining the draft,
+        // file contents, raw links or credentials on the result sheet.
+        this.clearDraft();
+        this.importRows = rows;
+      }
+      if (!totalNodes) {
+        throw new Error(rows[0]?.result || '请选择配置文件');
+      }
+      if (rows.length === 1) {
+        this.toast((decision === 1 ? '已使用已有配置，' : '已添加，') + rows[0].result);
+      } else if (!this.importRows.length) {
+        this.toast('已导入 ' + rows.length + ' 份配置，共 ' + totalNodes + ' 个节点');
+      }
+    }, 'import');
+  }
+
+  private selectProfile(profile: VpnProfile, node: string): void {
+    if (this.profiles[0].id === profile.id && node === profile.selected) {
+      this.sheetVisible = false;
+      return;
+    }
+    this.apply(async (): Promise<void> => {
+      await this.store?.select(profile.id, node);
+    }, 'select');
+  }
+
+  private refreshProfile(id: string): void {
+    this.apply(async (): Promise<void> => {
+      const result = await this.store?.refresh(id, this.config.userAgent);
+      if (result?.contentChanged === false) {
+        this.unchanged.push(id);
+      }
+    }, 'refresh', id);
+  }
+
+  private async retryUnlock(): Promise<void> {
+    const id = this.unlockRefresh;
+    const password = this.unlockPassword;
+    this.unlockPassword = '';
+    if (await this.apply(async (): Promise<void> => {
+      const result = await this.store?.refresh(id, this.config.userAgent, undefined, password);
+      if (result?.contentChanged === false) {
+        this.unchanged.push(id);
+      }
+    }, 'refresh', id)) {
+      this.clearDraft();
+      this.sheetVisible = false;
+    }
+  }
+
+  private unlockSaved(password: string): void {
+    const item = this.detailProfile();
+    this.apply(async (): Promise<void> => {
+      await this.store?.unlock(item.id, password, item.updatedAt);
+    }, 'edit', item.id);
+  }
+
+  private pinProfile(item: VpnProfile): void {
+    this.apply(async (): Promise<void> => {
+      await this.store?.pin(item.id, !item.pinned);
+    }, 'pin');
+  }
+
+  private backToProfiles(): void {
+    if (!this.profiles.length) {
+      this.sheetVisible = false;
+    } else {
+      this.panel = HdyPanel.Profiles;
+    }
+    this.detailId = '';
+  }
+
+  private editProfile(item: VpnProfile, share: boolean): void {
+    this.detailId = item.id;
+    this.shareFirst = share;
+    this.panel = HdyPanel.Details;
+  }
+
+  private detailProfile(): VpnProfile {
+    return this.profiles.find((p: VpnProfile): boolean => p.id === this.detailId) ?? this.profiles[0];
+  }
+
+  private saveDetail(name: string, content: string, hours: number, auth?: ProfileAuth,
+    filter?: ProfileFilter): Promise<boolean> {
+    const profile = this.detailProfile();
+    return this.apply(async (): Promise<void> => {
+      await this.store?.edit(profile.id, name, content, hours, profile.updatedAt, auth, filter);
+    }, 'edit', profile.id);
+  }
+
+  private removeProfile(id: string): void {
+    const live = (this.vpnStatus === VpnState.Connected || this.vpnStatus === VpnState.Blocked) &&
+      this.profiles[0]?.id === id;
+    this.getUIContext().showAlertDialog({
+      title: '删除此配置文件？',
+      message: live ? '删除后将断开当前 VPN。此操作无法撤销。' : '此操作无法撤销。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '删除', fontColor: $r('app.color.ui_error'), action: (): void => {
+        this.apply(async (): Promise<void> => { await this.store?.remove(id); }, 'remove', id);
+      } }
+    });
+  }
+
+  private scheduleUpdates(delay: number = CHECK_MS): void {
+    clearTimeout(this.updateTimer);
+    if (!this.visible || !this.active || this.coreStatus !== HdyCoreState.Ready) {
+      return;
+    }
+    this.updateTimer = setTimeout((): void => {
+      if (!this.visible || !this.active) {
+        return;
+      }
+      if (this.saving || this.sheetVisible || this.switching !== -2 || this.nodeView.testing ||
+        this.vpnStatus === VpnState.Starting || this.vpnStatus === VpnState.Stopping ||
+        this.vpnStatus === VpnState.Unconfirmed) {
+        this.scheduleUpdates(30000);
+        return;
+      }
+      const now = Date.now();
+      const due = this.profiles.filter((item: VpnProfile): boolean => isDue(item, now));
+      if (due.length) {
+        this.batchUpdate(due, true);
+      }
+      this.scheduleUpdates();
+    }, delay);
+  }
+
+  private async batchUpdate(targets: VpnProfile[], automatic: boolean = false): Promise<void> {
+    const store = this.store;
+    const remote = targets.filter((item: VpnProfile): boolean => item.remote);
+    if (!store || !remote.length || !this.canChange()) {
+      return;
+    }
+    this.batchRows = [];
+    this.batchRunning = true;
+    if (!automatic) {
+      this.panel = HdyPanel.Updates;
+    }
+    const ok = await this.apply(async (): Promise<void> => {
+      this.unchanged = await refreshBatch(remote,
+        (id: string): Promise<VpnProfile> => store.refresh(id, this.config.userAgent),
+        (rows: UpdateRow[], id: string): void => {
+          if (this.active) {
+            this.batchRows = rows;
+            this.refreshingId = id;
+          }
+        }, (): boolean => !this.active || (automatic && !this.visible));
+    }, 'batch');
+    this.batchRunning = false;
+    if (ok && this.active) {
+      const summary = updateSummary(this.batchRows);
+      this.record((automatic ? '定时更新 · ' : '批量更新 · ') + summary,
+        this.batchRows.some((row: UpdateRow): boolean => row.failed || !!row.skipped));
+      if (this.panel !== HdyPanel.Updates || !this.sheetVisible) {
+        this.toast(summary);
+      }
+    }
+  }
+
+  private failedProfiles(): VpnProfile[] {
+    return this.profiles.filter((p: VpnProfile): boolean =>
+      this.batchRows.some((row: UpdateRow): boolean => row.failed && row.id === p.id));
+  }
+
+  private staleProfiles(): VpnProfile[] {
+    const now = Date.now();
+    return this.profiles.filter((p: VpnProfile): boolean => isStale(p, now) && p.id !== this.profiles[0].id &&
+      p.id !== this.config.chainProfileId);
+  }
+
+  private clearStale(): void {
+    const stale = this.staleProfiles();
+    if (!stale.length || this.saving) {
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: '删除 ' + stale.length + ' 个连续失败超过 3 天的订阅？',
+      message: stale.map((item: VpnProfile): string => item.name).join('、') + '。删除后无法恢复。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '删除', fontColor: $r('app.color.ui_error'), action: (): void => {
+        this.apply(async (): Promise<void> => {
+          for (const profile of stale) {
+            await this.store?.remove(profile.id);
+          }
+          this.batchRows = [];
+          this.panel = HdyPanel.Profiles;
+        }, 'prune');
+      } }
+    });
+  }
+
+  private shouldHold(): boolean {
+    return !!this.config.killSwitch && this.config.killSwitchHold !== false &&
+      (this.vpnStatus === VpnState.Connected || this.vpnStatus === VpnState.Blocked ||
+      this.vpnStatus === VpnState.Starting || this.vpnStatus === VpnState.Reloading ||
+      this.vpnStatus === VpnState.Unconfirmed);
+  }
+
+  private statusText(): string {
+    switch (this.vpnStatus) {
+      case VpnState.Starting:
+        return '连接中…';
+      case VpnState.Reloading:
+        return '正在应用设置…';
+      case VpnState.Blocked:
+        return '断网保护中';
+      case VpnState.Unconfirmed:
+        return '保护状态未确认';
+      case VpnState.Connected:
+        return '已连接';
+      case VpnState.Stopping:
+        return '断开连接中…';
+      case VpnState.Failed:
+        return '无法连接';
+      default:
+        if (this.coreStatus === HdyCoreState.Failed) {
+          return '点击重试';
+        }
+        return this.coreStatus === HdyCoreState.Ready ? '点击连接' : '正在准备…';
+    }
+  }
+
+  private panelTitle(): string {
+    switch (this.panel) {
+      case HdyPanel.Profiles:
+        return '配置文件';
+      case HdyPanel.Updates:
+        return '更新订阅';
+      case HdyPanel.Nodes:
+        return '节点';
+      case HdyPanel.Info:
+        return '节点详情';
+      case HdyPanel.Health:
+        return '连接健康';
+      case HdyPanel.Logs:
+        return '日志';
+      default:
+        return this.importRows.length ? '导入结果' : '添加配置文件';
+    }
+  }
+  @Builder
+  addForm() {
+    if (this.unlockRefresh) {
+      this.passwordField()
+      Button('解锁并更新').id('hdy-refresh-unlock').width('100%').height(48)
+        .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
+        .enabled(!!this.unlockPassword && !this.saving)
+        .onClick((): void => { this.retryUnlock(); })
+    } else if (this.creatingNode && this.newNode) {
+      HdyProtocolForm({ form: this.newNode }).layoutWeight(1)
+      Button('预览配置')
+        .id('hdy-new-node-preview')
+        .height(48).width('100%').fontSize(16)
+        .fontColor($r('app.color.ui_control'))
+        .backgroundColor($r('app.color.ui_accent'))
+        .enabled(!this.saving)
+        .onClick((): void => this.previewNode())
+    } else {
+      this.manualContent()
+    }
+  }
+
+  @Builder
+  passwordField() {
+    Column({ space: 8 }) {
+      TextInput({ text: this.unlockPassword, placeholder: '配置解锁密码' })
+        .id('hdy-unlock-password').type(InputType.Password).enableAutoFill(false).height(48).maxLength(1024)
+        .onChange((value: string): void => { this.unlockPassword = value; })
+      Text('解锁后保存可编辑的配置，不保存密码。绑定官方应用密钥的配置可能无法打开。')
+        .fontSize(13).fontColor($r('app.color.ui_secondary')).width('100%')
+    }.width('100%')
+  }
+
+  @Builder
+  manualContent() {
+    Column({ space: 16 }) {
+      Scroll() {
+        Column({ space: 16 }) {
+          Row({ space: 10 }) {
+            TextInput({ text: this.inputName, placeholder: '名称（可选）' })
+              .layoutWeight(1)
+              .height(52).id('hdy-add-name')
+              .maxLength(80)
+              .backgroundColor($r('app.color.ui_surface'))
+              .borderRadius(14)
+              .onChange((name: string): void => {
+                this.inputName = name;
+              })
+            if (!this.inputText.trim() && !this.authRequired) {
+              Button('新建节点')
+                .id('hdy-new-node')
+                .height(46).fontSize(15)
+                .padding({ left: 14, right: 14 })
+                .labelStyle({ maxLines: 1, minFontSize: 12, maxFontSize: 15 })
+                .fontColor($r('app.color.ui_accent'))
+                .backgroundColor($r('app.color.ui_container'))
+                .enabled(!this.pasting && !this.saving)
+                .onClick((): void => {
+                  this.getUIContext().getFocusController().clearFocus();
+                  if (!this.newNode) {
+                    this.newNode = new ProtocolDraft();
+                  }
+                  if (!this.newNode.name) {
+                    this.newNode.set('tag', this.inputName);
+                  }
+                  this.issue = '';
+                  this.creatingNode = true;
+                })
+            }
+          }.width('100%')
+          if (this.authRequired) {
+            TextInput({ text: this.username, placeholder: '订阅用户名' })
+              .id('hdy-auth-user').enableAutoFill(false).maxLength(256).height(48)
+              .onChange((value: string): void => { this.username = value; })
+            TextInput({ text: this.password, placeholder: '密码' })
+              .id('hdy-auth-secret').enableAutoFill(false).type(InputType.Password).maxLength(1024).height(48)
+              .onChange((value: string): void => { this.password = value; })
+          }
+          if (this.needsUnlock) {
+            this.passwordField()
+          }
+          TextArea({ text: this.inputText, placeholder: '订阅链接或配置内容' })
+            .id('hdy-add-content')
+            .height(134)
+            .barState(BarState.Off)
+            .enableAutoFill(false)
+            .borderRadius(14)
+            .padding(14)
+            .backgroundColor($r('app.color.ui_surface'))
+            .onChange((text: string): void => this.editContent(text))
+        }
+        .width('100%')
+      }
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
+      .width('100%')
+      .constraintSize({ maxHeight: (this.authRequired ? 338 : 204) + (this.needsUnlock ? 124 : 0) })
+      .enabled(!this.saving)
+      .layoutWeight(1)
+      // A security control must remain fully visible, even above the keyboard.
+      Row({ space: 12 }) {
+        PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+          .iconSize(20).fontSize(16).textIconSpace(6)
+          .fontColor($r('app.color.ui_accent')).iconColor($r('app.color.ui_accent'))
+          .backgroundColor($r('app.color.ui_container'))
+          .height(48).padding({ left: 18, right: 18 })
+          .enabled(!this.saving && !this.pasting)
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult, error?: BusinessError<void>): void => {
+            this.pasteClicked(result, error?.code ?? 0);
+          })
+        Button(this.pasting ? '正在粘贴…' : (this.needsUnlock ? '解锁并添加' : '添加'))
+          .id('hdy-add-save')
+          .layoutWeight(1)
+          .height(48).fontSize(16)
+          .fontColor($r('app.color.ui_control'))
+          .backgroundColor($r('app.color.ui_accent'))
+          .enabled(this.inputText.trim().length > 0 && (!this.needsUnlock || !!this.unlockPassword) &&
+            !this.saving && !this.pasting)
+          .onClick((): void => { this.importCurrent(); })
+      }
+      .width('100%')
+      .flexShrink(0)
+    }
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  @Builder
+  filePreview() {
+    List({ space: 6 }) {
+      ForEach(this.files, (file: ProfileInput, index: number) => {
+        ListItem() {
+          Row({ space: 12 }) {
+            SymbolGlyph($r('sys.symbol.doc_text')).fontSize('22vp').fontColor([$r('app.color.ui_accent')])
+            Column({ space: 3 }) {
+              Text(importLabel(file.fileName || file.name, index)).fontColor($r('app.color.ui_text')).fontSize(16)
+                .privacySensitive(true)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (file.error) {
+                Text(file.error).fontColor($r('app.color.ui_error')).fontSize(13)
+              }
+            }
+            .alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.xmark')).fontSize('15vp').fontColor([$r('app.color.ui_secondary')])
+            }
+            .height(44).width(44).accessibilityText('移除此项').backgroundColor(Color.Transparent)
+            .enabled(!this.saving)
+            .onClick((): void => {
+              this.files = this.files.filter((_item: ProfileInput, i: number): boolean => i !== index);
+              if (!this.files.length) {
+                this.clearDraft();
+              }
+            })
+          }
+          .width('100%').padding(10).backgroundColor($r('app.color.ui_surface')).borderRadius(14)
+        }
+      }, (_file: ProfileInput, i: number): string => this.files.length + '-' + i)
+    }
+    .layoutWeight(1).scrollBar(BarState.Off).width('100%')
+    Button('添加 ' + this.files.filter((file: ProfileInput): boolean => !file.error).length + ' 份配置')
+      .id('hdy-add-files').height(48).width('100%').enabled(!this.saving && this.files.some((f: ProfileInput): boolean => !f.error))
+      .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
+      .onClick((): void => { this.importCurrent(); })
+  }
+
+  @Builder
+  profilesList() {
+    List({ space: 10 }) {
+      ForEach(displayProfiles(this.profiles, this.order), (profile: VpnProfile) => {
+        ListItem() {
+          HdyProfileCard({
+            profile: profile, active: this.profiles[0].id === profile.id, busy: this.saving,
+            refreshing: this.refreshingId === profile.id,
+            outcome: this.outcomeId === profile.id ? this.outcome : 0,
+            onSelect: (): void => this.selectProfile(profile, profile.selected),
+            onRefresh: (): void => this.refreshProfile(profile.id),
+            onRemove: (): void => this.removeProfile(profile.id),
+            onPin: (): void => this.pinProfile(profile),
+            onCopy: (): void => {
+              this.apply(async (): Promise<void> => {
+                await this.store?.duplicate(profile.id);
+                this.toast('已创建副本');
+              }, 'copy');
+            },
+            onEdit: (): void => this.editProfile(profile, false),
+            onShare: (): void => this.editProfile(profile, true)
+          })
+        }
+      }, (p: VpnProfile): string => p.id + '-' + p.updatedAt + '-' + p.pinned + '-' + (p.lastAttempt ?? 0) + '-' +
+        (p.intervalHours ?? 0) + '-' + (p.hasAuth ?? false) + '-' + p.name)
+    }
+    .scrollBar(BarState.Off).width('100%').layoutWeight(1)
+    if (this.batchRows.length || this.batchRunning) {
+      Row({ space: 8 }) {
+        if (this.batchRunning) {
+          LoadingProgress().color($r('app.color.ui_accent')).width(20).height(20)
+        }
+        Text(updateSummary(this.batchRows)).fontSize(14).fontColor($r('app.color.ui_secondary')).layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('16vp').fontColor([$r('app.color.ui_secondary')])
+      }
+      .width('100%').constraintSize({ minHeight: 44 }).padding({ left: 10, right: 10 }).id('hdy-update-report')
+      .onClick((): void => { this.panel = HdyPanel.Updates; })
+    }
+    Row({ space: 10 }) {
+      Button({ type: ButtonType.Capsule }) {
+        actionLabel($r('sys.symbol.sort'), '排序', $r('app.color.ui_accent'), false)
+      }
+      .id('hdy-profiles-sort').accessibilityText('排序')
+      .layoutWeight(2).height(48).backgroundColor($r('app.color.ui_container'))
+      .bindMenu(this.sortProfiles())
+      Button({ type: ButtonType.Capsule }) {
+        actionLabel($r('sys.symbol.arrow_clockwise'), '更新全部订阅', $r('app.color.ui_control'), false)
+      }
+      .id('hdy-update-all').accessibilityText('更新全部订阅')
+      .layoutWeight(3).height(48).backgroundColor($r('app.color.ui_accent'))
+      .enabled(!this.saving && this.profiles.some((p: VpnProfile): boolean => p.remote))
+      .onClick((): void => { this.batchUpdate(this.profiles); })
+    }
+    .width('100%').constraintSize({ maxWidth: 420 }).alignSelf(ItemAlign.Center)
+  }
+
+  @Builder
+  sortProfiles() {
+    Menu() {
+      MenuItem({ content: '最新更新在前' }).selected(this.order === 'newest').selectIcon(true)
+        .onClick((): void => { this.order = 'newest'; })
+      MenuItem({ content: '最早更新在前' }).selected(this.order === 'oldest').selectIcon(true)
+        .onClick((): void => { this.order = 'oldest'; })
+      MenuItem({ content: '名称 A → Z' }).selected(this.order === 'az').selectIcon(true)
+        .onClick((): void => { this.order = 'az'; })
+      MenuItem({ content: '名称 Z → A' }).selected(this.order === 'za').selectIcon(true)
+        .onClick((): void => { this.order = 'za'; })
+      MenuItem({ content: '最近使用' }).selected(this.order === 'recent').selectIcon(true)
+        .onClick((): void => { this.order = 'recent'; })
+    }
+  }
+
+  @Builder
+  resultList(rows: UpdateRow[], importing: boolean) {
+    Text(updateSummary(rows, importing)).fontSize(16).fontColor($r('app.color.ui_text'))
+      .id(importing ? 'hdy-import-summary' : 'hdy-update-summary')
+    if (!importing) {
+      Progress({ value: rows.filter((item: UpdateRow): boolean => !!item.result).length,
+        total: Math.max(1, rows.length), type: ProgressType.Linear })
+        .width('100%').color($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_divider'))
+    }
+    List({ space: 8 }) {
+      ForEach(rows, (item: UpdateRow) => {
+        ListItem() {
+          Row({ space: 14 }) {
+            Column({ space: 5 }) {
+              Text(item.name).fontSize(16).fontColor($r('app.color.ui_text')).maxLines(1)
+                .privacySensitive(true)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .ellipsisMode(EllipsisMode.CENTER)
+              Text(item.result || (this.refreshingId === item.id ? '正在更新' : (this.batchRunning ? '等待更新' : '未更新')))
+                .fontSize(13).fontColor(item.failed ? $r('app.color.ui_error') : $r('app.color.ui_secondary'))
+            }
+            .layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if (this.refreshingId === item.id) {
+              LoadingProgress().width(24).height(24).color($r('app.color.ui_accent'))
+            } else if (item.result) {
+              SymbolGlyph(item.failed ? $r('sys.symbol.xmark_circle_fill') :
+                (item.skipped ? $r('sys.symbol.info_circle') : $r('sys.symbol.checkmark_circle_fill')))
+                .fontSize('22vp').fontColor([item.failed ? $r('app.color.ui_error') : $r('app.color.ui_accent')])
+                .id((importing ? 'hdy-import-' : 'hdy-update-') + (item.failed ? 'failed' : (item.skipped ? 'partial' : 'ok')))
+            }
+          }
+          .width('100%').padding(14).backgroundColor($r('app.color.ui_surface')).borderRadius(14)
+        }
+      }, (item: UpdateRow): string => item.id + '-' + item.result)
+    }
+    .width('100%').layoutWeight(1).scrollBar(BarState.Off)
+  }
+
+  @Builder
+  updateReport() {
+    this.resultList(this.batchRows, false)
+    if (!this.batchRunning && this.staleProfiles().length) {
+      Button('清理长期失败的订阅').id('hdy-clear-stale')
+        .backgroundColor(Color.Transparent).fontColor($r('app.color.ui_error')).onClick((): void => this.clearStale())
+    }
+    Row({ space: 10 }) {
+      Button(this.batchRunning ? '收起' : '完成')
+        .layoutWeight(1).height(48).fontSize(16).id('hdy-update-done').fontColor($r('app.color.ui_accent'))
+        .backgroundColor($r('app.color.ui_container')).onClick((): void => { this.panel = HdyPanel.Profiles; })
+      if (!this.batchRunning && this.failedProfiles().length) {
+        Button('重试失败项').id('hdy-update-retry').layoutWeight(1).height(48).fontSize(16)
+          .padding({ left: 10, right: 10 }).labelStyle({ maxLines: 1, minFontSize: 12, maxFontSize: 16 })
+          .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
+          .onClick((): void => { this.batchUpdate(this.failedProfiles()); })
+      }
+    }
+    .width('100%')
+  }
+
+  private panelHeight(): string {
+    const bottom = Math.max(16, this.insetBottom);
+    if (this.panel === HdyPanel.Add) {
+      // Allow the keyboard to lift a short form. Leave only the field list
+      // scrollable when the keyboard and the whole form cannot fit together.
+      const notice = this.issue ? (this.issue.includes('\n') ? 108 : 60) : 0;
+      if (this.importRows.length) {
+        return this.importRows.length > 3 ? '76%' : (184 + bottom + this.importRows.length * 112) + 'vp';
+      }
+      if (this.files.length) {
+        return this.files.length > 4 ? '76%' : (150 + bottom + this.files.length * 76 + notice) + 'vp';
+      }
+      if (this.manual) {
+        if (this.creatingNode) {
+          return '95%';
+        }
+        return ((this.unlockRefresh ? 290 : 358 + (this.needsUnlock ? 124 : 0)) +
+          bottom + this.keyboard + (this.authRequired ? 128 : 0) + notice) + 'vp';
+      }
+      return this.freeExpanded ? '65%' : (228 + bottom + notice) + 'vp';
+    }
+    if (this.panel === HdyPanel.Profiles) {
+      if (this.profiles.length < 3) {
+        const cards = this.profiles.reduce((height: number, profile: VpnProfile): number =>
+          height + (profile.total > 0 ? 108 : 80) + (profile.lastFailure ? 36 : 0), 0);
+        return (150 + bottom + cards + (this.batchRunning || this.batchRows.length ? 56 : 0)) + 'vp';
+      }
+      return '68%';
+    }
+    if (this.panel === HdyPanel.Health) {
+      return '64%';
+    }
+    return this.panel === HdyPanel.Quick ? '64%' : (this.panel === HdyPanel.Details ? '95%' : '76%');
+  }
+
+  private dismissPanel(action: DismissSheetAction): void {
+    if (this.panel === HdyPanel.Nodes && this.nodesController.back()) {
+      return;
+    }
+    if (this.saving && !this.batchRunning) {
+      return;
+    }
+    if (this.panel === HdyPanel.Details) {
+      this.detailsController.back();
+    } else if (this.panel === HdyPanel.Info && this.fromList) {
+      this.showPanel(HdyPanel.Nodes);
+    } else if (this.panel === HdyPanel.Updates) {
+      this.panel = HdyPanel.Profiles;
+    } else {
+      action.dismiss();
+    }
+  }
+
+  private fullPanel(): boolean {
+    return USE_FLAT_PANELS || this.panel === HdyPanel.Nodes || this.panel === HdyPanel.Info || this.panel === HdyPanel.Logs ||
+      this.panel === HdyPanel.Details;
+  }
+
+  @Builder
+  editSheet() {
+    Column({ space: 12 }) {
+      if (this.panel !== HdyPanel.Quick && this.panel !== HdyPanel.Details) {
+        Row({ space: 10 }) {
+          if (this.panel === HdyPanel.Info && this.fromList) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.arrow_left')).fontSize('21vp').fontColor([$r('app.color.ui_text')])
+            }.height(44).width(44).backgroundColor(Color.Transparent).id('hdy-info-back').accessibilityText('返回')
+            .onClick((): void => this.showPanel(HdyPanel.Nodes))
+          }
+          if (this.panel === HdyPanel.Add && this.manual) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.arrow_left')).fontSize('21vp').fontColor([$r('app.color.ui_text')])
+            }
+            .height(44).width(44).backgroundColor(Color.Transparent).id('hdy-import-back').accessibilityText('返回')
+            .enabled(!this.saving).onClick((): void => this.leaveNodeForm())
+          }
+          Text(this.panelTitle())
+            .layoutWeight(1)
+            .maxLines(1).minFontSize(17).maxFontSize(25)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.ui_text'))
+          if (this.panel === HdyPanel.Profiles) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.plus')).fontSize('23vp').fontColor([$r('app.color.ui_accent')])
+            }
+            .height(44).width(44).backgroundColor(Color.Transparent).id('hdy-profiles-add')
+            .enabled(!this.saving).accessibilityText('添加配置文件')
+            .onClick((): void => this.showPanel(HdyPanel.Add))
+          }
+          if ((this.saving && !this.refreshingId) || this.picking || this.pasting) {
+            LoadingProgress().color($r('app.color.ui_accent')).width(28).height(28)
+          }
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize('19vp').fontColor([$r('app.color.ui_secondary')])
+          }
+          .height(44)
+          .width(44)
+          .id('hdy-close')
+          .accessibilityText('关闭')
+          .backgroundColor(Color.Transparent)
+          .enabled(!this.saving || this.batchRunning)
+          .onClick((): void => {
+            this.sheetVisible = false;
+          })
+        }
+        .width('100%')
+      }
+      if (this.issue.length > 0) {
+        Text(this.issue)
+          .fontSize(15)
+          .width('100%')
+          .fontColor($r('app.color.ui_error'))
+      }
+      if (this.panel === HdyPanel.Logs) {
+        HdyLog({
+          events: this.events, connected: this.vpnStatus === VpnState.Connected,
+          onCheck: (): void => {
+            this.record('重新检查隧道');
+            this.controller.recheck();
+          },
+          onClear: (): void => { this.events = []; }
+        })
+          .layoutWeight(1)
+      } else if (this.panel === HdyPanel.Add || (this.profiles.length === 0 && this.panel !== HdyPanel.Quick)) {
+        if (this.importRows.length) {
+          this.resultList(this.importRows, true)
+          Button('完成').id('hdy-import-done').width('100%').height(48).fontSize(16)
+            .fontColor($r('app.color.ui_control')).backgroundColor($r('app.color.ui_accent'))
+            .enabled(!this.saving)
+            .onClick((): void => { this.sheetVisible = false; })
+        } else if (this.files.length) {
+          this.filePreview()
+        } else if (this.manual) {
+          this.addForm()
+        } else {
+          HdyImportOptions({
+            busy: this.saving || this.pasting || this.picking,
+            onAction: (item: string): void => { this.chooseImport(item); },
+            onPaste: (result: PasteButtonOnClickResult, code: number): void => this.pasteClicked(result, code),
+            onFree: (text: string, name: string): void => this.showManual(text, name),
+            onExpand: (expanded: boolean): void => { this.freeExpanded = expanded; }
+          }).layoutWeight(1)
+        }
+      } else if (this.panel === HdyPanel.Details) {
+        HdyProfileDetails({
+          profile: this.detailProfile(), shareFirst: this.shareFirst, busy: this.saving,
+          controller: this.detailsController,
+          onKeep: (profile: VpnProfile, value: KeepTop): Promise<boolean> => this.saveKeep(profile, value),
+          onUnlock: (password: string): void => this.unlockSaved(password),
+          onBack: (): void => this.backToProfiles(),
+          onSave: (name: string, content: string, hours: number, auth?: ProfileAuth,
+            filter?: ProfileFilter): Promise<boolean> => this.saveDetail(name, content, hours, auth, filter),
+          onRemove: (): void => this.removeProfile(this.detailId)
+        }).layoutWeight(1)
+      } else if (this.panel === HdyPanel.Updates) {
+        this.updateReport()
+      } else if (this.panel === HdyPanel.Profiles) {
+        this.profilesList()
+      } else if (this.panel === HdyPanel.Health && this.profiles.length) {
+        HdyHealth({
+          profile: this.profiles[0], config: this.config, current: this.member(), view: this.nodeView,
+          online: this.vpnStatus === VpnState.Connected, foreground: this.visible, problem: this.vpnDetail,
+          busy: this.switching !== -2 || this.saving,
+          onCheck: (): void => {
+            if (!this.nodeView.testing) {
+              this.controller.recheck();
+            }
+            this.nodeAction(this.nodeView.testing ? 'cancel' : 'test', -1);
+          },
+          onChain: (open: boolean): void => this.changeHop(open),
+          onFast: (): void => { this.sheetVisible = false; this.chooseGoal('lowest'); },
+          onNodes: (): void => this.showPanel(HdyPanel.Nodes),
+          request: (op: string, index: number): Promise<InfoReply> => this.inspect(op, index)
+        }).layoutWeight(1)
+      } else if (this.panel === HdyPanel.Info && this.profiles.length) {
+        HdyNodeInfo({
+          profile: this.profiles[0], index: this.infoIndex, view: this.nodeView, online: this.vpnStatus === VpnState.Connected,
+          foreground: this.visible, label: autoModeLabel(this.config), selectServices: this.leakTest,
+          action: (op: string, index: number): void => { this.nodeAction(op, index); },
+          request: (op: string, index: number, sites: string[]): Promise<InfoReply> => this.inspect(op, index, sites)
+        }).layoutWeight(1)
+      } else if (this.panel === HdyPanel.Nodes) {
+        HdyNodes({
+          controller: this.nodesController, online: this.vpnStatus === VpnState.Connected,
+          onKeep: (profile: VpnProfile, value: KeepTop): Promise<boolean> => this.saveKeep(profile, value),
+          profile: this.profiles[0],
+          autoLabel: autoModeLabel(this.config), lowest: (this.config.autoMode ?? 'lowest') === 'lowest',
+          protocols: this.protocols,
+          flags: this.flags, info: (index: number): void => this.showInfo(index),
+          view: this.nodeView,
+          switching: this.switching,
+          action: (op: string, index: number): void => {
+            this.nodeAction(op, index);
+          }
+        })
+          .layoutWeight(1)
+      } else {
+        SettingsPage({
+          config: this.config, profiles: this.profiles, quick: true, connected: this.vpnStatus === VpnState.Connected,
+          section: $quickSection,
+          onClose: (): void => { this.sheetVisible = false; },
+          onRulesUpdated: (): void => this.rulesUpdated(),
+          onSave: (value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> => this.persistSettings(value, identity),
+          onProfiles: (): void => this.showPanel(HdyPanel.Profiles),
+          onNodes: (): void => this.showPanel(HdyPanel.Nodes)
+        })
+          .layoutWeight(1)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ top: 8, bottom: Math.max(16, this.insetBottom),
+      left: this.insetLeft + 20, right: this.insetRight + 20 })
+    .alignItems(HorizontalAlign.Start)
+    .backgroundColor($r('app.color.ui_background'))
+  }
+
+  @Builder
+  hdyHeader() {
+    Row({ space: 8 }) {
+      if (this.tab === 0) {
+        Image($r('app.media.hdy_logo'))
+          .width(24)
+          .height(24)
+          .accessibilityLevel('no')
+        Text('Hiddify')
+          .fontSize(22)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.ui_text'))
+        if (this.versionName.length > 0) {
+          Text(this.versionName)
+            .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+            .borderRadius(4)
+            .backgroundColor($r('app.color.ui_selected'))
+            .fontColor($r('app.color.ui_text'))
+            .fontSize(12)
+            .maxFontScale(1.3)
+        }
+      } else {
+        Text('设置')
+          .fontSize(22)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.ui_text'))
+      }
+      Row().layoutWeight(1)
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.lock_shield')).fontColor([$r('app.color.ui_accent')]).fontSize('22vp')
+      }
+      .width(44).height(44).backgroundColor(Color.Transparent)
+      .id('hdy-leak').accessibilityText('泄漏检查')
+      .onClick((): void => {
+        this.getUIContext().animateTo({ duration: 230, curve: Curve.EaseOut }, (): void => {
+          this.networkPage = false;
+          this.leakTest = true;
+        });
+      })
+      if (this.vpnStatus === VpnState.Connected) {
+        Button({ type: ButtonType.Circle }) {
+          Row() {
+            SymbolGlyph($r('sys.symbol.arrow_up')).fontColor([$r('app.color.ui_accent')]).fontSize('17vp')
+            SymbolGlyph($r('sys.symbol.arrow_down')).fontColor([$r('app.color.ui_accent')]).fontSize('17vp')
+          }
+        }
+        .width(46).height(46).backgroundColor(Color.Transparent)
+        .id('hdy-connections').accessibilityText('活动连接')
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.8, y: 0.8 })))
+        .onClick((): void => { this.connections = true; })
+      }
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.plus'))
+          .fontColor([$r('app.color.ui_accent')])
+          .fontSize('23vp')
+      }
+      .width(48)
+      .height(48)
+      .backgroundColor(Color.Transparent)
+      .id('hdy-add-profile')
+      .accessibilityText('添加配置文件')
+      .onClick((): void => this.showPanel(HdyPanel.Add))
+    }
+    .width('100%')
+    .constraintSize({ minHeight: 64 })
+    .padding({ left: 16, right: 8 })
+  }
+
+  @Builder
+  goalMenu() {
+    Menu() {
+      ForEach(AUTO_MODES, (mode: string) => {
+        MenuItem({ content: MODE_LABELS[mode] })
+          .selected(this.profiles[0]?.selected === AUTO_NODE && (this.config.autoMode ?? 'lowest') === mode)
+          .selectIcon(true).id('hdy-goal-' + mode)
+          .onClick((): void => this.chooseGoal(mode))
+      }, (mode: string): string => mode)
+      MenuItem({ content: '自动选择设置' }).id('hdy-goal-settings')
+        .onClick((): void => this.openSetting('auto'))
+    }
+  }
+
+  private homeDelay(): number {
+    return this.nodeView.values.delays[this.member()] ?? 0;
+  }
+
+  private canRecoverNode(): boolean {
+    return this.homeDelay() === -1 && bestNode(this.readyDelays()) >= 0 &&
+      (this.profiles[0].selected !== AUTO_NODE || this.config.autoMode !== 'lowest');
+  }
+
+  private readyDelays(): number[] {
+    return eligibleDelays(this.nodeView.values.delays, this.nodeView.sleeping, this.nodeView.excluded);
+  }
+
+  @Builder
+  healthControls() {
+    Row({ space: 4 }) {
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: 5 }) {
+          if (this.homeDelay() === -2) {
+            LoadingProgress().color($r('app.color.ui_accent')).width(18).height(18)
+          } else {
+            SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize('15vp').fontColor([$r('app.color.ui_accent')])
+          }
+          Text(this.canRecoverNode() ? '切换到最快节点' : statusDelay(this.homeDelay(), true))
+            .fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
+            .fontColor(this.homeDelay() === -1 && !this.canRecoverNode() ? $r('app.color.ui_error') : $r('app.color.ui_text'))
+        }
+      }.height(44).padding({ left: 10, right: 10 }).id('hdy-home-ping')
+      .backgroundColor(Color.Transparent).enabled(!this.nodeView.testing && this.switching === -2)
+      .onClick((): void => {
+        if (this.canRecoverNode()) {
+          this.chooseGoal('lowest');
+        } else {
+          this.nodeAction('test', this.member());
+        }
+      })
+      Divider().vertical(true).height(16).color($r('app.color.ui_divider'))
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: 5 }) {
+          SymbolGlyph($r('sys.symbol.network_acceleration')).fontSize('17vp').fontColor([$r('app.color.ui_accent')])
+          Text('连接健康').fontSize(14).fontColor($r('app.color.ui_text'))
+        }
+      }.height(44).padding({ left: 10, right: 10 }).id('hdy-health')
+      .backgroundColor(Color.Transparent).onClick((): void => this.showPanel(HdyPanel.Health))
+    }.borderRadius(24).backgroundColor(this.nodeSurface ? Color.Transparent : $r('app.color.ui_surface'))
+    .systemMaterial(this.nodeSurface).transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 8 })))
+  }
+
+  @Builder
+  connection() {
+    Column({ space: 12 }) {
+      HdyConnectionButton({
+        protectedMode: !!this.config.killSwitch && this.vpnStatus !== VpnState.Unconfirmed,
+        hold: this.shouldHold(),
+        status: this.vpnStatus,
+        ready: this.coreStatus !== HdyCoreState.Loading,
+        upLight: this.upLight,
+        downLight: this.downLight,
+        actionName: this.shouldHold() ? '长按断开并解除保护' : this.vpnStatus === VpnState.Connected ? '断开连接' :
+          (this.vpnStatus === VpnState.Starting ? '取消连接' : this.statusText()),
+        onToggle: (): void => {
+          this.toggleVpn();
+        }
+      })
+      Text(this.statusText())
+        .id('hdy-status-' + this.vpnStatus)
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.ui_text'))
+        .textAlign(TextAlign.Center)
+      if (this.profiles.length && this.vpnStatus === VpnState.Connected) {
+        this.healthControls()
+      }
+      if (this.profiles.length && failedPool(this.readyDelays(), this.profiles[0].nodes.length,
+        this.nodeView.testing)) {
+        Text('没有可用节点，点此重新测速').fontSize(14).fontColor($r('app.color.ui_error'))
+          .constraintSize({ minHeight: 44 }).id('hdy-no-available')
+          .onClick((): void => { this.nodeAction('test', -1); })
+      }
+      if (this.vpnDetail.length > 0 || this.coreStatus === HdyCoreState.Failed) {
+        Text(this.vpnDetail || '核心启动失败')
+          .fontSize(14)
+          .textAlign(TextAlign.Center)
+          .fontColor($r('app.color.ui_error'))
+          .padding({ left: 24, right: 24 })
+        if (this.vpnStatus === VpnState.Connected) {
+          Button('重新检查')
+            .height(44).fontSize(15).padding({ left: 16, right: 16 })
+            .fontColor($r('app.color.ui_accent'))
+            .backgroundColor($r('app.color.ui_container'))
+            .onClick((): void => this.controller.recheck())
+        } else if (this.vpnStatus === VpnState.Blocked) {
+          Button('重新连接')
+            .id('hdy-guard-retry')
+            .height(44).fontSize(15).padding({ left: 16, right: 16 })
+            .fontColor($r('app.color.ui_accent'))
+            .backgroundColor($r('app.color.ui_container'))
+            .onClick((): void => this.controller.reload(true))
+        }
+      }
+    }
+    .width('100%')
+    .padding({ top: 32, bottom: 32 })
+  }
+
+  @Builder
+  activeNode() {
+    Row({ space: 6 }) {
+      Stack() {
+        HdyNodeIcon({ label: this.activeLabel(), automatic: !this.activeLabel(),
+          server: flagFor(this.flags, this.member()).server, exit: flagFor(this.flags, this.member()).exit })
+      }
+      .width(44).height(44).id('hdy-home-info').accessibilityText('查看节点详情')
+      .onClick((): void => this.showInfo(this.member()))
+      Column({ space: 6 }) {
+        Row({ space: 8 }) {
+          Text(this.activeName()).id('hdy-node-title')
+            .fontWeight(FontWeight.Medium)
+            .fontSize(16)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .ellipsisMode(EllipsisMode.CENTER)
+            .fontColor($r('app.color.ui_text'))
+            .layoutWeight(1)
+          if (this.nodeView.distributed && this.activeMode()) {
+            Text('最近分配').id('hdy-node-recent')
+              .fontSize(12).fontColor($r('app.color.ui_secondary')).maxLines(1).maxFontScale(1.35)
+          }
+        }
+        .width('100%')
+        if (this.vpnStatus === VpnState.Connected) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+            if (this.activeMode()) {
+              Text(this.activeMode()).id('hdy-node-mode')
+                .fontSize(13).fontColor($r('app.color.ui_secondary')).margin({ right: 12 })
+            }
+            Row({ space: 6 }) {
+              SymbolGlyph($r('sys.symbol.arrow_up')).fontSize('13vp').fontColor([$r('app.color.ui_accent')])
+              Text(displaySize(this.upBytes)).fontSize(13).fontColor($r('app.color.ui_secondary'))
+              SymbolGlyph($r('sys.symbol.arrow_down')).fontSize('13vp').fontColor([$r('app.color.ui_accent')])
+              Text(displaySize(this.downBytes)).fontSize(13).fontColor($r('app.color.ui_secondary'))
+            }
+            .id('hdy-node-traffic')
+          }
+          .width('100%')
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.wand_and_stars')).fontSize('20vp').fontColor([$r('app.color.ui_accent')])
+      }
+      .width(44).height(44).backgroundColor(Color.Transparent).id('hdy-home-goal')
+      .accessibilityText('自动选择策略').bindMenu(this.goalMenu)
+      SymbolGlyph($r('sys.symbol.chevron_right'))
+        .fontSize('16vp')
+        .fontColor([$r('app.color.ui_secondary')])
+    }
+    .width('100%')
+    .padding({ top: 12, bottom: 12, left: 9, right: 14 })
+    .backgroundColor(this.nodeSurface ? Color.Transparent : $r('app.color.ui_surface'))
+    .borderRadius(15)
+    .systemMaterial(this.nodeSurface)
+    .id('hdy-nodes')
+    .accessibilityText(this.activeDescription())
+    .onClick((): void => this.showPanel(HdyPanel.Nodes))
+    .gesture(LongPressGesture().onAction((): void => this.showInfo(this.member())))
+  }
+
+  @Builder
+  home() {
+    Stack() {
+      Image($r('app.media.hdy_world_map'))
+        .width('100%')
+        .height('100%')
+        .objectFit(ImageFit.Cover)
+        .opacity(this.darkMode ? 0.024 : 0.125)
+        .accessibilityLevel('no')
+        .hitTestBehavior(HitTestMode.None)
+      Scroll() {
+        Column() {
+          Column() {
+            if (this.profiles.length > 0) {
+              HdyProfileCard({
+                profile: this.profiles[0],
+                main: true,
+                busy: this.saving,
+                refreshing: this.refreshingId === this.profiles[0].id,
+                outcome: this.outcomeId === this.profiles[0].id ? this.outcome : 0,
+                canOpen: this.batchRunning,
+                onSelect: (): void => this.showPanel(HdyPanel.Profiles),
+                onRefresh: (): void => this.refreshProfile(this.profiles[0].id)
+              })
+            }
+          }
+          .width('100%')
+          .padding({ top: 8 })
+          this.connection()
+          Column({ space: 16 }) {
+            if (this.profiles.length > 0) {
+              this.activeNode()
+              Row({ space: 6 }) {
+                Text('快速设置').fontSize(14).fontColor($r('app.color.ui_text'))
+                SymbolGlyph($r('sys.symbol.chevron_up')).fontSize('12vp').fontColor([$r('app.color.ui_text')])
+              }
+              .padding({ left: 16, right: 12, top: 9, bottom: 9 })
+              .constraintSize({ minHeight: 44 })
+              .borderRadius(USE_FLAT_PANELS ? 16 : { topLeft: 16, topRight: 16 })
+              .backgroundColor($r('app.color.ui_container'))
+              .id('hdy-quick')
+              .onClick((): void => this.showPanel(HdyPanel.Quick))
+            }
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .constraintSize({ maxWidth: 620, minHeight: '100%' })
+        .justifyContent(FlexAlign.SpaceBetween)
+        .padding({ left: 16, right: 16 })
+      }
+      .width('100%')
+      .height('100%')
+      .scrollBar(BarState.Off)
+    }
+    .radialGradient({
+      center: ['50%', '42.5%'], radius: '100%',
+      colors: [[$r('app.color.ui_sky'), 0], ['#00FFFFFF', 1]]
+    })
+    .width('100%')
+    .layoutWeight(1)
+  }
+
+  @Builder
+  settings() {
+    SettingsPage({
+      config: this.config, profiles: this.profiles, quick: false, connected: this.vpnStatus === VpnState.Connected,
+      section: $section,
+      onLogs: (): void => this.showPanel(HdyPanel.Logs),
+      onRulesUpdated: (): void => this.rulesUpdated(),
+      onSave: (value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> => this.persistSettings(value, identity),
+      onProfiles: (): void => this.showPanel(HdyPanel.Profiles),
+      onNodes: (): void => this.showPanel(HdyPanel.Nodes)
+    })
+      .layoutWeight(1)
+      .padding({ bottom: this.section ? this.insetBottom : 0 })
+  }
+
+  @Builder
+  tabItem(index: number, name: string, icon: Resource) {
+    Column({ space: 4 }) {
+      Stack() {
+        Row()
+          .width(64)
+          .height(32)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.ui_selected'))
+          .scale({ x: this.tab === index ? 1 : 0.5, y: 1 })
+          .opacity(this.tab === index ? 1 : 0)
+          .animation({ duration: 235, curve: Curve.EaseOut })
+        SymbolGlyph(icon)
+          .fontSize('22vp')
+          .fontColor([this.tab === index ? $r('app.color.ui_text') : $r('app.color.ui_secondary')])
+      }
+      Text(name)
+        .fontSize(12)
+        .fontWeight(this.tab === index ? FontWeight.Medium : FontWeight.Regular)
+        .fontColor(this.tab === index ? $r('app.color.ui_text') : $r('app.color.ui_secondary'))
+    }
+    .layoutWeight(1)
+    .padding({ top: 12, bottom: 14 })
+    .accessibilityGroup(true)
+    .id('hdy-tab-' + index)
+    .accessibilityText((this.tab === index ? '已选，' : '') + name)
+    .onClick((): void => {
+      this.tab = index;
+    })
+  }
+
+  build() {
+    Column() {
+      if (this.leakTest) {
+        HdyLeakTest({
+          online: this.vpnStatus === VpnState.Connected, foreground: this.visible, config: this.config,
+          idle: this.vpnStatus === VpnState.Idle || this.vpnStatus === VpnState.Failed,
+          changing: this.vpnDetail.length > 0, networkPage: this.networkPage,
+          request: (raw: string): Promise<string> => this.controller.diagnostics(raw),
+          onNetwork: (): void => { this.networkPage = true; },
+          onServices: (): void => this.showInfo(this.member()),
+          onError: (message: string): void => this.toast(message),
+          onBack: (): void => this.closeTest()
+        }).layoutWeight(1).padding({ bottom: this.insetBottom })
+          .transition(TransitionEffect.move(TransitionEdge.END).combine(TransitionEffect.OPACITY))
+      } else if (this.connections) {
+        HdyConnections({
+          appMode: this.config.appMode, apps: this.config.apps, self: this.inputContext().applicationInfo.name,
+          connected: this.vpnStatus === VpnState.Connected, foreground: this.visible,
+          names: this.profiles[0]?.nodes ?? [], chainNode: this.config.chainNode ?? '',
+          request: (raw: string): Promise<string> => this.controller.diagnostics(raw),
+          onBack: (): void => { this.connections = false; }
+        })
+          .layoutWeight(1)
+          .padding({ bottom: this.insetBottom })
+          .transition(TransitionEffect.move(TransitionEdge.END).combine(TransitionEffect.OPACITY))
+      } else if (this.tab === 0) {
+        this.hdyHeader()
+        this.home()
+      } else {
+        this.settings()
+      }
+      if (!this.connections && !this.leakTest && (this.tab === 0 || !this.section)) {
+        Row() {
+          this.tabItem(0, '主页', $r('sys.symbol.power'))
+          this.tabItem(1, '设置', $r('sys.symbol.gearshape_fill'))
+        }
+        .width('100%')
+        .padding({ bottom: this.insetBottom })
+        .backgroundColor($r('app.color.ui_surface'))
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding({ top: this.insetTop, left: this.insetLeft, right: this.insetRight })
+    .backgroundColor($r('app.color.ui_background'))
+    .bindSheet($$this.sheetVisible, this.editSheet, {
+      height: this.panelHeight(),
+      detents: [this.panelHeight(), SheetSize.LARGE],
+      onWillDismiss: (action: DismissSheetAction): void => this.dismissPanel(action),
+      keyboardAvoidMode: this.panel === HdyPanel.Add || this.panel === HdyPanel.Details ?
+        SheetKeyboardAvoidMode.RESIZE_ONLY : SheetKeyboardAvoidMode.TRANSLATE_AND_SCROLL,
+      preferType: this.fullPanel() ? SheetType.CONTENT_COVER : SheetType.BOTTOM,
+      dragBar: !this.fullPanel(),
+      showClose: false,
+      backgroundColor: $r('app.color.ui_background'),
+      onDisappear: (): void => {
+        this.clearDraft();
+        this.session?.display(this.visible, false);
+        this.incoming();
+      }
+    })
+  }
+}

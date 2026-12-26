@@ -1,0 +1,1321 @@
+// From a repo-root PowerShell: & .\tools\harmonyos-windows\scripts\Use-DevEco.ps1
+// Then run: node .\tools\Test-VpnLifecycle.cjs
+// Exercise the actual ArkTS controller/extension with simulated system services.
+// No network, device, user data or signing credentials are accessed.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+if (!process.env.DEVECO_SDK_HOME) throw Error('Run Use-DevEco.ps1 first.');
+const ts = require(path.join(process.env.DEVECO_SDK_HOME,
+  'default/openharmony/ets/build-tools/ets-loader/node_modules/typescript'));
+const vpn = path.resolve(__dirname, '../entry/src/main/ets/vpn');
+const source = new Map();
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const routeKey = Buffer.alloc(32, 29).toString('base64');
+
+function simulation(options = {}) {
+  const lifecycle = new Set();
+  const app = {
+    applicationInfo: { name: 'test.local' }, filesDir: '/private',
+    getApplicationContext: () => ({
+      on: (_type, listener) => lifecycle.add(listener),
+      off: (_type, listener) => lifecycle.delete(listener)
+    })
+  };
+  const modules = new Map();
+  const listeners = new Map();
+  const timers = new Map();
+  const states = [];
+  const samples = [];
+  const api = { states, samples, alive: true, probes: 0, sockets: 0, destroyed: 0, stopped: 0,
+    starts: [], reloads: [], signals: [], key: routeKey, content: 'PRIVATE_CONTENT',
+    selected: options.auto ? -1 : 0, saved: '', commands: [], resultParts: 0, notices: 0, noticeClosed: 0, uplink: 11 };
+  const nodeCount = options.count ?? 3;
+  const names = Array.from({ length: nodeCount }, (_, index) => 'PRIVATE_NODE' + index);
+  const network = {};
+  const connection = {
+    NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 0, BEARER_ETHERNET: 3 },
+    createNetConnection: () => ({
+      on(name, listener) { network[name] = listener; },
+      register(cb) { cb(); },
+      unregister(cb) { for (const key of Object.keys(network)) delete network[key]; cb(); }
+    }),
+    getDefaultNetSync: () => ({ netId: api.uplink }),
+    getNetCapabilitiesSync: () => ({ bearerTypes: [api.uplink === 11 ? 1 : 0] })
+  };
+  api.network = id => {
+    const old = api.uplink;
+    api.uplink = id;
+    if (old !== id) network.netLost?.({ netId: old });
+    if (id) network.netAvailable?.({ netId: id });
+  };
+  api.background = () => lifecycle.forEach(listener => listener.onApplicationBackground());
+  api.foreground = () => lifecycle.forEach(listener => listener.onApplicationForeground());
+  let now = 0, seq = 0, extension, observer, onPeer, peerClosed;
+  const schedule = (fn, ms, interval = false) => {
+    timers.set(++seq, { fn, due: now + ms, interval: interval ? ms : 0 });
+    return seq;
+  };
+  api.advance = async ms => {
+    await flush();
+    const end = now + ms;
+    for (;;) {
+      const event = [...timers.entries()].filter(([, item]) => item.due <= end)
+        .sort((a, b) => a[1].due - b[1].due)[0];
+      if (!event) break;
+      const [id, item] = event;
+      now = item.due;
+      if (item.interval) item.due += item.interval;
+      else timers.delete(id);
+      item.fn();
+      await flush();
+    }
+    now = end;
+  };
+  const rejectLeak = value => assert.doesNotMatch(JSON.stringify(value), /PRIVATE_|https?:\/\//);
+  const parts = [];
+  function deliver(event, data) {
+    for (const [sub, receive] of listeners) {
+      assert.equal(sub.publisherBundleName, data.bundleName);
+      if (sub.events.includes(event)) receive(data);
+    }
+  }
+  const events = {
+    createSubscriberSync: info => info,
+    subscribeToEvent: async (sub, fn) => listeners.set(sub, fn),
+    unsubscribe: sub => listeners.delete(sub),
+    publish(event, data, cb) {
+      // Run assertions outside production catch blocks.
+      queueMicrotask(() => {
+        rejectLeak(data);
+        assert.equal(data.bundleName, app.applicationInfo.name);
+        const channel = load('./VpnChannel');
+        if (event === channel.COMMAND) {
+          api.signals.push(channel.Signal[data.code]);
+          if (api.dropCommands) return;
+        } else if (event === channel.STATUS && api.dropStatus) {
+          return;
+        }
+        if (data.parameters.detail.includes('"offset"')) {
+          const detail = JSON.parse(data.parameters.detail);
+          assert.ok(data.parameters.detail.length < 16000);
+          api.resultParts++;
+          if (options.dropReply) return;
+          if (options.reverse) {
+            parts.push(data);
+            if (parts.length === detail.count) {
+              while (parts.length) deliver(event, parts.pop());
+            }
+            return;
+          }
+        }
+        deliver(event, data);
+      });
+      cb(null);
+    }
+  };
+  const system = {
+    createVpnObserver: () => ({
+      onAuthorizationResult: cb => { api.observers = (api.observers ?? 0) + 1; observer = cb; },
+      offAuthorizationResult: () => { api.off = true; observer = undefined; }
+    }),
+    startVpnExtensionAbility: async want => {
+      rejectLeak(want);
+      if (options.deny) return observer(false);
+      extension = new Ability();
+      extension.context = app;
+      extension.onCreate(want);
+    },
+    stopVpnExtensionAbility: async () => { extension?.onDestroy(); extension = undefined; },
+    createVpnConnection: () => ({
+      async protectProcessNet() { this.protectedNet = true; },
+      async create(cfg) {
+        if (options.createFailure) throw Object.assign(Error('PRIVATE_CREATE'), { code: 2203002 });
+        assert.ok(this.protectedNet);
+        assert.deepEqual(cfg.routes.map(r => [r.destination.address.address, r.destination.prefixLength, r.isDefaultRoute]),
+          [['0.0.0.0', 0, true], ['::', 0, true]]);
+        assert.deepEqual(cfg.dnsAddresses, ['172.19.0.2']);
+        assert.equal(cfg.routes[1].gateway.address, '');
+        assert.equal(cfg.routes[1].hasGateway, false);
+        assert.equal(cfg.isIPv6Accepted, true);
+        assert.equal(cfg.mtu, settings.mtu);
+        api.config = cfg;
+        api.sockets++;
+        api.fd = 10 + api.sockets;
+        return api.fd;
+      },
+      destroy: async () => {
+        const stopped = api.stopped, started = api.starts.length;
+        queueMicrotask(() => assert.equal(stopped, started, 'stop all Go instances before releasing the TUN'));
+        api.destroyed++;
+        api.fd = undefined;
+      }
+    })
+  };
+  const socket = {
+    constructLocalSocketServerInstance: () => ({
+      on: (_, fn) => { onPeer = fn; }, listen: async () => {}, close: async () => {}
+    }),
+    constructLocalSocketInstance: () => ({
+      on: (_, fn) => { peerClosed = fn; },
+      connect: async () => {
+        if (options.noSocket) throw Error('unavailable');
+        onPeer({ close: async () => peerClosed() });
+      },
+      close: async () => {}
+    })
+  };
+  const http = {
+    AddressFamily: { ONLY_V4: 4, ONLY_V6: 6 },
+    RequestMethod: { GET: 'GET' },
+    HttpProtocol: { HTTP1_1: 0 },
+    createHttp: () => ({
+      request: async (url, config) => {
+        api.probes++;
+        assert.match(url, /^https:\/\//);
+        assert.equal(config.usingProtocol, 0);
+        assert.equal(config.usingCache, false);
+        assert.equal(config.reuseConnections, false);
+        assert.equal(config.usingProxy, false);
+        assert.equal(config.maxRedirects, 0);
+        const v6 = config.addressFamily === 6;
+        if (api.holdProbe) {
+          api.holdProbe = false;
+          await new Promise(resolve => { api.resumeProbe = resolve; });
+        }
+        if ((v6 && options.unreachable6) || !api.uplink || api.offline || now < (options.pathReadyAt ?? 0)) {
+          throw Error('unreachable');
+        }
+        const address = v6 ? options.address6 ?? 'fdfe:dcba:9876::1' : options.address ?? '172.19.0.1';
+        return { responseCode: options.status ?? 204, connectionExtraInfo: {
+          localAddress: options.noAddress ? '' : address, localPort: options.noPort ? 0 : (v6 ? 44442 : 44441)
+        }};
+      },
+      destroy() {}
+    })
+  };
+  const counters = { up: 120, down: 190, answered: 1, unrelated: 'PRIVATE_STATS' };
+  function checkOptions(cfg) {
+    const parsed = JSON.parse(cfg);
+    const expected = { ...store.effectiveSettings(settings), bestIndex: 1 };
+    queueMicrotask(() => assert.deepEqual(parsed, expected));
+    return parsed;
+  }
+  const core = {
+    connectWithOptions: async (fd, body, node, dir, cfg) => {
+      const guard = cfg === '#hdy-block-lan#' || cfg === '#hdy-block#';
+      const expected = [api.fd, guard ? '#guard' : api.content, guard ? '#guard' :
+        (api.saved || (options.auto ? '#hdy-auto#' : names[0])), app.filesDir];
+      const start = { fd, body, node, config: guard ? cfg : checkOptions(cfg) };
+      const stopped = api.stopped, started = api.starts.length;
+      queueMicrotask(() => {
+        assert.equal(stopped, started, 'overlapping Go instances');
+        assert.ok(Number.isInteger(fd) && fd > 0);
+        assert.deepEqual([fd, body, node, dir], expected);
+      });
+      api.starts.push(start);
+      if (guard) {
+        if (options.delayGuard) await new Promise(resolve => { api.resumeGuard = resolve; });
+        return options.guardError ?? 0;
+      }
+      if (options.delay) await new Promise(resolve => { api.resume = resolve; });
+      return options.error ?? 0;
+    },
+    command: async data => {
+      const { op, index, settings: cfg } = JSON.parse(data);
+      api.commands.push(op);
+      if (op === 'reload') {
+        // The private options are allowed only in-process, never in a Want,
+        // a common event, a public status message or the system log.
+        api.reloads.push(checkOptions(cfg));
+        if (options.delayReload) await new Promise(resolve => { api.resumeReload = resolve; });
+        if (options.reloadThrows) throw Error('PRIVATE_RELOAD');
+        return JSON.stringify({ code: options.reloadCode ?? 0, other: 'PRIVATE_UNEXPECTED' });
+      }
+      queueMicrotask(() => rejectLeak(data));
+      if (op === 'status' && options.provider) {
+        return JSON.stringify({ code: 0, provider: options.provider(now), secret: 'PRIVATE_PROVIDER' });
+      }
+      let code = 0;
+      if (op === 'select') {
+        if (options.delaySwitch) await new Promise(resolve => { api.resumeSwitch = resolve; });
+        if (options.selectionFailure) {
+          code = 21;
+        } else {
+          api.previous = api.selected;
+          api.selected = index;
+        }
+      }
+      if (op === 'rollback') {
+        if (options.rollbackFailure) code = 17;
+        else api.selected = api.previous;
+      }
+      if (op === 'test' || op === 'speed') api.testing = true;
+      if (op === 'cancel') api.testing = false;
+      return JSON.stringify({
+        code, testing: !!api.testing, selected: api.selected, active: api.selected === -1 ? 1 : api.selected,
+        distributed: options.distributed, recent: options.recent,
+        delays: names.map((_, i) => i + 1), uploads: names.map((_, i) => 5432100 + i),
+        downloads: names.map((_, i) => 123456789 + i), other: 'PRIVATE_UNEXPECTED'
+      });
+    },
+    stop: async () => { api.stopped++; return 0; },
+    hasReply: async port => Number(!options.noReply && (port === 44441 || port === 44442)),
+    stats: async () => JSON.stringify({ ...counters, ...options.stats })
+  };
+  const log = (...args) => queueMicrotask(() => rejectLeak(args));
+  const mocks = {
+    '@kit.AbilityKit': { appManager: {
+      getRunningProcessInformation: async () => api.alive ? [{ pid: 123 }] : [{ pid: 456 }]
+    } },
+    '@kit.ArkTS': { util: { generateRandomUUID: () => crypto.randomUUID() }, process: { pid: 123 } },
+    '@kit.BasicServicesKit': { commonEventManager: events },
+    '@kit.NetworkKit': { VpnExtensionAbility: class {}, vpnExtension: system, socket, http, connection },
+    '@kit.CoreFileKit': { fileIo: { accessSync: () => false } },
+    '@kit.PerformanceAnalysisKit': { hilog: { info: log, warn: log, error: log } },
+    'libhiddify.so': { default: core },
+    '@kit.ArkData': {},
+    '../notifications/TunnelNotice': { TunnelNotice: class {
+      enable(bundle, enabled) { assert.equal(bundle, app.applicationInfo.name); api.notifying = enabled; }
+      sample() { if (api.notifying) api.notices++; }
+      async close() { if (api.notifying) api.notifying = false; api.noticeClosed++; }
+    } },
+    '../profiles/ProfileStore': { AUTO_NODE: '#hdy-auto#', CHAIN_ERRORS: ['请在链式代理设置中确认服务商授权'], ProfileStore: class {
+      async measurementKey() { return api.key; }
+      async nativeSettings(profile, config) {
+        if (options.setupError) throw Error(options.setupError);
+        return JSON.stringify(config);
+      }
+      async active() {
+        if (options.missing) throw Error('PRIVATE_ERROR');
+        return { id: 'PRIVATE_PROFILE', content: api.content, selected: api.saved || (options.auto ? '#hdy-auto#' : names[0]),
+          nodes: names, bestIndex: 1 };
+      }
+      async select(id, name) {
+        assert.equal(id, 'PRIVATE_PROFILE');
+        if (options.storeFailure) throw Error('PRIVATE_DB_ERROR');
+        api.saved = name;
+      }
+    } }
+  };
+  function load(id) {
+    if (mocks[id]) return mocks[id];
+    if (modules.has(id)) return modules.get(id);
+    if (!source.has(id)) {
+      const file = fs.readFileSync(path.join(vpn, id + '.ets'), 'utf8');
+      source.set(id, ts.transpileModule(file, {
+        compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+      }).outputText);
+    }
+    const exp = {};
+    const cancel = id => timers.delete(id);
+    new Function('exports', 'require', 'canIUse', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+      source.get(id))(exp, load, () => true, schedule, (fn, ms) => schedule(fn, ms, true), cancel, cancel);
+    modules.set(id, exp);
+    return exp;
+  }
+  const store = load('../settings/SettingsStore');
+  const settings = api.settings = { ...store.defaultSettings(),
+    rules: [{ ...store.newRule(), name: 'PRIVATE_RULE' }], ...options.settings };
+  store.loadSettings = async () => store.copySettings(settings);
+  const Ability = load('./HiddifyVpnAbility').default;
+  const { VpnController, VpnState } = load('./VpnController');
+  api.attach = async () => {
+    api.ui = new VpnController((state, detail) => {
+      rejectLeak(detail);
+      api.detail = detail;
+      states.push(VpnState[state]);
+    }, (up, down) => samples.push([up, down]));
+    await api.ui.attach(app);
+    await flush();
+  };
+  api.expect = state => assert.equal(states.at(-1), state, states.join(' > '));
+  api.node = async (op, index = -1) => JSON.parse(await api.ui.nodeCommand(op, index));
+  api.staleQuery = () => {
+    const channel = load('./VpnChannel');
+    channel.notify(app.applicationInfo.name, channel.COMMAND, crypto.randomUUID(), channel.Signal.Query);
+  };
+  api.updatedRules = () => {
+    const channel = load('./VpnChannel');
+    channel.notify(app.applicationInfo.name, channel.COMMAND, '', channel.Signal.RulesUpdated);
+  };
+  api.removed = () => load('./VpnChannel').stopVpnOnExit(app);
+  api.kill = () => peerClosed();
+  api.revoke = () => extension.onDestroy();
+  return api;
+}
+
+let pendingTest = '';
+async function check(name, options, test) {
+  pendingTest = name;
+  const app = simulation(options);
+  await app.attach();
+  await app.ui.connect();
+  await app.advance(0);
+  await test(app);
+  if (['Connected', 'Blocked'].includes(app.states.at(-1)) && app.destroyed < app.sockets) {
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Idle');
+  }
+  assert.equal(app.destroyed, app.sockets);
+  assert.equal(app.stopped, app.starts.length);
+  app.ui.detach();
+  console.log('PASS', name);
+  pendingTest = '';
+}
+
+async function main() {
+  await check('IPv4, counters, suspended UI and reattachment', {}, async app => {
+    app.expect('Connected');
+    assert.equal(app.ui.activeRoute(), routeKey);
+    app.ui.detach();
+    assert.equal(app.ui.activeRoute(), '');
+    await app.advance(45000);
+    assert.equal(app.stopped, 0);
+    await app.attach();
+    app.expect('Connected');
+    assert.equal(app.ui.activeRoute(), routeKey);
+    await app.advance(2100);
+    assert.deepEqual(app.samples.at(-1), [120, 190]);
+  });
+  await check('IPv6', { address6: 'fdfe:dcba:9876:0000:0000:0000:0000:0001' }, app => {
+    app.expect('Connected');
+    assert.equal(app.probes, 2);
+  });
+  await check('IPv6 bypass', { address6: '2001:db8::1' }, app => app.expect('Failed'));
+  await check('no verified local port', { noPort: true }, app => app.expect('Failed'));
+  await check('ambient counters cannot confirm a probe', { noReply: true }, app => app.expect('Failed'));
+  await check('IPv4 with no IPv6 connectivity', { unreachable6: true }, app => app.expect('Connected'));
+  await check('204 on physical interface', { address: '10.0.0.2' }, app => app.expect('Failed'));
+  await check('unexpected response', { status: 200 }, app => app.expect('Failed'));
+  await check('missing address with proof', { noAddress: true }, async app => {
+    await app.advance(2500);
+    app.expect('Connected');
+  });
+  await check('missing address without proxy reply', { noAddress: true, noReply: true }, async app => {
+    await app.advance(5000);
+    app.expect('Failed');
+  });
+  await check('authorization denied', { deny: true }, app => app.expect('Failed'));
+  await check('one process observer across reconnects', {}, async app => {
+    for (let i = 0; i < 3; i++) {
+      app.expect('Connected');
+      await app.ui.disconnect();
+      await app.advance(0);
+      app.expect('Idle');
+      await app.ui.connect();
+      await app.advance(0);
+    }
+    app.expect('Connected');
+    assert.equal(app.observers, 1);
+    assert.equal(app.off, undefined);
+  });
+  await check('profile missing', { missing: true }, app => app.expect('Failed'));
+  await check('apply a new subscription once, only after the previous VPN closed', {}, async app => {
+    const old = app.ui.connectedSession();
+    assert.ok(old);
+    app.ui.restart(old);
+    app.ui.restart(old);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.sockets, 2);
+    assert.equal(app.stopped, 1);
+    assert.equal(app.destroyed, 1);
+    assert.notEqual(app.ui.connectedSession(), old);
+    app.ui.restart(old);
+    await app.advance(0);
+    assert.equal(app.sockets, 2);
+  });
+  await check('manual disconnect cancels a queued subscription reconnect', {}, async app => {
+    const old = app.ui.connectedSession();
+    app.ui.restart(old);
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.sockets, 1);
+    app.ui.restart(old);
+    app.ui.restart('');
+    await app.advance(10000);
+    app.expect('Idle');
+  });
+  await check('page closes during subscription restart', {}, async app => {
+    app.ui.restart(app.ui.connectedSession());
+    app.ui.detach();
+    await app.advance(10000);
+    assert.equal(app.sockets, 1);
+    assert.equal(app.stopped, 1);
+  });
+  const providerSettings = { chainStatus: 'unblocker', chainMode: 'warp_auto', chainConsent: 'warp', notify: true };
+  await check('provider waits for readiness then requires tunnel proof', {
+    settings: providerSettings, provider: time => time < 8000 ? 'registering' : time < 42000 ? 'connecting' : 'ready'
+  }, async app => {
+    app.expect('Starting');
+    assert.match(app.detail, /注册/);
+    await app.advance(35000);
+    app.expect('Starting');
+    assert.equal(app.probes, 0);
+    assert.equal(app.notices, 0);
+    app.ui.detach();
+    await app.attach();
+    app.expect('Starting');
+    await app.advance(8000);
+    app.expect('Connected');
+    assert.equal(app.probes, 2);
+    assert.equal(app.ui.activeRoute(), routeKey);
+  });
+  await check('provider ready cannot replace HTTPS validation', {
+    settings: providerSettings, provider: () => 'ready', noReply: true
+  }, app => app.expect('Failed'));
+  await check('cancel while provider searches releases the TUN immediately', {
+    settings: { ...providerSettings, chainMode: 'psiphon', chainConsent: 'psiphon' }, provider: () => 'searching'
+  }, async app => {
+    assert.match(app.detail, /查找/);
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.destroyed, 1);
+    await app.advance(6000);
+    assert.equal(app.commands.length, 1);
+    assert.equal(app.probes, 0);
+  });
+  await check('provider deadline is bounded across status changes', {
+    settings: providerSettings, provider: time => time % 2000 ? 'connecting' : 'registering'
+  }, async app => {
+    await app.advance(191000);
+    app.expect('Failed');
+    assert.match(app.detail, /超时/);
+    assert.equal(app.probes, 0);
+  });
+  for (const stage of ['failed', '', 'PRIVATE_UNKNOWN']) {
+    await check('provider rejects unavailable or unexpected status', {
+      settings: providerSettings, provider: () => stage
+    }, app => {
+      app.expect('Failed');
+      assert.equal(app.probes, 0);
+    });
+  }
+  for (const error of [28, 29]) {
+    await check('provider setup error ' + error, { settings: providerSettings, error }, app => {
+      app.expect('Failed');
+      assert.match(app.detail, /服务商/);
+    });
+  }
+  for (const setupError of ['请在链式代理设置中确认服务商授权', 'PRIVATE_ERROR']) {
+    await check('provider preflight rejects invalid consent before creating TUN', {
+      settings: providerSettings, setupError
+    }, app => {
+      app.expect('Failed');
+      assert.equal(app.sockets, 0);
+    });
+  }
+  await check('invalid selection', { error: 14 }, app => app.expect('Failed'));
+  await check('balanced connections have no unique active node, manual selection is still exact',
+    { auto: true, distributed: true, recent: 0 }, async app => {
+      await app.advance(3500);
+      app.expect('Connected');
+      const auto = await app.node('status');
+      assert.equal(auto.distributed, true);
+      assert.equal(auto.active, -1);
+      assert.equal(auto.recent, 0);
+      const manual = await app.node('select', 0);
+      assert.equal(manual.distributed, false);
+      assert.equal(manual.active, 0);
+      assert.equal(manual.recent, -1);
+      assert.equal((await app.node('select', -1)).distributed, true);
+    });
+  await check('automatic start waits for first usable route', { auto: true, pathReadyAt: 2100,
+    settings: { notify: true } }, async app => {
+    app.expect('Starting');
+    await app.advance(2000);
+    app.expect('Starting');
+    assert.equal(app.notices, 0);
+    await app.advance(1600);
+    app.expect('Connected');
+    assert.equal((await app.node('status')).selected, -1);
+    assert.equal(app.sockets, 1);
+    assert.equal(app.stopped, 0);
+  });
+  await check('automatic startup deadline is not extended by retries',
+    { auto: true, pathReadyAt: 31000 }, async app => {
+      await app.advance(29900);
+      app.expect('Starting');
+      await app.advance(200);
+      app.expect('Failed');
+      assert.ok(app.probes > 2 && app.probes <= 24);
+    });
+  await check('manual cold start returns immediately on failure', { pathReadyAt: 2100 },
+    app => app.expect('Failed'));
+  await check('automatic cold start immediately rejects bypass', { auto: true, address: '10.0.0.2' },
+    app => app.expect('Failed'));
+  await check('cancelling startup stops automatic retries', { auto: true, pathReadyAt: 2300 }, async app => {
+    app.expect('Starting');
+    await app.ui.disconnect();
+    await app.advance(35000);
+    app.expect('Idle');
+    assert.equal(app.probes, 2);
+  });
+  await check('cancel while core starts', { delay: true }, async app => {
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Stopping');
+    assert.equal(app.destroyed, 0);
+    app.resume();
+    await app.advance(0);
+    app.expect('Idle');
+  });
+  await check('system revocation', {}, async app => { app.revoke(); await app.advance(0); app.expect('Idle'); });
+  await check('task removed', {}, async app => {
+    app.expect('Connected');
+    app.ui.detach();
+    app.removed();
+    await app.advance(0);
+    assert.equal(app.destroyed, 1);
+  });
+  await check('owner socket closes', {}, async app => {
+    app.expect('Connected');
+    app.ui.detach();
+    app.kill();
+    await app.advance(0);
+    assert.equal(app.destroyed, 1);
+  });
+  await check('owner PID disappears', { noSocket: true }, async app => {
+    app.expect('Connected');
+    app.ui.detach();
+    app.alive = false;
+    await app.advance(4100);
+    assert.equal(app.destroyed, 1);
+  });
+  await check('settings, inclusion and notifications', {
+    settings: { appMode: 'include', apps: ['PRIVATE_APP'], mtu: 1430, notify: true }
+  }, async app => {
+    app.expect('Connected');
+    assert.deepEqual(app.config.trustedApplications, ['PRIVATE_APP', 'test.local']);
+    assert.equal(app.config.blockedApplications, undefined);
+    await app.advance(1800);
+    assert.ok(app.notices > 0);
+    await app.ui.disconnect();
+    await app.advance(0);
+    assert.equal(app.noticeClosed, 1);
+  });
+  await check('no connected notification before proof', { settings: { notify: true }, noReply: true }, app => {
+    app.expect('Failed');
+    assert.equal(app.notifying, undefined);
+    assert.equal(app.notices, 0);
+  });
+  await check('application exclusion preserves UI path', {
+    settings: { appMode: 'exclude', apps: ['test.local', 'PRIVATE_OTHER'] }
+  }, app => {
+    app.expect('Connected');
+    assert.equal(app.config.trustedApplications, undefined);
+    assert.deepEqual(app.config.blockedApplications, ['PRIVATE_OTHER']);
+  });
+  await check('reject empty inclusion before creating TUN', { settings: { appMode: 'include' } }, app => {
+    app.expect('Failed');
+    assert.equal(app.sockets, 0);
+  });
+  await check('capture IPv6 even if disabled', { settings: { ipv6: false }, unreachable6: true }, app => {
+    app.expect('Connected');
+    assert.equal(app.config.isIPv6Accepted, true);
+    assert.equal(app.config.routes.length, 2);
+  });
+  await check('unexpected IPv6 success when disabled', { settings: { ipv6: false } }, app => app.expect('Failed'));
+  await check('connection tests, transfer test and cancel', {}, async app => {
+    assert.equal((await app.node('test')).testing, true);
+    assert.equal((await app.node('status')).testing, true);
+    assert.equal((await app.node('cancel')).testing, false);
+    const result = await app.node('speed', 1);
+    assert.equal(result.testing, true);
+    assert.deepEqual(result.uploads, [5432100, 5432101, 5432102]);
+    assert.equal(result.other, undefined);
+    assert.equal((await app.node('cancel')).testing, false);
+    assert.equal((await app.node('network')).code, 20);
+    assert.equal((await app.node('select', 17)).code, 20);
+  });
+  await check('4096-node measurements with reordered events', { count: 4096, reverse: true }, async app => {
+    const result = await app.node('status');
+    assert.ok(app.resultParts > 1);
+    assert.equal(result.delays.length, 4096);
+    assert.equal(result.uploads[4095], 5432100 + 4095);
+    assert.equal(result.downloads[4095], 123456789 + 4095);
+  });
+  await check('select and automatic mode preserve the TUN', {}, async app => {
+    assert.equal((await app.node('select', 2)).selected, 2);
+    assert.equal(app.saved, 'PRIVATE_NODE2');
+    const auto = await app.node('select', -1);
+    assert.equal(auto.selected, -1);
+    assert.equal(auto.active, 1);
+    assert.equal(app.saved, '#hdy-auto#');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.stopped, 0);
+  });
+  await check('failed node retains current selection', { selectionFailure: true }, async app => {
+    assert.equal((await app.node('select', 2)).code, 21);
+    assert.equal(app.selected, 0);
+    assert.equal(app.saved, '');
+    app.expect('Connected');
+  });
+  await check('rollback on selection storage error', { storeFailure: true }, async app => {
+    assert.equal((await app.node('select', 1)).code, 25);
+    assert.deepEqual(app.commands, ['select', 'rollback']);
+    assert.equal(app.selected, 0);
+    app.expect('Connected');
+  });
+  await check('stop if rollback also fails', { storeFailure: true, rollbackFailure: true }, async app => {
+    await app.node('select', 1);
+    await app.advance(0);
+    app.expect('Failed');
+  });
+  await check('late selection cannot overwrite a closed session', { delaySwitch: true }, async app => {
+    const changing = app.node('select', 2);
+    await app.advance(0);
+    assert.equal((await app.node('select', 1)).code, 23);
+    await app.ui.disconnect();
+    await app.advance(0);
+    assert.equal((await changing).code, 22);
+    app.resumeSwitch();
+    await app.advance(0);
+    assert.equal(app.saved, '');
+    assert.equal((await app.node('status')).code, 19);
+    app.expect('Idle');
+  });
+  await check('command deadline does not discard a committed switch', { dropReply: true }, async app => {
+    const switching = app.node('select', 2);
+    await app.advance(15500);
+    assert.equal((await switching).code, 24);
+    assert.equal(app.saved, 'PRIVATE_NODE2');
+    app.expect('Connected');
+  });
+  await check('Wi-Fi to cellular, transient loss and recovery', {}, async app => {
+    app.network(0);
+    await app.advance(1000);
+    assert.match(app.detail, /等待恢复/);
+    app.network(12);
+    app.network(13);
+    await app.advance(2500);
+    assert.deepEqual(app.commands, ['network']);
+    assert.equal(app.probes, 4);
+    assert.equal(app.detail, '');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.stopped, 0);
+    app.expect('Connected');
+  });
+  await check('suspended UI receives no checks, resumes in place', {}, async app => {
+    app.background();
+    app.staleQuery();
+    app.network(12);
+    await app.advance(65000);
+    assert.equal(app.probes, 2);
+    assert.equal(app.samples.length, 0);
+    assert.equal(app.stopped, 0);
+    assert.deepEqual(app.commands, ['network']);
+    app.foreground();
+    await app.advance(2500);
+    assert.equal(app.probes, 4);
+    app.expect('Connected');
+  });
+  await check('recreated UI recovers a verified session during outage', {}, async app => {
+    await app.node('select', 2);
+    app.ui.detach();
+    app.offline = true;
+    await app.attach();
+    app.expect('Connected');
+    assert.match(app.detail, /HTTPS/);
+    assert.equal(app.stopped, 0);
+    assert.equal((await app.node('status')).selected, 2);
+    app.offline = false;
+    await app.advance(2600);
+    assert.equal(app.detail, '');
+    assert.equal(app.sockets, 1);
+  });
+  const resumed = {};
+  await check('recreated UI refuses a bypassing session', resumed, async app => {
+    app.ui.detach();
+    resumed.address = '10.0.0.8';
+    await app.attach();
+    app.expect('Failed');
+  });
+  await check('temporary outage keeps TUN while retrying', {}, async app => {
+    app.offline = true;
+    app.ui.recheck();
+    await app.advance(200);
+    assert.match(app.detail, /重试/);
+    assert.equal(app.stopped, 0);
+    app.offline = false;
+    await app.advance(2600);
+    assert.equal(app.detail, '');
+    app.expect('Connected');
+  });
+  await check('manual check after foreground recovery exhausted', {}, async app => {
+    app.background();
+    app.offline = true;
+    await app.advance(1000);
+    app.foreground();
+    await app.advance(20000);
+    app.expect('Connected');
+    assert.match(app.detail, /HTTPS/);
+    app.offline = false;
+    app.ui.recheck();
+    await app.advance(100);
+    assert.equal(app.detail, '');
+    assert.equal(app.sockets, 1);
+  });
+  await check('recheck uses the new path even with an older probe in flight', {}, async app => {
+    app.holdProbe = true;
+    app.ui.recheck();
+    await app.advance(10);
+    assert.equal(typeof app.resumeProbe, 'function');
+    await app.node('select', 2);
+    app.ui.recheck();
+    await app.advance(10);
+    assert.equal(app.probes, 5);
+    app.resumeProbe();
+    await app.advance(10);
+    assert.equal(app.probes, 5);
+    assert.equal(app.detail, '');
+    app.expect('Connected');
+  });
+  const policy = {};
+  await check('a physical-network response during recovery is fatal', policy, async app => {
+    policy.address = '10.0.0.9';
+    app.ui.recheck();
+    await app.advance(10);
+    app.expect('Failed');
+  });
+  await guardTests();
+  await reloadTests();
+}
+
+function expectBlock(app, allowLan = true) {
+  app.expect('Blocked');
+  assert.equal(app.sockets, 1);
+  assert.equal(app.destroyed, 0);
+  assert.equal(app.ui.activeRoute(), '');
+  assert.ok(app.ui.connectedSession());
+  assert.equal(app.starts.at(-1).config, allowLan ? '#hdy-block-lan#' : '#hdy-block#');
+  assert.equal(app.starts.at(-1).fd, app.fd);
+  assert.notEqual(app.notifying, true);
+}
+
+async function guardTests() {
+  const protectedSettings = { killSwitch: true, notify: true, cnDirect: true };
+  const stopped = { settings: protectedSettings, stats: { stopped: 1 } };
+  await check('native packet loop exits in background, block until an explicit retry', stopped, async app => {
+    app.expect('Connected');
+    app.background();
+    await app.advance(800);
+    expectBlock(app);
+    assert.match(app.detail, /核心已停止/);
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.samples.length, 0);
+    stopped.stats.stopped = 0;
+    app.foreground();
+    await app.advance(20000);
+    expectBlock(app);
+    app.ui.reload(true);
+    await app.advance(1000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.starts.length, 3);
+    assert.equal(app.probes, 4);
+  });
+  await check('native packet loop exits without protection, release the TUN', {
+    stats: { stopped: 1 }
+  }, async app => {
+    await app.advance(800);
+    app.expect('Failed');
+    assert.match(app.detail, /核心已停止/);
+    assert.equal(app.destroyed, 1);
+  });
+  for (const blocked of [false, true]) {
+    await check('lost heartbeat invalidates the reported ' + (blocked ? 'block' : 'connection') +
+      ' but retains the TUN', { settings: protectedSettings, noReply: blocked }, async app => {
+      app.expect(blocked ? 'Blocked' : 'Connected');
+      app.dropStatus = true;
+      await app.advance(40000);
+      app.expect('Unconfirmed');
+      assert.match(app.detail, /无响应/);
+      assert.equal(app.ui.activeRoute(), '');
+      assert.equal(app.ui.connectedSession(), '');
+      assert.equal(app.ui.settingsSession(), '');
+      assert.equal((await app.node('status')).code, 19);
+      assert.deepEqual(app.signals.slice(-2), ['Fault', 'Query']);
+      app.ui.reload(true);
+      await app.advance(60000);
+      app.expect('Unconfirmed');
+      assert.equal(app.destroyed, 0);
+      assert.equal(app.starts.length, 2);
+      assert.ok(!app.signals.includes('Stop'));
+      assert.ok(!app.states.includes('Stopping'));
+      assert.ok(app.signals.filter(signal => signal === 'Fault').length > 1);
+      app.dropStatus = false;
+      await app.advance(10000);
+      expectBlock(app);
+      assert.equal(app.starts.length, 2);
+    });
+  }
+  await check('retry a lost fault after the foreground event channel recovers', {
+    settings: protectedSettings
+  }, async app => {
+    app.dropCommands = app.dropStatus = true;
+    await app.advance(40000);
+    app.expect('Unconfirmed');
+    assert.equal(app.starts.length, 1);
+    app.background();
+    await app.advance(0);
+    const count = app.signals.length;
+    await app.advance(60000);
+    assert.equal(app.signals.length, count);
+    app.dropCommands = app.dropStatus = false;
+    app.foreground();
+    await app.advance(0);
+    expectBlock(app);
+    assert.ok(!app.signals.includes('Stop'));
+  });
+  await check('explicit stop remains available when no status can be confirmed', {
+    settings: protectedSettings
+  }, async app => {
+    app.dropCommands = app.dropStatus = true;
+    await app.advance(65000);
+    app.expect('Unconfirmed');
+    assert.equal(app.destroyed, 0);
+    assert.ok(!app.signals.includes('Stop'));
+    await app.ui.disconnect();
+    await app.advance(4000);
+    app.expect('Idle');
+    assert.equal(app.signals.at(-1), 'Stop');
+    assert.equal(app.destroyed, 1);
+  });
+  await check('heartbeat failure still releases a VPN without protection', {}, async app => {
+    app.dropStatus = true;
+    await app.advance(45000);
+    app.expect('Failed');
+    assert.equal(app.destroyed, 1);
+    assert.ok(!app.signals.includes('Fault'));
+    assert.ok(!app.states.includes('Unconfirmed'));
+  });
+  for (const reason of ['deny', 'createFailure']) {
+    await check('no protection before the system grants a TUN: ' + reason,
+      { settings: protectedSettings, [reason]: true }, app => {
+        app.expect('Failed');
+        if (reason === 'createFailure') assert.match(app.detail, /已有 VPN 连接/);
+        assert.ok(!app.states.includes('Blocked'));
+        assert.equal(app.sockets, 0);
+        assert.equal(app.starts.length, 0);
+      });
+  }
+  const missing = { missing: true, settings: { ...protectedSettings,
+    appMode: 'include', apps: ['PRIVATE_APP'], killSwitchAllowLan: false } };
+  await check('capture selected apps before reading the profile, retry on the same TUN', missing, async app => {
+    expectBlock(app, false);
+    assert.deepEqual(app.config.trustedApplications, ['PRIVATE_APP', 'test.local']);
+    assert.equal(app.starts.length, 1);
+    assert.equal(app.probes, 0);
+    assert.equal((await app.node('status')).code, 19);
+    assert.equal(app.notices, 0);
+    const id = app.ui.connectedSession();
+    missing.missing = false;
+    app.ui.reload(true);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.ui.connectedSession(), id);
+    assert.equal(app.sockets, 1);
+    assert.equal(app.stopped, 1);
+    assert.equal(app.starts[1].fd, app.starts[0].fd);
+    assert.equal(app.starts[1].config.cnDirect, false);
+    assert.equal(app.settings.cnDirect, true);
+    assert.equal(app.notifying, true);
+    assert.equal(app.probes, 2);
+  });
+  const invalid = { error: 14, settings: { ...protectedSettings, appMode: 'exclude', apps: ['PRIVATE_OTHER'] } };
+  await check('startup error blocks until retry or explicit disconnect', invalid, async app => {
+    expectBlock(app);
+    assert.deepEqual(app.config.blockedApplications, ['PRIVATE_OTHER']);
+    assert.equal(app.stopped, 1);
+    assert.equal(app.starts[0].fd, app.starts[1].fd);
+    app.background();
+    app.network(12);
+    app.updatedRules();
+    await app.advance(65000);
+    app.foreground();
+    await app.advance(46000);
+    expectBlock(app);
+    assert.equal(app.probes, 0);
+    assert.equal(app.starts.length, 2);
+    app.ui.detach();
+    await app.attach();
+    expectBlock(app);
+    app.ui.reload();
+    await app.advance(0);
+    expectBlock(app);
+    assert.equal(app.starts.length, 4);
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.destroyed, 1);
+  });
+  await check('guard startup failure still retains the captured descriptor', {
+    settings: protectedSettings, noReply: true, guardError: 15
+  }, async app => {
+    expectBlock(app);
+    assert.match(app.detail, /局域网/);
+    await app.advance(60000);
+    expectBlock(app);
+    assert.equal(app.starts.length, 2);
+  });
+  await check('automatic startup timeout under protection installs the guard', {
+    settings: protectedSettings, auto: true, pathReadyAt: 40000
+  }, async app => {
+    app.expect('Starting');
+    await app.advance(31000);
+    expectBlock(app);
+    const probes = app.probes;
+    await app.advance(30000);
+    assert.equal(app.probes, probes);
+    expectBlock(app);
+  });
+  await check('transient recheck failures recover, four consecutive failures block traffic', {
+    settings: protectedSettings
+  }, async app => {
+    app.offline = true;
+    app.ui.recheck();
+    await app.advance(3000);
+    app.expect('Connected');
+    assert.match(app.detail, /重试/);
+    app.offline = false;
+    await app.advance(5000);
+    assert.equal(app.detail, '');
+    assert.equal(app.starts.length, 1);
+    const probes = app.probes;
+    app.offline = true;
+    app.ui.recheck();
+    await app.advance(17499);
+    app.expect('Connected');
+    assert.equal(app.probes - probes, 6);
+    await app.advance(1);
+    expectBlock(app);
+    assert.equal(app.probes - probes, 8);
+  });
+  const bypass = { settings: protectedSettings };
+  await check('unexpected IPv6 bypass replaces the proxy, never the system routes', bypass, async app => {
+    app.expect('Connected');
+    assert.equal(app.notifying, true);
+    bypass.address6 = '2001:db8::1';
+    app.ui.recheck();
+    await app.advance(0);
+    expectBlock(app);
+    bypass.address6 = undefined;
+    app.ui.reload();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.notifying, true);
+    assert.equal(app.starts.length, 3);
+  });
+  for (const action of ['removed', 'kill', 'revoke']) {
+    await check('guard releases on ' + action + ' but not ordinary backgrounding', {
+      settings: protectedSettings, noReply: true
+    }, async app => {
+      app.background();
+      await app.advance(600000);
+      expectBlock(app);
+      app.ui.detach();
+      app[action]();
+      await app.advance(5000);
+      assert.equal(app.destroyed, 1);
+      assert.equal(app.starts.length, 2);
+    });
+  }
+  await check('owner removal during guard installation waits for native completion', {
+    settings: protectedSettings, error: 14, delayGuard: true
+  }, async app => {
+    assert.equal(typeof app.resumeGuard, 'function');
+    app.ui.detach();
+    app.removed();
+    await app.advance(100);
+    assert.equal(app.destroyed, 0);
+    app.resumeGuard();
+    await app.advance(0);
+    assert.equal(app.destroyed, 1);
+    assert.equal(app.starts.length, 2);
+  });
+  await check('a recreated UI can stop a pending guard without waiting for its timeout', {
+    settings: protectedSettings, error: 14, delayGuard: true
+  }, async app => {
+    app.ui.detach();
+    await app.attach();
+    app.expect('Starting');
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Stopping');
+    app.resumeGuard();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.destroyed, 1);
+  });
+  await check('changing subscription in protected mode retains the session and descriptor', {
+    settings: protectedSettings
+  }, async app => {
+    const session = app.ui.connectedSession();
+    app.content = 'PRIVATE_CHANGED';
+    app.ui.restart(session);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.ui.connectedSession(), session);
+    assert.equal(app.sockets, 1);
+    assert.equal(app.starts.at(-1).body, app.content);
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.reloads.length, 0);
+    assert.equal(app.probes, 4);
+  });
+}
+
+async function reloadTests() {
+  await check('policy reload stays private, rechecks the new route and retains counters', {}, async app => {
+    const session = app.ui.connectedSession();
+    await app.advance(1000);
+    assert.deepEqual(app.samples.at(-1), [120, 190]);
+    app.settings.dns = 'quad9';
+    app.settings.notify = true;
+    app.settings.rules[0].name = 'PRIVATE_UPDATED';
+    app.key = Buffer.alloc(32, 73).toString('base64');
+    app.holdProbe = true;
+    app.ui.reload();
+    await app.advance(0);
+    app.expect('Reloading');
+    assert.equal(app.ui.activeRoute(), '');
+    assert.equal((await app.node('test')).code, 19);
+    assert.equal(app.notifying, undefined);
+    app.resumeProbe();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.notifying, true);
+    assert.equal(app.ui.connectedSession(), session);
+    assert.equal(app.ui.activeRoute(), app.key);
+    assert.equal(app.probes, 4);
+    assert.equal(app.reloads[0].dns, 'quad9');
+    assert.equal(app.reloads[0].rules[0].name, 'PRIVATE_UPDATED');
+    app.settings.notify = false;
+    app.ui.reload();
+    await app.advance(1000);
+    assert.equal(app.notifying, false);
+    assert.deepEqual(app.samples.at(-1), [120, 190]);
+    assert.deepEqual(app.commands, ['reload', 'reload']);
+    assert.equal(app.starts.length, 1);
+    assert.equal(app.stopped, 0);
+    assert.equal(app.sockets, 1);
+  });
+  await check('reload code 30 rebuilds Go with the saved node on the original descriptor', {
+    reloadCode: 30
+  }, async app => {
+    await app.node('select', 2);
+    await app.advance(1000);
+    app.settings.tlsPadding = true;
+    app.ui.reload();
+    await app.advance(1000);
+    app.expect('Connected');
+    assert.equal(app.reloads.length, 1);
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.starts[1].fd, app.starts[0].fd);
+    assert.equal(app.starts[1].node, 'PRIVATE_NODE2');
+    assert.equal(app.starts[1].config.tlsPadding, true);
+    assert.equal(app.stopped, 1);
+    assert.equal(app.sockets, 1);
+    assert.equal(app.destroyed, 0);
+    assert.deepEqual(app.samples.at(-1), [240, 380]);
+    assert.equal(app.probes, 4);
+  });
+  await check('explicit system MTU and app scope rebuild replaces the TUN once', {
+    settings: { killSwitch: true }
+  }, async app => {
+    const session = app.ui.connectedSession();
+    Object.assign(app.settings, { mtu: 1390, appMode: 'exclude', apps: ['PRIVATE_APP'] });
+    app.ui.restart(session, true);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.notEqual(app.ui.connectedSession(), session);
+    assert.equal(app.destroyed, 1);
+    assert.equal(app.sockets, 2);
+    assert.equal(app.config.mtu, 1390);
+    assert.deepEqual(app.config.blockedApplications, ['PRIVATE_APP']);
+    assert.notEqual(app.starts[0].fd, app.starts[1].fd);
+  });
+  await check('turning protection on and off changes the active route but preserves preferences', {
+    settings: { cnDirect: true }
+  }, async app => {
+    for (const enabled of [true, false]) {
+      app.settings.killSwitch = enabled;
+      app.ui.reload();
+      await app.advance(0);
+      app.expect('Connected');
+      assert.equal(app.reloads.at(-1).cnDirect, !enabled);
+      assert.equal(app.settings.cnDirect, true);
+    }
+    app.offline = true;
+    app.ui.reload();
+    await app.advance(0);
+    app.expect('Failed');
+    assert.equal(app.starts.length, 1);
+    assert.equal(app.destroyed, 1);
+  });
+  for (const failure of [{ reloadCode: 14 }, { reloadThrows: true }, { noReply: true }]) {
+    const opts = {};
+    await check('enabling protection captures reload failure: ' + Object.keys(failure)[0],
+      opts, async app => {
+        Object.assign(opts, failure);
+        app.settings.killSwitch = true;
+        app.settings.killSwitchAllowLan = false;
+        app.ui.reload();
+        await app.advance(0);
+        expectBlock(app, false);
+        assert.equal(app.reloads.length, 1);
+        assert.equal(app.starts.length, 2);
+      });
+  }
+  const delayed = { delayReload: true };
+  await check('consecutive saves coalesce into one reload of the latest settings', delayed, async app => {
+    const session = app.ui.settingsSession();
+    assert.ok(session);
+    app.settings.dns = 'google';
+    app.ui.reload();
+    await app.advance(0);
+    app.expect('Reloading');
+    assert.equal(app.ui.settingsSession(), session);
+    for (const dns of ['quad9', 'dnspod', 'alidns']) {
+      app.settings.dns = dns;
+      app.ui.reload();
+    }
+    await app.advance(0);
+    assert.equal(app.reloads.length, 1);
+    delayed.delayReload = false;
+    app.resumeReload();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.deepEqual(app.reloads.map(config => config.dns), ['google', 'alidns']);
+    assert.equal(app.ui.settingsSession(), session);
+    assert.equal(app.starts.length, 1);
+    assert.equal(app.probes, 6);
+  });
+  await check('queued subscription replacement takes precedence over later policy edits', {
+    delayReload: true, settings: { killSwitch: true }
+  }, async app => {
+    app.ui.reload();
+    await app.advance(0);
+    app.content = 'PRIVATE_CHANGED';
+    app.ui.reload(true);
+    app.settings.fakeDns = true;
+    app.ui.reload();
+    app.resumeReload();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.reloads.length, 1);
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.starts[1].config.fakeDns, true);
+    assert.equal(app.starts[1].body, app.content);
+    assert.equal(app.sockets, 1);
+  });
+  for (const action of ['disconnect', 'removed', 'revoke']) {
+    await check('cancel in-flight reload and queued fallback on ' + action, {
+      delayReload: true, reloadCode: 30, settings: { killSwitch: true }
+    }, async app => {
+      app.ui.reload();
+      await app.advance(0);
+      app.expect('Reloading');
+      app.ui.reload(true);
+      if (action === 'disconnect') await app.ui.disconnect();
+      else app[action]();
+      await app.advance(0);
+      app.expect('Stopping');
+      assert.equal(app.ui.settingsSession(), '');
+      assert.equal(app.destroyed, 0);
+      app.resumeReload();
+      await app.advance(60000);
+      app.expect('Idle');
+      assert.equal(app.starts.length, 1);
+      assert.equal(app.reloads.length, 1);
+      assert.equal(app.probes, 2);
+      assert.equal(app.destroyed, 1);
+    });
+  }
+  await check('system rule update triggers a reload and coalesces changes while starting', {
+    delay: true
+  }, async app => {
+    app.expect('Starting');
+    app.updatedRules();
+    app.updatedRules();
+    await app.advance(0);
+    assert.equal(app.reloads.length, 0);
+    app.resume();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.reloads.length, 1);
+    app.updatedRules();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.reloads.length, 2);
+    assert.equal(app.probes, 6);
+    assert.equal(app.sockets, 1);
+  });
+  const concurrent = { delayReload: true, settings: { killSwitch: true } };
+  await check('a background rule update cannot discard a queued subscription replacement', concurrent, async app => {
+    app.ui.reload();
+    await app.advance(0);
+    app.updatedRules();
+    app.content = 'PRIVATE_CHANGED';
+    app.ui.restart(app.ui.settingsSession());
+    concurrent.delayReload = false;
+    await app.advance(0);
+    app.resumeReload();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.starts.at(-1).body, app.content);
+    assert.equal(app.sockets, 1);
+  });
+  await check('reattaching the UI during reload still requires fresh route proof', {
+    delayReload: true, settings: { killSwitch: true }
+  }, async app => {
+    app.ui.reload();
+    await app.advance(0);
+    app.ui.detach();
+    await app.attach();
+    app.expect('Reloading');
+    app.offline = true;
+    app.resumeReload();
+    await app.advance(0);
+    expectBlock(app);
+    assert.equal(app.probes, 4);
+  });
+  for (const reattach of [false, true]) {
+    await check('a timeout cannot release protection during ' + (reattach ? 'reattachment' : 'activation'), {
+      delayReload: true, settings: { killSwitch: reattach }
+    }, async app => {
+      app.settings.killSwitch = true;
+      app.ui.reload();
+      await app.advance(0);
+      if (reattach) {
+        app.ui.detach();
+        await app.attach();
+      }
+      app.expect('Reloading');
+      // Hold the command across the 30 s deadline and, after reattachment,
+      // another four heartbeat periods. The TUN must survive both.
+      await app.advance(reattach ? 75000 : 30500);
+      assert.equal(app.destroyed, 0);
+      assert.ok(!app.states.includes('Stopping'));
+      app.resumeReload();
+      await app.advance(0);
+      expectBlock(app);
+    });
+  }
+}
+
+// A pending Promise with only virtual timers does not keep Node alive.
+process.once('beforeExit', () => {
+  if (pendingTest && !process.exitCode) {
+    console.error('UNRESOLVED', pendingTest);
+    process.exitCode = 1;
+  }
+});
+main().catch(error => { console.error(error); process.exitCode = 1; });

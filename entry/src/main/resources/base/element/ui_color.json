@@ -1,0 +1,52 @@
+{
+  "color": [
+    {
+      "name": "ui_background",
+      "value": "#FAF8FF"
+    },
+    {
+      "name": "ui_surface",
+      "value": "#EFEEF6"
+    },
+    {
+      "name": "ui_text",
+      "value": "#1B1B21"
+    },
+    {
+      "name": "ui_secondary",
+      "value": "#464650"
+    },
+    {
+      "name": "ui_divider",
+      "value": "#C7C5D0"
+    },
+    {
+      "name": "ui_accent",
+      "value": "#4759A7"
+    },
+    {
+      "name": "ui_container",
+      "value": "#DDE1FF"
+    },
+    {
+      "name": "ui_selected",
+      "value": "#DDE1F9"
+    },
+    {
+      "name": "ui_control",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "ui_error",
+      "value": "#BA1A1A"
+    },
+    {
+      "name": "ui_map",
+      "value": "#0F182640"
+    },
+    {
+      "name": "ui_sky",
+      "value": "#66FFFFFF"
+    }
+  ]
+}

@@ -1,0 +1,1015 @@
+// Run in PowerShell from the repository root:
+//   & .\tools\harmonyos-windows\scripts\Use-DevEco.ps1
+//   node .\tools\Test-Profiles.cjs
+// Transpile the actual ArkTS modules. HTTP and native parsing use synthetic
+// fixtures. SQLite executes the production SQL in memory, without device data.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { randomUUID, createHash } = require('node:crypto');
+if (!process.env.DEVECO_SDK_HOME) throw Error('Run Use-DevEco.ps1 first.');
+const ts = require(path.join(process.env.DEVECO_SDK_HOME,
+  'default/openharmony/ets/build-tools/ets-loader/node_modules/typescript'));
+const compile = name => {
+  const code = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/profiles', name + '.ets'), 'utf8');
+  const js = ts.transpileModule(code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText;
+  return new Function('exports', 'require', 'Date', 'canIUse', 'setTimeout', js);
+};
+const loadSubscription = compile('Subscription');
+const loadStore = compile('ProfileStore');
+const loadFilter = compile('ProfileFilter');
+const keep = {};
+compile('KeepTop')(keep);
+const nodeRegion = {};
+compile('../components/NodeRegion')(nodeRegion);
+const report = {};
+compile('ProfileReport')(report);
+const schedule = {};
+compile('ProfileSchedule')(schedule, () => ({}), Date);
+const settings = {};
+compile('../settings/SettingsStore')(settings, () => ({}), Date);
+
+const url = 'https://profiles.invalid/list?token=PRIVATE_TOKEN';
+const names = ['East', "West's node"];
+const usage = { upload: 12, download: 34, total: 1000, expire: 2000000000 };
+const response = (body, header = {}, status = 200) => ({ responseCode: status, result: body, header });
+const transportError = () => { throw Error('PRIVATE_TRANSPORT ' + url); };
+
+// Each ArkTS module instance retains its own connection cache, as in the two
+// app processes. This adapter tests schema, bindings and ordering, not S3 encryption.
+function fixture() {
+  const db = new DatabaseSync(':memory:');
+  let time = 1700000000000;
+  const clock = class extends Date { static now() { return ++time; } };
+  const api = { db, requests: [], pauses: [], replies: [], opens: [], liveCursors: 0, liveHttp: 0 };
+  const relationalStore = {
+    SecurityLevel: { S3: 3 },
+    RdbPredicates: class {
+      constructor(table) {
+        this.table = table;
+        this.conditions = [];
+      }
+      equalTo(col, value) {
+        this.conditions.push([col, value]);
+        return this;
+      }
+    },
+    async getRdbStore(context, config) {
+      api.opens.push(config);
+      if (api.locked) throw Error('PRIVATE_DATABASE');
+      return {
+        async executeSql(sql, args = []) {
+          db.prepare(sql).run(...args);
+        },
+        async update(values, predicates) {
+          api.beforeUpdate?.();
+          const setters = Object.keys(values).map(key => key + '=?').join(', ');
+          const where = predicates.conditions.map(([key]) => key + '=?').join(' AND ');
+          const args = predicates.conditions.map(([, value]) => value);
+          return db.prepare('UPDATE ' + predicates.table + ' SET ' + setters + ' WHERE ' + where)
+            .run(...Object.values(values), ...args).changes;
+        },
+        async queryByStep(sql, args = []) {
+          const statement = db.prepare(sql);
+          statement.setReturnArrays(true);
+          const rows = statement.all(...args);
+          let index = -1;
+          api.liveCursors++;
+          return {
+            goToNextRow: () => ++index < rows.length,
+            getString: col => rows[index][col],
+            getLong: col => rows[index][col],
+            close: () => api.liveCursors--
+          };
+        }
+      };
+    }
+  };
+  const http = {
+    RequestMethod: { GET: 'GET' },
+    HttpDataType: { STRING: 'STRING' },
+    createHttp() {
+      api.liveHttp++;
+      return {
+        async request(source, options) {
+          api.requests.push({ source, options });
+          const next = api.replies.shift();
+          return typeof next === 'function' ? next() : next;
+        },
+        destroy: () => api.liveHttp--
+      };
+    }
+  };
+  const util = {
+    generateRandomUUID: randomUUID,
+    TextDecoder: { create: enc => ({ decodeToString: bytes => new TextDecoder(enc).decode(bytes) }) },
+    TextEncoder: { create: () => ({ encodeInto: text => new TextEncoder().encode(text) }) },
+    Base64Helper: class {
+      decodeSync(text) { return Buffer.from(text, 'base64'); }
+      encodeToStringSync(data) { return Buffer.from(data).toString('base64'); }
+    }
+  };
+  const core = {
+    async unlock(body, password) {
+      return password === 'TEST_PASSWORD' && body.startsWith('henc://') ? 'PRIVATE_LOCAL' : '';
+    },
+    async digest(input) { return createHash('sha256').update(input).digest('base64'); },
+    async parse(body) {
+      if (body.startsWith('#!hdy-local-profile-filter-v1 ')) {
+        const [header, raw] = body.split('\n');
+        const filter = JSON.parse(header.slice(header.indexOf(' ') + 1));
+        const parsed = JSON.parse(await this.parse(raw));
+        const nodes = parsed.nodes.filter(n => !filter.dropNames.includes(n));
+        return JSON.stringify({ ...parsed, code: nodes.length ? 0 : 13, nodes,
+          filtered: parsed.nodes.length - nodes.length });
+      }
+      switch (body) {
+        case 'PRIVATE_FLAGS': return JSON.stringify({code:0,nodes:['🇫🇷 X','A🇦🇹🇩🇪','DE'],types:['socks','vless','socks'],
+          transports:['','grpc',''],security:['','reality','']});
+        case 'henc://PRIVATE_SEALED':
+        case '{"_enc":"PRIVATE_FIELDS"}':
+        case 'PRIVATE_ORIGINAL': return JSON.stringify({ code: 0, nodes: names });
+        case 'PRIVATE_UPDATED': return JSON.stringify({ code: 0, nodes: ['North', names[1]] });
+        case 'PRIVATE_REPLACED': return JSON.stringify({ code: 0, nodes: ['South'] });
+        case 'PRIVATE_LOCAL': return JSON.stringify({ code: 0, nodes: ['Local'] });
+        case 'PRIVATE_EMPTY': return '{"code":13}';
+        case 'PRIVATE_PARTIAL': return JSON.stringify({ code: 0, nodes: names,
+          invalid: 2, unsupported: 3, dependent: 1, filtered: 0, reason: 'transport', error: 'PRIVATE_ERROR' });
+        case 'PRIVATE_DROPPED': return JSON.stringify({ code: 13, nodes: [], invalid: 0, unsupported: 2,
+          dependent: 0, filtered: 0, reason: 'unsupportedScheme', detail: 'PRIVATE_DETAIL' });
+        case 'PRIVATE_BROKEN': return JSON.stringify({ code: 4, nodes: [], invalid: 1, reason: 'PRIVATE_TOKEN' });
+        case 'PRIVATE_MALFORMED': return JSON.stringify({ code: 0, nodes: [null], reason: 'PRIVATE_TOKEN' });
+        case 'PRIVATE_INVALID': return '{"code":11,"error":"PRIVATE_REASON"}';
+        case 'PRIVATE_JSON': return '{';
+        default: throw Error('PRIVATE_PARSE ' + body);
+      }
+    }
+  };
+  api.process = () => {
+    const subscription = {};
+    const store = {};
+    const filter = {};
+    loadFilter(filter, () => subscription, clock);
+    api.filter = filter;
+    const services = {
+      '@kit.AbilityKit': {}, '@kit.ArkTS': { util }, '@kit.ArkData': { relationalStore },
+      '../settings/RuleFiles': { ensureRules: async () => {} },
+      '../settings/BuiltinRules': { ruleVersions: async () =>
+        ({ cnRevision: api.cnRevision ?? '', adsRevision: api.adsRevision ?? '' }) },
+      '../settings/SettingsStore': { ...settings, loadSettings: async () => api.settings ?? {} },
+      './ProfileSchedule': schedule,
+      './ProfileReport': report,
+      './ProfileFilter': filter,
+      './KeepTop': keep,
+      '../components/NodeRegion': nodeRegion,
+      './ProfileIdentity': { subscriptionHwid: async () => api.testHwid ?? '' },
+      '@kit.NetworkKit': { http }, 'libhiddify.so': { default: core }, './Subscription': subscription
+    };
+    const resolve = id => {
+      if (!(id in services)) throw Error('Unexpected dependency: ' + id);
+      return services[id];
+    };
+    loadSubscription(subscription, resolve, clock, undefined, (fire, ms) => {
+      api.pauses.push(ms);
+      queueMicrotask(fire);
+    });
+    loadStore(store, resolve, clock, cap => cap === 'SystemCapability.Security.CryptoFramework.MessageDigest');
+    return { sub: subscription, authError: store.authError, profiles: new store.ProfileStore({ getApplicationContext: () => ({}) }) };
+  };
+  const ui = api.process();
+  api.sub = ui.sub;
+  api.ui = ui.profiles;
+  api.authError = ui.authError;
+  api.extension = api.process().profiles;
+  return api;
+}
+
+async function check(title, fn) {
+  const app = fixture();
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Timed out: ' + title)), 10000);
+    });
+    await Promise.race([fn(app), timeout]);
+    assert.equal(app.liveCursors, 0, 'unclosed result set');
+    assert.equal(app.liveHttp, 0, 'undestroyed HTTP client');
+    assert.equal(app.requests.length, app.expectedRequests ?? 0, 'unexpected request count');
+    assert.equal(app.replies.length, 0, 'unused HTTP response');
+    for (const config of app.opens) {
+      assert.equal(config.securityLevel, 3);
+      assert.equal(config.encrypt, true);
+    }
+    console.log('PASS', title);
+  } finally {
+    clearTimeout(timer);
+    app.db.close();
+  }
+}
+
+async function fails(promise, expected) {
+  await assert.rejects(promise, err => {
+    assert.doesNotMatch(err.message, /PRIVATE_|https?:\/\//);
+    assert.match(err.message, expected);
+    return true;
+  });
+}
+
+function persisted({ contentChanged, ...summary }) {
+  return summary;
+}
+
+async function main() {
+  await check('Keep Top cannot leave selected node outside hand or kind filters; refresh falls back safely', async app => {
+    const original = await app.ui.importProfile('PRIVATE_FLAGS', 'Synthetic');
+    const kinds = await app.ui.keepKinds(original);
+    await app.ui.select(original.id, original.nodes[0]);
+    const edit = keep.keepSettings();
+    edit.security = ['reality'];
+    edit.tags = [original.nodes[2]];
+    await app.ui.saveKeep(original, edit);
+    const next = (await app.ui.list())[0];
+    assert.equal(next.selected, original.nodes[2]);
+    assert.deepEqual(await app.ui.keepExcluded(next), [0,1]);
+    edit.tags = ['VANISHED'];
+    assert.equal(keep.chosenMember(next.nodes,kinds,edit,next.selected), next.nodes[1]);
+    await app.ui.saveKeep(next, edit);
+    assert.deepEqual(await app.ui.keepExcluded((await app.ui.list())[0]), [0,2]);
+    assert.equal((await app.extension.active()).selected, original.nodes[1]);
+    edit.security = ['none'];
+    assert.equal(keep.chosenMember(next.nodes,kinds,edit,next.selected), next.selected);
+    assert.deepEqual([1,5,30].map(keep.firstFoundCount), [4,20,60]);
+    assert.deepEqual(keep.keepChoices(['US','GB','DE','GB'], ['JP'], true).map(c=>c.key), ['GB','DE','US','JP']);
+  });
+  await check('Keep Top default, header, per-profile override, stale write, cached pings and reset', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_FLAGS', {'Keep-Top': ' 12 '}), response('PRIVATE_FLAGS', {'keep-top':'-1'}));
+    assert.equal(keep.keepSettings().count,5);
+    assert.equal(keep.keepHeader('12.0'), undefined);
+    assert.equal(keep.keepHeader('-2'), undefined);
+    assert.equal((await app.sub.readSubscription('# keep-top: 7\nsocks://sample')).keepHeader, 7);
+    const p = await app.ui.importProfile(url, 'Synthetic');
+    assert.equal(p.keepHeader, 12);
+    assert.equal((await app.extension.active()).keepTop.count, 12);
+    const kinds = await app.ui.keepKinds(p);
+    assert.deepEqual(kinds.security, ['', 'reality', '']);
+    const edit = keep.keepSettings(p.keepTop, p.keepHeader);
+    Object.assign(edit, {count:2,follow:false,firstFound:true,security:['reality'],protocols:['vless'],
+      countries:['FR'],pinned:[p.nodes[1]],maxPing:300});
+    assert.equal(keep.keepCount(kinds, edit), 1);
+    await app.ui.remember(p, {delays:[13,-1,0],downloads:[],uploads:[]});
+    await app.ui.saveKeep(p, edit);
+    const existing = (await app.ui.list())[0];
+    assert.equal(existing.updatedAt, p.updatedAt);
+    assert.deepEqual(existing.keepTop, edit);
+    await fails(app.ui.saveKeep(p, keep.keepSettings()), /重新打开/);
+    const current = await app.extension.active();
+    const runtime = JSON.parse(await app.extension.nativeSettings(current, {}));
+    assert.deepEqual(runtime.keepTop.delays, [13,-1,0]);
+    assert.equal(runtime.keepTop.regions[0], 'FR');
+    assert.equal(runtime.keepTop.regions[2], 'DE');
+    const changed = JSON.parse(await app.extension.nativeSettings(current, {tlsFragment:true}));
+    assert.equal(changed.keepTop.delays, undefined);
+    const refreshed = await app.ui.refresh(p.id);
+    assert.deepEqual(refreshed.keepTop, edit);
+    assert.equal(refreshed.keepHeader, -1);
+    await app.ui.saveKeep(refreshed, keep.keepSettings());
+    assert.equal((await app.ui.list())[0].keepTop, undefined);
+    assert.equal((await app.extension.active()).keepTop.count, -1);
+  });
+  await check('kill switch region override applies to both the runtime and its measurement key only', async app => {
+    await app.ui.importProfile('PRIVATE_LOCAL', '');
+    const active = await app.extension.active();
+    const saved = { ...settings.defaultSettings(), cnDirect: true, bypassLan: true, killSwitch: true };
+    app.settings = saved;
+    const keep = { ...saved, killSwitchCustomRouting: true };
+    const blocked = JSON.parse(await app.extension.nativeSettings(active, saved));
+    assert.equal(blocked.cnDirect, false);
+    assert.equal(blocked.bypassLan, true);
+    assert.equal(saved.cnDirect, true);
+    assert.equal(JSON.parse(await app.ui.nativeSettings(active, keep)).cnDirect, true);
+    assert.equal(await app.extension.measurementKey(), await app.ui.measurementKey({ ...saved, cnDirect: false }));
+    assert.notEqual(await app.ui.measurementKey(keep), await app.extension.measurementKey());
+    assert.equal(await app.ui.measurementKey(keep), await app.ui.measurementKey({ ...saved, killSwitch: false }));
+  });
+  await check('partial import counts stay attached to accepted revisions, never the rejected body or raw error', async app => {
+    app.expectedRequests = 4;
+    app.replies.push(response('PRIVATE_PARTIAL'), response('PRIVATE_DROPPED'),
+      response('PRIVATE_BROKEN'), response('PRIVATE_ORIGINAL'));
+    const imported = await app.ui.importProfile(url, 'Test');
+    const expected = { invalid: 2, unsupported: 3, dependent: 1, filtered: 0, reason: 'transport' };
+    assert.deepEqual(imported.omissions, expected);
+    assert.deepEqual((await app.process().profiles.list())[0].omissions, expected);
+    await app.ui.pin(imported.id, true);
+    const filter = { ...app.filter.emptyFilter(), dropNames: ['East'] };
+    await app.ui.edit(imported.id, 'Test', 'PRIVATE_PARTIAL', 1, imported.updatedAt, undefined, filter);
+    const edited = (await app.ui.list())[0];
+    assert.deepEqual(edited.omissions, { ...expected, filtered: 1 });
+    assert.deepEqual(edited.nodes, [names[1]]);
+    const original = await app.extension.active();
+    await fails(app.ui.refresh(imported.id), /跳过 2 个.*协议/);
+    const stale = (await app.ui.list())[0];
+    assert.doesNotMatch(stale.lastFailure, /筛选/);
+    assert.deepEqual(stale.omissions, edited.omissions);
+    assert.equal(stale.updatedAt, edited.updatedAt);
+    await fails(app.ui.refresh(imported.id), /无法解析/);
+    assert.deepEqual(await app.extension.active(), original);
+    assert.doesNotMatch(JSON.stringify(await app.ui.list()), /PRIVATE_|https?:\/\//);
+    await fails(app.ui.edit(imported.id, 'Test', 'PRIVATE_DROPPED', 1, edited.updatedAt), /跳过 2/);
+    assert.deepEqual(await app.extension.active(), original);
+    const fresh = await app.ui.refresh(imported.id);
+    assert.deepEqual(fresh.omissions, { invalid: 0, unsupported: 0, dependent: 0, filtered: 1 });
+    await app.ui.edit(imported.id, 'Test', 'PRIVATE_ORIGINAL', 1, fresh.updatedAt, undefined, app.filter.emptyFilter());
+    assert.equal((await app.process().profiles.list())[0].omissions, undefined);
+    await fails(app.ui.importProfile('PRIVATE_MALFORMED', 'Invalid'), /解析/);
+    assert.equal((await app.ui.list()).length, 1);
+  });
+  await check('multi-node imports start on auto except with a provider exit, manual choices survive refresh', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'));
+    const first = await app.ui.importProfile(url, '');
+    assert.equal(first.selected, '#hdy-auto#');
+    await app.ui.select(first.id, names[1], '#hdy-auto#');
+    assert.equal((await app.ui.refresh(first.id)).selected, names[1]);
+    await fails(app.ui.select(first.id, '#hdy-auto#', names[0]), /失效/);
+    app.settings = {chainStatus:'extra_security',chainMode:'warp'};
+    const fixed = await app.ui.importProfile('PRIVATE_ORIGINAL', '');
+    assert.equal(fixed.selected, names[0]);
+    await fails(app.ui.select(first.id, '#hdy-auto#', names[1]), /失效/);
+    assert.equal((await app.extension.active()).id, fixed.id);
+    app.settings = {};
+    assert.equal((await app.ui.importProfile('PRIVATE_LOCAL', '')).selected, 'Local');
+  });
+  await check('balancer algorithms partition samples and only core options cross the bridge', async app => {
+    await app.ui.importProfile('PRIVATE_ORIGINAL', '');
+    const base = {autoMode:'spread',balancerStrategy:'consistent-hashing',intervalSec:60,intervalCustom:true};
+    const options = JSON.parse(await app.extension.nativeSettings(await app.extension.active(), base));
+    assert.equal(options.balancerStrategy, 'consistent-hashing');
+    assert.equal(options.intervalSec, 60);
+    assert.equal('intervalCustom' in options, false);
+    const key = await app.ui.measurementKey(base);
+    assert.ok(key);
+    assert.notEqual(key, await app.ui.measurementKey({...base,balancerStrategy:'round-robin'}));
+    assert.equal(key, await app.ui.measurementKey({...base,intervalCustom:false}));
+  });
+  await check('profile filters persist, validate before commit, survive refresh and never leak to export', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'), response('PRIVATE_REPLACED'));
+    const p = await app.ui.importProfile(url, 'Test');
+    await app.ui.select(p.id, names[0]);
+    const rule = { ...app.filter.emptyFilter(), dropNames: [' East ', 'East', 'North', 'South'] };
+    await app.ui.edit(p.id, p.name, 'PRIVATE_ORIGINAL', 4, p.updatedAt, undefined, rule);
+    const [edited] = await app.ui.list();
+    assert.deepEqual(edited.filter.dropNames, ['East','North','South']);
+    assert.ok(edited.updatedAt > p.updatedAt);
+    assert.equal(edited.selected, names[1]);
+    const active = await app.extension.active();
+    assert.deepEqual(active.nodes, [names[1]]);
+    assert.ok(active.content.startsWith('#!hdy-local-profile-filter-v1 '));
+    assert.equal((await app.ui.detail(p.id)).content, 'PRIVATE_ORIGINAL');
+    const refreshed = await app.process().profiles.refresh(p.id);
+    assert.deepEqual(refreshed.nodes, [names[1]]);
+    await fails(app.ui.refresh(p.id), /筛选后没有/);
+    assert.equal((await app.ui.detail(p.id)).content, 'PRIVATE_UPDATED');
+    const main = await app.ui.importProfile('PRIVATE_LOCAL','Main');
+    const options = await app.extension.nativeSettings(await app.extension.active(),
+      {chainStatus:'extra_security',chainProfileId:p.id,chainNode:names[1]});
+    assert.equal(JSON.parse(options).chainContent, active.content.replace('PRIVATE_ORIGINAL', 'PRIVATE_UPDATED'));
+    await app.ui.edit(p.id, p.name, 'PRIVATE_UPDATED', 4, refreshed.updatedAt, undefined, app.filter.emptyFilter());
+    const [first, second] = await app.ui.list();
+    assert.equal(first.id, main.id);
+    assert.deepEqual(second.nodes, ['North', names[1]]);
+    assert.equal(second.filter, undefined);
+  });
+
+  await check('unfiltered choices use actual flags, filters are bounded, reserved headers rejected', async app => {
+    const f = app.filter;
+    const p = await app.ui.importProfile('PRIVATE_FLAGS', 'Flags');
+    assert.deepEqual(await app.ui.filterOptions(p.id), {protocols:['socks','vless'],countries:['AT','FR']});
+    const copy = await app.ui.importProfile('PRIVATE_FLAGS', '', '', true);
+    assert.equal(copy.name, 'Flags · 副本');
+    assert.throws(() => f.normalizedFilter({ ...f.emptyFilter(), keepNames: ['x'.repeat(129)] }), /128/);
+    assert.throws(() => f.normalizedFilter({ ...f.emptyFilter(), dropCountries: ['\n#FR'] }), /筛选/);
+    await fails(app.ui.importProfile('#!hdy-local-profile-filter-v1 {}\nPRIVATE_FLAGS',''), /保留/);
+    assert.equal((await app.ui.list()).length, 2);
+  });
+
+  await check('8 MiB is measured in UTF-8 bytes for pasted and downloaded data', async app => {
+    const atLimit = '🛰'.repeat(2 * 1024 * 1024);
+    const overLimit = '节'.repeat(Math.ceil(8 * 1024 * 1024 / 3));
+    assert.equal(Buffer.byteLength(atLimit), 8 * 1024 * 1024);
+    assert.equal((await app.sub.readSubscription(atLimit)).content.length, atLimit.length);
+    await fails(app.sub.readSubscription(overLimit), /8 MB/);
+    app.expectedRequests = 1;
+    app.replies.push(response(overLimit));
+    await fails(app.sub.readSubscription(url), /8 MB/);
+  });
+
+  await check('usage headers, import links and local validation', async ({ sub }) => {
+    assert.deepEqual(sub.readUsage(' Upload=12; DOWNLOAD=34; total=1000; expire=2000000000; other=9'), usage);
+    assert.deepEqual(sub.readUsage('upload=-1; download=1.1; total=9007199254740992; expire=bad'),
+      { upload: 0, download: 0, total: 0, expire: 0 });
+    for (const verb of ['import', 'install-config']) {
+      assert.equal(sub.unwrapImport(' hiddify://' + verb + '/' + encodeURIComponent(url) + ' '), url);
+    }
+    await fails(sub.readSubscription(' '), /请填写/);
+    await fails(sub.readSubscription('a\0b'), /请填写/);
+    await fails(sub.readSubscription('a'.repeat(8 * 1024 * 1024 + 1)), /8 MB/);
+    await fails(sub.readSubscription('https%3A%2F%2Fbad%'), /格式/);
+    await fails(sub.readSubscription('https://user:PRIVATE_PASS@profiles.invalid'), /检查订阅链接/);
+  });
+
+  await check('download options, header precedence, fragment and host fallback', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(response('  PRIVATE_ORIGINAL\n', {
+      'Profile-Title': 'base64:' + Buffer.from('测试配置').toString('base64'),
+      'Subscription-Userinfo': 'upload=12;download=34;total=1000;expire=2000000000'
+    }), response('PRIVATE_UPDATED'), response('PRIVATE_UPDATED', { 'profile-title': url }));
+    const imported = await app.sub.readSubscription('hiddify://import/' + encodeURIComponent(url + '#unused'));
+    assert.deepEqual(imported, { source: url, title: '测试配置', content: 'PRIVATE_ORIGINAL', usage, serverHours: 0,
+      keepHeader: undefined });
+    assert.equal((await app.sub.readSubscription(url + '#A%20B')).title, 'A B');
+    assert.equal((await app.sub.readSubscription(url)).title, 'profiles.invalid');
+    for (const { source, options } of app.requests) {
+      assert.equal(source, url);
+      assert.equal(options.method, 'GET');
+      assert.match(options.header['User-Agent'], /HiddifyNext/);
+      assert.equal(options.usingCache, false);
+      assert.equal(options.maxLimit, 8 * 1024 * 1024);
+      assert.ok(options.connectTimeout > 0 && options.readTimeout > 0);
+      assert.ok(options.maxRedirects <= 4);
+    }
+  });
+
+  await check('overrides only the subscription User-Agent and refuses header injection', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'));
+    await fails(app.ui.importProfile(url, '', 'Client\r\nX-Header: test'), /User-Agent/);
+    const profile = await app.ui.importProfile(url, '', 'Custom/1');
+    await app.ui.refresh(profile.id, 'Custom/2');
+    assert.deepEqual(app.requests.map(r => r.options.header['User-Agent']), ['Custom/1', 'Custom/2']);
+  });
+
+  await check('HWID is opt-in and HTTPS-only, skips redirects and stays out of stored profiles', async app => {
+    app.expectedRequests = 4;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'), response('PRIVATE_UPDATED'),
+      response('PRIVATE_UPDATED'));
+    const profile = await app.ui.importProfile(url, '', 'Client');
+    app.testHwid = 'FAKE_TEST_HWID';
+    await app.ui.refresh(profile.id);
+    await app.ui.importProfile('http://profiles.invalid/plain', 'plain');
+    await app.ui.importProfile('https://new.invalid/list', 'another', '', false,
+      { username: 'test', password: 'pass' });
+    const options = app.requests.map(r => r.options);
+    assert.deepEqual(options.map(r => r.header['x-hwid']), [undefined, app.testHwid, undefined, app.testHwid]);
+    assert.deepEqual(options.map(r => r.maxRedirects), [4, 0, 4, 0]);
+    assert.match(options[3].header.Authorization, /^Basic /);
+    assert.doesNotMatch(JSON.stringify(app.db.prepare('SELECT * FROM profiles').all()), /FAKE_TEST_HWID/);
+  });
+
+  await check('chain bodies are resolved only at runtime and stale nodes do not fall back', async app => {
+    const extra = await app.ui.importProfile('PRIVATE_LOCAL', '');
+    const main = await app.ui.importProfile('PRIVATE_ORIGINAL', '');
+    const current = await app.extension.active();
+    const second = { chainStatus: 'unblocker', chainProfileId: extra.id, chainNode: 'Local' };
+    const data = await app.extension.nativeSettings(current, second);
+    assert.equal(JSON.parse(data).chainContent, 'PRIVATE_LOCAL');
+    assert.equal(JSON.parse(data).mainProfileId, main.id);
+    assert.equal(second.chainContent, undefined);
+    assert.equal((await app.ui.active()).id, main.id);
+    const same = {chainStatus:'extra_security', chainProfileId:main.id, chainNode:names[1]};
+    const joined = JSON.parse(await app.extension.nativeSettings(current, same));
+    assert.equal(joined.mainProfileId, main.id);
+    assert.equal(joined.chainContent, undefined);
+    await fails(app.ui.nativeSettings(current, {...same,chainNode:'missing'}), /已失效/);
+    await app.ui.remove(extra.id);
+    await fails(app.extension.nativeSettings(current, second), /已失效/);
+    const off = JSON.parse(await app.extension.nativeSettings(current, {chainStatus:'off', chainContent:'PRIVATE'}));
+    assert.equal(off.chainContent, undefined);
+  });
+
+  await check('a stale selection cannot survive a concurrent profile refresh', async app => {
+    const profile = await app.ui.importProfile('PRIVATE_LOCAL', '');
+    app.beforeUpdate = () => app.db.exec('UPDATE profiles SET updated=updated+1');
+    await fails(app.ui.select(profile.id, '#hdy-auto#'), /无法保存/);
+    assert.equal((await app.ui.active()).selected, 'Local');
+  });
+
+  await check('service consent, canonical runtime settings and manual exit selection', async app => {
+    const main = await app.ui.importProfile('PRIVATE_ORIGINAL', '');
+    await app.ui.select(main.id, names[0]);
+    const fixed = await app.extension.active();
+    const auto = {...fixed, selected: '#hdy-auto#'};
+    const stale = { chainProfileId: 'stale', chainNode: 'PRIVATE_NODE', chainContent: 'PRIVATE_CHAIN' };
+    for (const mode of ['warp_auto', 'warp', 'warp_awg', 'warp_masque', 'psiphon']) {
+      const provider = mode === 'psiphon' ? 'psiphon' : 'warp';
+      const config = {...stale, chainStatus: 'unblocker', chainMode: mode,
+        chainConsent: provider, psiphonRegion: 'US' };
+      const raw = await app.extension.nativeSettings(auto, config);
+      assert.doesNotMatch(raw, /PRIVATE_|stale/);
+      const runtime = JSON.parse(raw);
+      assert.equal(runtime.chainProfileId, '');
+      assert.equal(runtime.chainNode, '');
+      assert.equal(runtime.chainMode, mode);
+      assert.equal(runtime.psiphonRegion, mode === 'psiphon' ? 'US' : '');
+      assert.equal(config.chainNode, 'PRIVATE_NODE');
+      const exit = {...config, chainStatus: 'extra_security'};
+      await fails(app.extension.nativeSettings(auto, exit), /手动选择/);
+      assert.equal(JSON.parse(await app.extension.nativeSettings(fixed, exit)).bestIndex, -1);
+      for (const wrong of ['', undefined, provider === 'warp' ? 'psiphon' : 'warp']) {
+        await fails(app.extension.nativeSettings(fixed, {...config, chainConsent: wrong}), /授权/);
+        assert.equal(await app.ui.measurementKey({...config, chainConsent: wrong}), '');
+      }
+      const off = JSON.parse(await app.extension.nativeSettings(auto, {...config, chainStatus: 'off'}));
+      assert.equal(off.chainMode, 'profile');
+      assert.equal(off.chainConsent, '');
+      assert.equal(off.chainContent, undefined);
+    }
+    const psiphon = { chainStatus: 'unblocker', chainMode: 'psiphon', chainConsent: 'psiphon', psiphonRegion: 'JP' };
+    for (const invalid of ['gb', 'USA', 'U2', 17]) {
+      await fails(app.extension.nativeSettings(fixed, {...psiphon, psiphonRegion: invalid}), /地区/);
+    }
+    await fails(app.extension.nativeSettings(fixed, {...psiphon, chainMode: 'unknown'}), /类型/);
+    app.settings = psiphon;
+    await app.ui.remember(main, {delays: [100, 25], downloads: [0, 1000], uploads: [100, 0]});
+    assert.equal((await app.extension.active()).bestIndex, 1);
+    app.settings = {...psiphon, ...stale};
+    assert.equal((await app.extension.active()).bestIndex, 1);
+    app.settings = {...psiphon, psiphonRegion: 'US'};
+    assert.equal((await app.extension.active()).bestIndex, -1);
+    const warp = {...psiphon, chainMode: 'warp', chainConsent:'warp'};
+    assert.notEqual(await app.ui.measurementKey(warp), await app.ui.measurementKey({...warp, chainMode: 'warp_masque'}));
+  });
+
+  await check('measurements and startup choice belong to a route and a chain revision', async app => {
+    const extra = await app.ui.importProfile('PRIVATE_LOCAL', '');
+    const main = await app.ui.importProfile('PRIVATE_ORIGINAL', '');
+    const route = { chainStatus: 'unblocker', chainProfileId: extra.id, chainNode: 'Local',
+      tlsFragment: true, tlsFragmentSize: '10-30', testUrl: 'https://PRIVATE.invalid',
+      autoMode: 'lowest', transferCheck: false, rules: [] };
+    app.settings = route;
+    const values = { delays: [100, 25], downloads: [0, 1000], uploads: [100, 0] };
+    await app.ui.remember(main, values);
+    const first = await app.extension.active();
+    assert.equal(first.bestIndex, 1);
+    assert.doesNotMatch(app.db.prepare('SELECT data FROM measurements').get().data, /Local|PRIVATE/);
+    for (const change of [{ chainNode: 'Different' }, { chainStatus: 'off' }, { chainProfileId: main.id },
+      { tlsFragmentSize: '5-12' }, { tlsPadding: true }, { tlsMixedSniCase: true }, { testUrl: 'https://other.invalid' },
+      { timeoutMs: 2000 }, { autoMode: 'speed' }, { transferCheck: true, uploadBytes: 1024 },
+      { dns: 'google' }, { rules: [{ outbound: 'block' }] }]) {
+      app.settings = { ...route, ...change };
+      assert.equal((await app.extension.active()).bestIndex, -1);
+      assert.deepEqual((await app.ui.measurements(main.id, main.updatedAt)).delays, []);
+    }
+    const options = await app.extension.nativeSettings(first, { ...route, bestIndex: 1, tlsFragment: false });
+    assert.equal(JSON.parse(options).bestIndex, -1);
+    app.settings = { ...route, theme: 'dark', haptics: true, notify: true };
+    assert.equal((await app.extension.active()).bestIndex, 1);
+    app.db.prepare('UPDATE profiles SET updated=updated+1 WHERE id=?').run(extra.id);
+    assert.equal((await app.extension.active()).bestIndex, -1);
+    app.db.prepare('UPDATE measurements SET data=?').run(JSON.stringify(values));
+    assert.equal((await app.extension.active()).bestIndex, -1);
+  });
+
+  await check('selection persists across UI and extension, refresh preserves order', async app => {
+    app.expectedRequests = 4;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'),
+      response('PRIVATE_UPDATED'), response('PRIVATE_REPLACED'));
+    await fails(app.extension.active(), /先添加/);
+    const remote = await app.ui.importProfile(url + '#original', '  My profile ');
+    assert.equal(remote.name, 'My profile');
+    assert.equal(remote.remote, true);
+    assert.deepEqual(remote.nodes, names);
+    await app.ui.select(remote.id, names[1]);
+    await fails(app.ui.select(remote.id, 'Missing'), /失效/);
+    const restarted = app.process().profiles;
+    assert.deepEqual(await restarted.active(), { id: remote.id, selected: names[1], content: 'PRIVATE_ORIGINAL',
+      nodes: names, bestIndex: -1, protectedConfig: false });
+    const local = await restarted.importProfile('PRIVATE_LOCAL', '');
+    assert.equal(local.remote, false);
+    await fails(restarted.refresh(local.id), /本地配置/);
+    const refreshed = await app.ui.refresh(remote.id);
+    assert.equal(refreshed.selected, names[1]);
+    assert.ok(refreshed.updatedAt > remote.updatedAt);
+    assert.equal((await app.extension.active()).id, local.id);
+    assert.deepEqual(await restarted.list(), [local, refreshed].map(persisted));
+    assert.doesNotMatch(JSON.stringify(await restarted.list()), /PRIVATE_|https?:\/\//);
+    const duplicate = await restarted.importProfile(url + '#another', '');
+    assert.equal(duplicate.id, remote.id);
+    assert.equal(duplicate.name, 'My profile');
+    assert.equal(duplicate.selected, names[1]);
+    assert.equal((await app.ui.list()).length, 2);
+    assert.equal((await app.extension.active()).id, remote.id);
+    await app.ui.refresh(remote.id);
+    assert.deepEqual(await app.extension.active(), { id: remote.id, selected: 'South', content: 'PRIVATE_REPLACED',
+      nodes: ['South'], bestIndex: -1, protectedConfig: false });
+    await app.ui.remove(remote.id);
+    assert.equal((await app.extension.active()).id, local.id);
+    await app.ui.remove(local.id);
+    assert.deepEqual(await restarted.list(), []);
+    await fails(app.extension.active(), /先添加/);
+    assert.equal(app.opens.length, 3);
+  });
+
+  await check('auto persists while measurements expire and cannot follow a reordered subscription', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'));
+    const original = await app.ui.importProfile(url, '');
+    await app.ui.select(original.id, '#hdy-auto#');
+    const sample = {delays: [-1, 150], downloads: [0, 100000], uploads: [0, 30000]};
+    await app.ui.remember(original, sample);
+    assert.equal((await app.extension.active()).bestIndex, 1);
+    app.db.exec('UPDATE measurements SET tested=tested-86400000');
+    assert.equal((await app.extension.active()).bestIndex, -1);
+    const refreshed = await app.ui.refresh(original.id);
+    assert.equal(refreshed.selected, '#hdy-auto#');
+    assert.equal((await app.extension.active()).bestIndex, -1);
+    await app.ui.remember(refreshed, {...sample, delays: [100, 200]});
+    await app.ui.remember(original, sample);
+    assert.equal((await app.extension.active()).bestIndex, 0);
+    await app.ui.remove(original.id);
+    assert.equal(app.db.prepare('SELECT count(*) n FROM measurements').get().n, 0);
+  });
+
+  await check('failed refresh retains selected node, payload and metadata', async app => {
+    const failures = [
+      [transportError, /无法下载/], [response('PRIVATE_ERROR', {}, 503), /HTTP 503/],
+      [response(' '), /有效内容/], [response('a\0b'), /有效内容/],
+      [response('<!DOCTYPE html>PRIVATE_FORM'), /网页/], [response('PRIVATE_EMPTY'), /没有可用节点/],
+      [response('PRIVATE_INVALID'), /无法解析/], [response('PRIVATE_JSON'), /读取失败/],
+      [response('PRIVATE_THROW'), /读取失败/]
+    ];
+    app.expectedRequests = 3 + failures.length;
+    app.replies.push(response('PRIVATE_ORIGINAL', { 'subscription-userinfo': 'total=200' }));
+    const profile = await app.ui.importProfile(url, '');
+    await app.ui.select(profile.id, names[1]);
+    const before = await app.ui.list();
+    const active = await app.extension.active();
+    for (const [reply, error] of failures) {
+      app.replies.push(reply);
+      if (reply === transportError || reply.responseCode === 503) app.replies.push(reply);
+      await fails(app.ui.refresh(profile.id), error);
+      const [after] = await app.ui.list();
+      assert.ok(after.failedSince > 0);
+      assert.ok(after.lastAttempt > before[0].lastAttempt);
+      assert.match(after.lastFailure, error);
+      assert.deepEqual({ ...after, failedSince: 0, lastAttempt: before[0].lastAttempt, lastFailure: '' }, before[0]);
+      assert.deepEqual(await app.extension.active(), active);
+    }
+  });
+
+  await check('deletion during a pending refresh does not restore the profile', async app => {
+    app.expectedRequests = 2;
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    app.replies.push(response('PRIVATE_ORIGINAL'), () => {
+      started.resolve();
+      return pending.promise;
+    });
+    const profile = await app.ui.importProfile(url, '');
+    const refreshing = app.ui.refresh(profile.id);
+    await started.promise;
+    await app.ui.remove(profile.id);
+    pending.resolve(response('PRIVATE_UPDATED'));
+    await fails(refreshing, /未保存/);
+    assert.deepEqual(await app.ui.list(), []);
+    await fails(app.extension.active(), /先添加/);
+  });
+
+  await check('reopen after lock and keep prior record after a database error', async app => {
+    app.locked = true;
+    await fails(app.ui.list(), /解锁/);
+    app.locked = false;
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'));
+    const profile = await app.ui.importProfile(url, '');
+    const before = await app.extension.active();
+    app.db.exec("CREATE TRIGGER reject_write BEFORE UPDATE ON profiles BEGIN SELECT RAISE(ABORT, 'PRIVATE_IO'); END;");
+    await fails(app.ui.refresh(profile.id), /未保存/);
+    assert.deepEqual(await app.extension.active(), before);
+    app.db.exec('DROP TRIGGER reject_write');
+    app.db.exec("UPDATE profiles SET usage = 'invalid'");
+    await fails(app.ui.list(), /读取配置列表失败/);
+  });
+
+  await check('a concurrent selection wins if made between the refresh read and write', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'));
+    const original = await app.ui.importProfile(url, '');
+    app.beforeUpdate = () => app.db.prepare('UPDATE profiles SET selected=? WHERE id=?').run(names[1], original.id);
+    await fails(app.ui.refresh(original.id), /未保存/);
+    assert.deepEqual(await app.extension.active(), { id: original.id, content: 'PRIVATE_ORIGINAL', selected: names[1],
+      nodes: names, bestIndex: -1, protectedConfig: false });
+  });
+
+  await check('server schedule, inline metadata and provider header precedence', async app => {
+    const inline = '# profile-title: Private%20List\n// Profile-Update-Interval: 12\n' +
+      '# subscription-userinfo: upload=3; download=4; total=100; expire=7\nPRIVATE_ORIGINAL';
+    app.expectedRequests = 5;
+    app.replies.push(response(inline, { 'profile-update-interval': '4', 'Profile-Title': 'Panel' }),
+      response(Buffer.from(inline).toString('base64')), response('PRIVATE_ORIGINAL', {
+        'Content-Disposition': "attachment; filename*=UTF-8''%E6%B5%8B%E8%AF%95.txt",
+        'profile-update-interval': '30000'
+      }), response('PRIVATE_ORIGINAL', {'Profile-Update-Interval': '0.5'}), response('PRIVATE_ORIGINAL'));
+    const fromHttp = await app.sub.readSubscription(url);
+    assert.equal(fromHttp.serverHours, 4);
+    assert.equal(fromHttp.title, 'Panel');
+    assert.equal(fromHttp.usage.expire, 0);
+    assert.equal(fromHttp.usage.upload, 3);
+    const decoded = await app.sub.readSubscription(url);
+    assert.equal(decoded.title, 'Private List');
+    assert.equal(decoded.serverHours, 12);
+    const bounded = await app.sub.readSubscription(url);
+    assert.equal(bounded.serverHours, 8760);
+    assert.equal(bounded.title, '测试.txt');
+    assert.equal((await app.sub.readSubscription(url)).serverHours, 0);
+    const missing = await app.ui.importProfile(url, '');
+    assert.equal(schedule.intervalFor(missing), 0);
+    assert.equal(schedule.isDue(missing, missing.updatedAt + 90 * 86400000), false);
+    assert.equal((await app.sub.readSubscription(inline)).title, 'Private List');
+  });
+
+  await check('retry exactly once on transient errors but never retry 404 or invalid certificates', async app => {
+    const badCert = () => { throw {code: 2300060, message: 'PRIVATE_CERT'}; };
+    app.expectedRequests = 8;
+    app.replies.push(transportError, response('PRIVATE_ORIGINAL'), response('', {}, 429), response('PRIVATE_UPDATED'),
+      response('', {}, 503), response('PRIVATE_REPLACED'), response('', {}, 404), badCert);
+    const p = await app.ui.importProfile(url, '');
+    await app.ui.select(p.id, names[0]);
+    assert.equal((await app.ui.refresh(p.id)).selected, 'North');
+    assert.equal((await app.ui.refresh(p.id)).selected, 'South');
+    await fails(app.ui.refresh(p.id), /HTTP 404/);
+    await fails(app.ui.refresh(p.id), /证书/);
+    assert.deepEqual(app.pauses, [1000, 1000, 1000]);
+  });
+
+  await check('automatic update cadence, failure cool-down and manual recovery', async app => {
+    const hour = 3600000;
+    app.expectedRequests = 3;
+    const header = { 'Profile-Update-Interval': '6' };
+    app.replies.push(response('PRIVATE_ORIGINAL', header), response('', {}, 410), response('PRIVATE_ORIGINAL', header));
+    const p = await app.ui.importProfile(url, '');
+    const due = p.updatedAt + 6 * hour;
+    assert.equal(schedule.intervalFor(p), 6);
+    assert.equal(schedule.isDue(p, due - 1), false);
+    assert.equal(schedule.isDue(p, due), true);
+    assert.equal(schedule.isDue({ ...p, remote: false }, due), false);
+    assert.equal(schedule.isDue({ ...p, intervalHours: -1 }, due), false);
+    assert.equal(schedule.isDue({ ...p, intervalHours: 3 }, due - 3 * hour), true);
+    await fails(app.ui.refresh(p.id), /410/);
+    const [failed] = await app.process().profiles.list();
+    assert.equal(failed.failedSince, due);
+    assert.equal(schedule.isDue({ ...failed, lastAttempt: due }, due + 899999), false);
+    assert.equal(schedule.isDue({ ...failed, lastAttempt: due }, due + 900000), true);
+    assert.equal(schedule.isDue(failed, due + 72 * hour - 1), true);
+    assert.equal(schedule.isDue(failed, due + 72 * hour), false);
+    assert.equal(schedule.isStale(failed, due + 72 * hour), true);
+    const done = await app.ui.refresh(p.id);
+    assert.equal(done.failedSince, 0);
+    assert.equal(done.lastFailure, '');
+    assert.equal(done.contentChanged, false);
+    assert.equal(schedule.isDue(done, done.updatedAt + 100 * hour), true);
+  });
+
+  await check('legacy rows are manual until opted in; pin and rename never switch profiles', async app => {
+    app.expectedRequests = 1;
+    app.replies.push(response('PRIVATE_ORIGINAL'));
+    const p = await app.ui.importProfile(url, 'Old');
+    await app.ui.select(p.id, names[1]);
+    app.db.prepare('UPDATE profiles SET usage=?').run(JSON.stringify(usage));
+    const [legacy] = await app.extension.list();
+    assert.equal(legacy.intervalHours, -1);
+    assert.equal(schedule.isDue(legacy, legacy.updatedAt + 400 * 86400000), false);
+    const second = await app.ui.importProfile('PRIVATE_LOCAL', '');
+    await app.ui.pin(p.id, true);
+    const detail = await app.ui.detail(p.id);
+    assert.deepEqual(detail, { source: url, content: 'PRIVATE_ORIGINAL' });
+    await app.ui.edit(p.id, 'New title', detail.content, 8, p.updatedAt);
+    const [active, changed] = await app.process().profiles.list();
+    assert.equal(active.id, second.id);
+    assert.equal(changed.name, 'New title');
+    assert.equal(changed.selected, names[1]);
+    assert.equal(changed.total, usage.total);
+    assert.equal(changed.pinned, true);
+    assert.equal(changed.updatedAt, legacy.updatedAt);
+    assert.equal(schedule.intervalFor(changed), 8);
+    assert.equal((await app.extension.active()).id, second.id);
+    assert.equal(await app.ui.findSource(' PRIVATE_LOCAL\n'), second.id);
+    await app.ui.pin(p.id, false);
+    assert.equal((await app.ui.list())[1].pinned, false);
+  });
+
+  await check('content edits preserve choices, refuse stale editors and validate before writing', async app => {
+    app.expectedRequests = 1;
+    app.replies.push(response('PRIVATE_ORIGINAL'));
+    const p = await app.ui.importProfile(url, 'First');
+    await app.ui.select(p.id, names[1]);
+    await fails(app.ui.edit(p.id, '   ', 'PRIVATE_UPDATED', 9, p.updatedAt), /名称/);
+    await fails(app.ui.edit(p.id, 'Changed', 'PRIVATE_INVALID', 9, p.updatedAt), /无法解析/);
+    await fails(app.ui.edit(p.id, 'Changed', 'PRIVATE_UPDATED', 0.5, p.updatedAt), /间隔/);
+    await fails(app.ui.edit(p.id, 'Changed', 'PRIVATE_UPDATED', 8761, p.updatedAt), /间隔/);
+    await fails(app.ui.edit(p.id, 'Changed', url, 9, p.updatedAt), /填写配置/);
+    assert.equal((await app.ui.list())[0].name, 'First');
+    await app.ui.edit(p.id, 'Changed', 'PRIVATE_UPDATED', 9, p.updatedAt);
+    const [changed] = await app.extension.list();
+    assert.ok(changed.updatedAt > p.updatedAt);
+    assert.equal(changed.selected, names[1]);
+    await fails(app.ui.edit(p.id, 'Stale', 'PRIVATE_ORIGINAL', 14, p.updatedAt), /重新打开/);
+    assert.deepEqual(await app.ui.detail(p.id), { source: url, content: 'PRIVATE_UPDATED' });
+    await app.ui.edit(p.id, 'Changed', 'PRIVATE_REPLACED', -1, changed.updatedAt);
+    assert.equal((await app.extension.active()).selected, 'South');
+  });
+
+  await check('same-source copies can update independently and keep their own history', async app => {
+    app.expectedRequests = 5;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_REPLACED'), response('PRIVATE_UPDATED'),
+      response('', {}, 404), response('PRIVATE_LOCAL'));
+    const one = await app.ui.importProfile(url, 'A');
+    const two = await app.ui.importProfile(url + '#copied', 'B', '', true);
+    assert.notEqual(one.id, two.id);
+    assert.equal(await app.ui.findSource('hiddify://import/' + encodeURIComponent(url + '#name')), one.id);
+    const refreshed = await app.ui.refresh(one.id);
+    assert.equal(refreshed.contentChanged, true);
+    assert.equal((await app.extension.active()).id, two.id);
+    await fails(app.ui.refresh(one.id), /HTTP 404/);
+    assert.equal((await app.ui.refresh(two.id)).name, 'B');
+    const [active, previous] = await app.process().profiles.list();
+    assert.equal(active.lastFailure, '');
+    assert.match(previous.lastFailure, /HTTP 404/);
+    assert.equal((await app.ui.detail(one.id)).content, 'PRIVATE_UPDATED');
+    assert.equal((await app.ui.detail(two.id)).content, 'PRIVATE_LOCAL');
+  });
+
+  await check('Basic challenge, encrypted persistence, no redirect, replacement and credential removal', async app => {
+    const login = { username: 'PRIVATE_USER', password: 'PRIVATE_PASSWORD' };
+    const login2 = { username: 'PRIVATE_USER', password: 'PRIVATE_REVISED' };
+    const basic = auth => 'Basic ' + Buffer.from(auth.username + ':' + auth.password).toString('base64');
+    app.expectedRequests = 5;
+    app.replies.push(response('', { 'www-authenticate': 'Basic realm="PRIVATE_SECRET"' }, 401),
+      response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'), response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'));
+    assert.match(app.authError(login, url.replace('https:', 'http:')), /HTTPS/);
+    assert.match(app.authError({ username: 'bad:name', password: 'pass' }, url), /用户名/);
+    await fails(app.ui.importProfile(url.replace('https:', 'http:'), 'x', '', false, login), /HTTPS/);
+    await fails(app.ui.importProfile(url, 'x'), /订阅需要用户名和密码/);
+    const created = await app.ui.importProfile(url, 'x', '', false, login);
+    const refreshed = await app.process().profiles.refresh(created.id);
+    assert.equal(refreshed.hasAuth, true);
+    const active = await app.extension.active();
+    const detail = await app.ui.detail(created.id);
+    assert.equal(detail.source, url);
+    for (const output of [active, detail, await app.ui.list()]) {
+      const serialized = JSON.stringify(output);
+      assert.ok(!serialized.includes(basic(login)));
+      assert.doesNotMatch(serialized, /PRIVATE_(USER|PASSWORD)/);
+    }
+    await app.ui.edit(created.id, 'x', detail.content, 12, refreshed.updatedAt, login2);
+    const updated = await app.ui.refresh(created.id);
+    await app.ui.edit(created.id, 'x', 'PRIVATE_ORIGINAL', 12, updated.updatedAt, { username: '', password: '' });
+    assert.equal((await app.ui.refresh(created.id)).hasAuth, false);
+    const network = app.requests.map(r => r.options);
+    assert.deepEqual(network.map(opt => opt.maxRedirects), [4, 0, 0, 0, 4]);
+    assert.deepEqual(network.map(opt => opt.header.Authorization),
+      [undefined, basic(login), basic(login), basic(login2), undefined]);
+    assert.ok(app.requests.every(r => r.source === url));
+  });
+
+  await check('duplicate without network retains the original and creates an independent manual copy', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(response('PRIVATE_ORIGINAL', { 'Profile-Update-Interval': '8' }),
+      response('', {}, 404), response('PRIVATE_UPDATED'));
+    const original = await app.ui.importProfile(url, 'Example', '', false, {
+      username: 'PRIVATE_USER', password: 'PRIVATE_PASSWORD'
+    });
+    await app.ui.select(original.id, names[1]);
+    await app.ui.pin(original.id, true);
+    await fails(app.ui.refresh(original.id), /404/);
+    const [source] = await app.ui.list();
+    await app.ui.duplicate(original.id);
+    await app.ui.duplicate(original.id);
+    assert.equal(app.requests.length, 2, 'duplicating must not fetch another copy');
+    const [active, copy2, copy] = await app.process().profiles.list();
+    assert.deepEqual(active, source);
+    assert.equal((await app.extension.active()).id, original.id);
+    assert.equal(await app.ui.findSource(url), original.id);
+    assert.equal(new Set([active.id, copy.id, copy2.id]).size, 3);
+    assert.equal(copy.name, 'Example · 副本');
+    assert.equal(copy2.name, 'Example · 副本 2');
+    for (const p of [copy, copy2]) {
+      assert.equal(p.selected, names[1]);
+      assert.equal(p.pinned, false);
+      assert.equal(p.lastFailure, '');
+      assert.equal(p.failedSince, 0);
+      assert.equal(p.hasAuth, true);
+      assert.equal(p.intervalHours, -1);
+      assert.equal(schedule.isDue(p, p.updatedAt + 30 * 86400000), false);
+      assert.deepEqual(await app.ui.detail(p.id), { source: url, content: 'PRIVATE_ORIGINAL' });
+    }
+    await app.ui.refresh(copy.id);
+    assert.equal(app.requests[2].options.header.Authorization, app.requests[0].options.header.Authorization);
+    assert.deepEqual((await app.ui.list())[0], source);
+    assert.equal((await app.ui.detail(copy.id)).content, 'PRIVATE_UPDATED');
+    assert.equal((await app.ui.detail(copy2.id)).content, 'PRIVATE_ORIGINAL');
+  });
+
+  await check('local duplicate is editable independently, and rejected writes leave no partial copy', async app => {
+    const local = await app.ui.importProfile('PRIVATE_LOCAL', 'Local');
+    const second = await app.ui.importProfile('PRIVATE_ORIGINAL', 'Second');
+    await app.ui.duplicate(local.id);
+    const [active, original, copy] = await app.ui.list();
+    assert.equal(active.id, second.id);
+    assert.equal(original.id, local.id);
+    assert.equal(copy.remote, false);
+    await app.ui.edit(copy.id, copy.name, 'PRIVATE_REPLACED', -1, copy.updatedAt);
+    assert.equal((await app.extension.detail(original.id)).content, 'PRIVATE_LOCAL');
+    assert.equal((await app.extension.detail(copy.id)).content, 'PRIVATE_REPLACED');
+    app.db.exec("CREATE TRIGGER fail_dup BEFORE INSERT ON profiles BEGIN SELECT RAISE(ABORT, 'PRIVATE_IO'); END;");
+    await fails(app.ui.duplicate(original.id), /副本/);
+    await fails(app.ui.duplicate('missing'), /已删除/);
+    assert.equal((await app.ui.list()).length, 3);
+  });
+
+  await check('protected payloads never enter a sharing or editing result', async app => {
+    for (const text of ['henc://PRIVATE_SEALED', '{"_enc":"PRIVATE_FIELDS"}']) {
+      const p = await app.ui.importProfile(text, 'Locked');
+      assert.equal(p.protectedConfig, true);
+      await fails(app.ui.duplicate(p.id), /受保护/);
+      assert.deepEqual(await app.ui.detail(p.id), { source: '', content: '' });
+      await fails(app.ui.edit(p.id, 'Locked', 'PRIVATE_LOCAL', 0, p.updatedAt), /受保护/);
+      await app.ui.edit(p.id, 'Renamed', '', -1, p.updatedAt);
+      assert.equal((await app.extension.active()).content, text);
+      assert.equal((await app.ui.list())[0].name, 'Renamed');
+    }
+  });
+
+  await check('password unlock only after a successful parse; authentication never enters storage', async app => {
+    const p = await app.ui.importProfile('henc://PRIVATE_SEALED', 'Locked');
+    await fails(app.ui.unlock(p.id, 'wrong', p.updatedAt), /解锁失败/);
+    await fails(app.ui.unlock(p.id, 'TEST_PASSWORD', p.updatedAt + 1), /变更/);
+    assert.equal((await app.ui.detail(p.id)).content, '');
+    await app.ui.unlock(p.id, 'TEST_PASSWORD', p.updatedAt);
+    assert.equal((await app.ui.detail(p.id)).content, 'PRIVATE_LOCAL');
+    await fails(app.ui.importProfile('henc://PRIVATE_UNSUPPORTED', 'Test'), /解锁密码/);
+    await fails(app.ui.importProfile('henc://PRIVATE_UNSUPPORTED', 'Test', '', false, undefined, 'wrong'), /解锁失败/);
+    await app.ui.importProfile('henc://PRIVATE_UNSUPPORTED', 'Test', '', false, undefined, 'TEST_PASSWORD');
+    assert.doesNotMatch(JSON.stringify(app.db.prepare('select * from profiles').all()), /TEST_PASSWORD/);
+    const cfg = settings.defaultSettings();
+    const baseline = await app.ui.measurementKey(cfg);
+    assert.notEqual(await app.ui.measurementKey({...cfg, dnsStrategy:'prefer_ipv4'}), baseline);
+    assert.notEqual(await app.ui.measurementKey({...cfg, directDnsStrategy:'ipv6_only'}), baseline);
+    assert.notEqual(await app.ui.measurementKey({...cfg, fakeDns:true}), baseline);
+    assert.equal(await app.ui.measurementKey({...cfg, ruleUpdateHours:24}), baseline);
+    app.cnRevision = 'new-generation';
+    assert.notEqual(await app.ui.measurementKey(cfg), baseline);
+    const opts = JSON.parse(await app.ui.nativeSettings(await app.ui.active(), cfg));
+    assert.equal(opts.cnRevision, 'new-generation');
+    app.cnRevision = '';
+    cfg.ruleSets = [{file:'custom-test.json', name:'PRIVATE_LABEL', url:'https://test.invalid/PRIVATE_URL',
+      outbound:'block', enabled:true}];
+    assert.notEqual(await app.ui.measurementKey(cfg), baseline);
+    const prepared = await app.ui.nativeSettings(await app.ui.active(), cfg);
+    assert.doesNotMatch(prepared, /PRIVATE_URL|PRIVATE_LABEL/);
+    assert.match(prepared, /custom-test/);
+  });
+
+  await check('an edit made during refresh wins even if the stale response fails', async app => {
+    app.expectedRequests = 2;
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    app.replies.push(response('PRIVATE_ORIGINAL'), () => { started.resolve(); return pending.promise; });
+    const p = await app.ui.importProfile(url, 'x');
+    const refreshing = app.ui.refresh(p.id);
+    await started.promise;
+    await app.ui.edit(p.id, 'New', 'PRIVATE_UPDATED', 12, p.updatedAt);
+    pending.resolve(response('PRIVATE_INVALID'));
+    await fails(refreshing, /未保存/);
+    const [changed] = await app.ui.list();
+    assert.equal(changed.lastFailure, '');
+    assert.equal(changed.name, 'New');
+    assert.equal((await app.ui.detail(p.id)).content, 'PRIVATE_UPDATED');
+  });
+
+  await check('a stale download cannot overwrite a new profile with the same URL', async app => {
+    app.expectedRequests = 3;
+    const pending = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    app.replies.push(response('PRIVATE_ORIGINAL'), () => {
+      started.resolve();
+      return pending.promise;
+    }, response('PRIVATE_REPLACED'));
+    const original = await app.ui.importProfile(url, '');
+    const refreshing = app.ui.refresh(original.id);
+    await started.promise;
+    await app.ui.remove(original.id);
+    const replacement = await app.ui.importProfile(url, 'New');
+    assert.notEqual(replacement.id, original.id);
+    pending.resolve(response('PRIVATE_UPDATED'));
+    await fails(refreshing, /未保存/);
+    assert.deepEqual(await app.ui.list(), [persisted(replacement)]);
+    assert.equal((await app.extension.active()).content, 'PRIVATE_REPLACED');
+  });
+}
+
+main().catch(err => { console.error(err); process.exitCode = 1; });

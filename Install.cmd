@@ -1,0 +1,14 @@
+@echo off
+setlocal
+where pwsh.exe >nul 2>nul
+if errorlevel 1 (
+  echo PowerShell 7 is required. See README.md.
+  pause
+  exit /b 1
+)
+pwsh.exe -NoProfile -File "%~dp0tools\Install.ps1" %*
+if errorlevel 1 (
+  pause
+  exit /b 1
+)
+exit /b 0

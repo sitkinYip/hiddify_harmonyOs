@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "ArkUI client and Hiddify VPN extension",
+  "main": "",
+  "author": "",
+  "license": "GPL-3.0-only",
+  "dependencies": {
+    "libhiddify.so": "file:./src/main/cpp/types/libhiddify"
+  }
+}

@@ -1,0 +1,292 @@
+{
+  "public": {
+    "hmos-arkts-deprecated-interface-checker": {
+      "version": "1.0.0",
+      "sha256": "90eb85b5ef8bab158ca1cdf40d1a3931ed223c8e23f454f69785d1f5e5f7ccab"
+    },
+    "hmos-arkts-knowledge-retriever": {
+      "version": "1.0.1",
+      "sha256": "5b608dee9731d2e6ce05bcddeb93022c74c952edb0460ca9faa150fe6a9f126a"
+    },
+    "hmos-arkts-syntax-checker": {
+      "version": "1.0.1",
+      "sha256": "4156c3ff7040b822a0f18637a7cdd319ab7c08df88bf0f09d6b8ab1d82ac766b"
+    },
+    "hmos-arkui-develop-skill": {
+      "version": "1.1.1",
+      "sha256": "9608ebf9b66d965d9f419b083aa9fa86ad20cafb59be045aeda32d27666af82a"
+    },
+    "hmos-arkui-knowledge-retriever": {
+      "version": "1.1.0",
+      "sha256": "f92ff2ac55a551a679aea41bdd2b6bd412a1f929ea9a0e1f440377e64c17dbf0"
+    },
+    "hmos-instrument-test": {
+      "version": "1.0.1",
+      "sha256": "da4d2f6113e92367ad9ea50e607669d3b8d1a02ad425d0ec08260de806a3ef4a"
+    },
+    "hmos-local-test": {
+      "version": "1.0.1",
+      "sha256": "0228510ad94dece2c3faca3cc851200a17d395119068a9e695f0982ef235ed29"
+    },
+    "hmos-one-sdk-skill": {
+      "version": "1.0.3",
+      "sha256": "674cf0e0ec2b81da1de13736fa270eff3d91c189bfe4a0f80120b2bfd3d4bdbe"
+    }
+  },
+  "project": {
+    "app-metadata-audit-skill": {
+      "version": "1.0.0",
+      "sha256": "d07a920bdbe86b94c524fad3ec4c821971944878fc2d4f99f4adb63b4beb2dfe"
+    },
+    "deveco-studio-codelinter": {
+      "version": "1.0.0",
+      "sha256": "d6d98227800f70737a5e085a85c4e4538a477ff13fdb2f67c028492580fa7047"
+    },
+    "deveco-studio-verify": {
+      "version": "1.1.0",
+      "sha256": "da7dcd0b19cad115b49345f45c27dca52f2b490904575d7098d20a92a0c48c82"
+    },
+    "hmos-apifault-analysis": {
+      "version": "1.1.0",
+      "sha256": "fe28c892a449626e0a46d0bc4b4926a37a0e014eacdced6621b5b5d6c1570cb7"
+    },
+    "hmos-app-continuity-skill": {
+      "version": "1.0.1",
+      "sha256": "f9452c102ead3ecb661aee924fd54a6db398bdd52454ed50c839f4e2d33a6485"
+    },
+    "hmos-appfreeze-analysis": {
+      "version": "1.4.0",
+      "sha256": "9a1573c1c10e92f82b70d16ee1c93f3f7c157458fd3c621428e4fb0a9753444f"
+    },
+    "hmos-arkts-napi-side-effect-fixer": {
+      "version": "4.2.3",
+      "sha256": "95495bef70bd14ff6353a98cacc32e69a6c4a8dfc03c87e7034da7f69979356a"
+    },
+    "hmos-arkui-dark-light-adaptation": {
+      "version": "1.0.0",
+      "sha256": "0aaa98ca4b41c9a34a1207f12a963604d7516ce84e66121a7d086838e7f6877d"
+    },
+    "hmos-arkui-kit-window-floatwindow": {
+      "version": "1.0.0",
+      "sha256": "63450a0ad14c1c8ff4507f7f200d92fe34fce42d59ab5852905eb677084bb6f9"
+    },
+    "hmos-arkui-longtake-transition": {
+      "version": "1.0.1",
+      "sha256": "4397be63c578b5ccdd2051f0ca2efd206ee1271020c662740c21d6cf9577e9f3"
+    },
+    "hmos-arkui-mvvm-pattern": {
+      "version": "1.1.0",
+      "sha256": "6754320393674d01290b60269b4a40c92c60a72cbd18986e47b89157b8e53d55"
+    },
+    "hmos-arkui-navigation-transition": {
+      "version": "1.0.0",
+      "sha256": "5a73355d728bb8bd3521aaf4a4776e5fd18a9845f51ffed3575f8a03fa29b184"
+    },
+    "hmos-arkui-ndk-ui-node-skill": {
+      "version": "1.0.0",
+      "sha256": "98e7cd8a7d6cdeea3a03fd46a5fa1e445d085bdfc951d1d88aa138cbc910f243"
+    },
+    "hmos-arkui-performance-analysis": {
+      "version": "1.0.0",
+      "sha256": "4bf0deb2e8a915d1a01c7336981829c7799ecb14ace0b02567cb30508fe55aa5"
+    },
+    "hmos-arkui-statemgt-migration": {
+      "version": "1.0.0",
+      "sha256": "854e5536040f7805d793341da9c7809247ea98fdf074ebac2ee09fcccea2328e"
+    },
+    "hmos-arkui-v1-v2-migration-and-mixusage": {
+      "version": "1.0.0",
+      "sha256": "13d273565d632ef8b4233f18652f3b34c941b9ba5dc7172e7cab5fd47faa6e17"
+    },
+    "hmos-connect-api-cli-skill": {
+      "version": "1.0.2",
+      "sha256": "1cdf64b390aa6547839925e35d8e9c8f8cfc0df6efc6b18c493b095985e0bbb9"
+    },
+    "hmos-cppcrash-analysis": {
+      "version": "1.4.0",
+      "sha256": "798d2fea5253ce96b275b87c3f8389e4cb322014bc92c146c8ec2daf0948b875"
+    },
+    "hmos-design-multi-device-adaptation": {
+      "version": "1.0.0",
+      "sha256": "246186c74c9fb2443d755749b1d40452aa39144ec2cc84434830cf5e223b049f"
+    },
+    "hmos-design-visual-mobile": {
+      "version": "1.0.1",
+      "sha256": "7e973c6c2cf3396c9bfb798f5bfb8087934e486c4e3b8742735222ad732fc58a"
+    },
+    "hmos-dfx-analyzer": {
+      "version": "1.0.1",
+      "sha256": "2c56885c875ddc6d003d1c9131ebb2ada2a47895a863a538f73e1ef3024a2511"
+    },
+    "hmos-fdleak-analysis": {
+      "version": "1.4.0",
+      "sha256": "345cb625133b5aa6e5e94e972e98073cbf1d15065356445555a1f2a77b9f7253"
+    },
+    "hmos-jscrash-analysis": {
+      "version": "1.4.0",
+      "sha256": "7e94cc4324fd63efb11c7256dde80ff509cd3deb3ef1c09fd9c535cdbf8666fe"
+    },
+    "hmos-jsleak-analysis": {
+      "version": "1.4.0",
+      "sha256": "7a266a40319f4e630533531e6487d55e16fd7d5f066bf5a34dbc38d395a90b0c"
+    },
+    "hmos-lazy-import-analysis": {
+      "version": "1.0.0",
+      "sha256": "2641a2a3f5b5fc485ac3d085b33c7561fb7ffddb7dfaddfb9ddceb0e6f8c7d11"
+    },
+    "hmos-memleak-analysis": {
+      "version": "1.0.1",
+      "sha256": "9a3ab54f9d348666558824784b521de4c5a2b5ae93750e899bf856e7fa2d6c0e"
+    },
+    "hmos-memory-anti-regression": {
+      "version": "3.0.0",
+      "sha256": "57228079c86e02a8b518d5dfb38b45e49be0979b5cd681a6305e5cde1865a4c7"
+    },
+    "hmos-module-dependency-visualizer": {
+      "version": "1.0.1",
+      "sha256": "84fd043d23f9eab46bc49b76c5be31a78cec6f59b5d7d9faba2dc5cde336ccdf"
+    },
+    "hmos-multidevice-avoid-areas": {
+      "version": "1.0.2",
+      "sha256": "48f5af546db5a83c35f03e41b2e9370a302006f951d94b8668cf715e5307044b"
+    },
+    "hmos-multidevice-fold-state": {
+      "version": "1.0.2",
+      "sha256": "586653a8ea207d4566baf3294b5181f4637d3282dcb2f938e986cf92cb47d075"
+    },
+    "hmos-multidevice-hardware-access": {
+      "version": "1.0.0",
+      "sha256": "af00a656d10cc7ed6e2b800d67c22030fee1edb618a13545d9e25bee0c629fc4"
+    },
+    "hmos-multidevice-interaction-methods": {
+      "version": "1.0.2",
+      "sha256": "987213538d88d3654bb72597b27b0e35a7359c6bfe4fbf76e6cf6526f718fcd6"
+    },
+    "hmos-multidevice-natural-orientation": {
+      "version": "1.0.0",
+      "sha256": "5070b811d07791ff2337018769d69eb1ead15d419232377f356eb732a9e291b3"
+    },
+    "hmos-multidevice-scenario-entry": {
+      "version": "1.0.2",
+      "sha256": "686d352e024c76273ae3e765a8e37f6696408f0169f6013fe8c0d2970fc6f451"
+    },
+    "hmos-multidevice-screen-window-size": {
+      "version": "1.0.4",
+      "sha256": "435e9dd9f7b62ff9f713fd296bf2d13ab519ac15cdfc96077e0d0bd0dac2096f"
+    },
+    "hmos-native-memleak-analysis": {
+      "version": "1.4.0",
+      "sha256": "abb119e72663c2afb78781d0afd35aa2d0098ea9a95d3ad9c808e43cd4014e2e"
+    },
+    "hmos-runtime-fix-skill": {
+      "version": "1.0.0",
+      "sha256": "1a264e9da0c4c4c2cef25679177b6c85be40d14fabfcd7431e96dbe266bf41e7"
+    },
+    "hmos-scan-kit-customscan": {
+      "version": "1.0.0",
+      "sha256": "0624771d8a4bcb3ab9d01b31c32632270c00169da7704a2408d5edd21718759f"
+    },
+    "hmos-scan-kit-defaultscan": {
+      "version": "1.0.1",
+      "sha256": "de73fc5ef99fc5c80b55d13033f72b0cfaa2fa524829853f1182819d917b2b38"
+    },
+    "hmos-share-kit-gestures-share": {
+      "version": "1.0.0",
+      "sha256": "f226727e474e3f9f751fdba3650c4fa758e823b6b943c5f61a95ef502eb031aa"
+    },
+    "hmos-share-kit-knock-share": {
+      "version": "1.0.0",
+      "sha256": "56a74f5c367798a5108b07aa8c7e9aae3aaeb7cc1cd73c0927fa6b1fe4739b4b"
+    },
+    "hmos-testcase-gen": {
+      "version": "1.0.0",
+      "sha256": "8f7dec2cef91cd5c7ddb54fddd3bfd0e84361f1560aa2d34ddfb6ecd5278af13"
+    },
+    "hmos-window-hover-state": {
+      "version": "1.0.0",
+      "sha256": "64246181a71a3063014786c5ad0371c08dfdfcd9a630c36520a50ca60b5487d1"
+    },
+    "hmos-window-immersive": {
+      "version": "1.0.0",
+      "sha256": "697d30ab5cfb2e5cd11171dd19729b01876ae85789f0bb3d1a8ed59ed84444c8"
+    },
+    "hmos-window-smart-orientation": {
+      "version": "1.0.0",
+      "sha256": "4461284305e6bfe63df5398a23f372e84761d4c95f5898888f62a1b570f51acb"
+    }
+  },
+  "optional": {
+    "deveco-autobugfix": {
+      "version": "1.0.1",
+      "sha256": "03cc8e300bca7d69140a6e229fc1e25246fa2a86a704317dffd3f7f0df6e68b3"
+    },
+    "deveco-requirement-development": {
+      "version": "1.0.1",
+      "sha256": "45b0edca8b684430c36c9257544548edb6074e67bb75d6649301b0ebed00d5a0"
+    },
+    "hmos-account-kit-login-api-client": {
+      "version": "1.0.1",
+      "sha256": "065fc31a5747020e0f3382038fcfee06f14de011abd89b0f327125441519597c"
+    },
+    "hmos-account-kit-login-button-client": {
+      "version": "1.0.1",
+      "sha256": "5d83dba9de413dff8c02810422723993c3a04159ffccfa5da36c371b30b6220d"
+    },
+    "hmos-account-kit-quicklogin-client": {
+      "version": "1.0.2",
+      "sha256": "96dc83ea649b5b3b9851f49b59d3d3ceb188169c1201c620f544c4b0ae870df3"
+    },
+    "hmos-ads-kit-access": {
+      "version": "1.0.0",
+      "sha256": "221edaaf608eec503c023611533a7a6f537465f2bc70f6ef3a9e18765a8370e7"
+    },
+    "hmos-ascf-assistant": {
+      "version": "1.0.0",
+      "sha256": "de7aa955d2a3d5234123828006da4dc869529718d0923cbb5e2c7e84d806d99f"
+    },
+    "hmos-ascf-convert-taro": {
+      "version": "1.0.0",
+      "sha256": "587b73ea88f409738540ceb56e25258aa4b4a95031cab96ca5eefadd7f37f581"
+    },
+    "hmos-ascf-convert-uniapp": {
+      "version": "1.1.1",
+      "sha256": "f13f2c64addb8d49d7d774e9a7a208f39d4b70911084000ed2c3ff574ed53e8a"
+    },
+    "hmos-atomicservice-assistant": {
+      "version": "1.0.1",
+      "sha256": "49fe15b9dfb8c5b922337b1725ae56b60988b5e01ce4f3cca35cea13f5be33f1"
+    },
+    "hmos-live-view-kit-build-location": {
+      "version": "1.1.0",
+      "sha256": "a554a20a30bbd154f6e34481a5c51b1f2eceb537a39de5341d33d5e018af5b74"
+    },
+    "hmos-map-kit-map-creation": {
+      "version": "1.0.0",
+      "sha256": "8a5aeda6ecad4c24d6e7afba29b89bd33aa67bd5804c7758a58f7e24033f8611"
+    },
+    "hmos-map-kit-poi-search": {
+      "version": "1.0.0",
+      "sha256": "156a244c06512118efd8a64e0ec63e73b8b3bb37b244e970f883799cbcfbe49d"
+    },
+    "hmos-map-kit-route-planning": {
+      "version": "1.0.0",
+      "sha256": "67156aaf8c6a72e3d8fa9b9c8d4e6a45a9abcfeb4035355bea3ac87e667a7bc9"
+    },
+    "hmos-payment-kit-huawei-payment-integration": {
+      "version": "1.0.0",
+      "sha256": "de3c447e943748485d337ca3b64563a71408ae8ce31bc62b16d63bd1bf4775b5"
+    },
+    "hmos-push-kit": {
+      "version": "1.0.1",
+      "sha256": "e92f7cd1204b73c6be636546b3daca1aa3813d1946dc520061cce4abff42fc2e"
+    },
+    "hmos-scenario-fusion-kit-smart-fill": {
+      "version": "1.0.0",
+      "sha256": "8ad6e85ad909e1af95def0057358075c412c5e225e2744ee087b9838baa3103e"
+    },
+    "hmos-workflow-creator": {
+      "version": "1.0.0",
+      "sha256": "ddd8dcada45db5b739f49190a177a7662fa8a6ccae0f11a5e7bd722f5193b673"
+    }
+  }
+}

@@ -1,0 +1,359 @@
+package main
+
+import (
+	"context"
+	"net/netip"
+	"strings"
+	"sync"
+
+	"github.com/hiddify/hiddify-core/v2/config"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	"golang.org/x/net/idna"
+)
+
+const pinnedTag = "hdy-fixed"
+
+// Hiddify v6 config.BuildConfig keeps its active detour in package globals.
+// An offline scan being cancelled can overlap the next service's startup.
+var buildMu sync.Mutex
+
+type chainPlan struct {
+	keep      *keepPlan
+	initial   int
+	preferred int
+	blocked   []bool
+	hop       option.Outbound
+}
+
+func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, int) {
+	plan := chainPlan{initial: selected, preferred: -1, blocked: make([]bool, len(nodes))}
+	switch s.ChainStatus {
+	case config.ChainStatusOff:
+	case config.ChainStatusExtraSecurity, config.ChainStatusUnblocker:
+		if s.usesProvider() {
+			if code := s.validateProvider(); code != ok {
+				return plan, code
+			}
+			if s.fixedProvider() {
+				if selected < 0 {
+					return plan, unsupportedMode
+				}
+				for i := range nodes {
+					plan.blocked[i] = i != selected
+				}
+			}
+			break
+		}
+		if s.ChainProfileID == "" || s.MainProfileID == "" || s.ChainNode == "" || s.ChainNode == autoTag {
+			return plan, badChain
+		}
+		source := nodes
+		if s.ChainProfileID != s.MainProfileID {
+			var code int
+			source, code = parseNodes(s.ChainContent)
+			if code != ok {
+				return plan, badChain
+			}
+		}
+		for _, node := range source {
+			if node.Tag == s.ChainNode {
+				plan.hop = node
+				break
+			}
+		}
+		if plan.hop.Options == nil {
+			return plan, badChain
+		}
+		plan.hop.Tag = pinnedTag
+		for i, node := range nodes {
+			plan.blocked[i] = sameServer(node, plan.hop)
+		}
+	default:
+		return plan, badChain
+	}
+	if selected >= len(nodes) {
+		return plan, missingNode
+	}
+	if s.KeepTop != nil && !s.fixedProvider() {
+		plan.keep = s.KeepTop.plan(nodes, plan.blocked)
+		if selected >= 0 && plan.keep.excluded[selected] {
+			return plan, missingNode
+		}
+	}
+	if selected >= 0 && plan.blocked[selected] {
+		return plan, chainLoop
+	}
+	for i, node := range nodes {
+		if !plan.blocked[i] && (plan.preferred < 0 || s.preferFirst() && node.Tag == s.preferred) {
+			plan.preferred = i
+		}
+	}
+	if plan.keep != nil {
+		plan.preferred = plan.keep.initial(plan.preferred)
+	}
+	if selected < 0 {
+		plan.initial = plan.preferred
+		if !s.preferFirst() && s.BestIndex >= 0 && s.BestIndex < len(nodes) && !plan.blocked[s.BestIndex] &&
+			(plan.keep == nil || plan.keep.eligible(s.BestIndex)) {
+			plan.initial = s.BestIndex
+		}
+	}
+	if plan.initial < 0 {
+		return plan, chainLoop
+	}
+	return plan, ok
+}
+
+// Compare canonical endpoint addresses, not labels. Two differently named
+// entries on the same host and port must not become each other's next hop.
+func sameServer(a, b option.Outbound) bool {
+	left := a.Options.(option.ServerOptionsWrapper).TakeServerOptions()
+	right := b.Options.(option.ServerOptionsWrapper).TakeServerOptions()
+	return left.ServerPort == right.ServerPort && canonicalHost(left.Server) == canonicalHost(right.Server)
+}
+func canonicalHost(name string) string {
+	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
+	if ip, err := netip.ParseAddr(strings.Trim(name, "[]")); err == nil {
+		return ip.Unmap().String()
+	}
+	if ascii, err := idna.Lookup.ToASCII(name); err == nil {
+		name = ascii
+	}
+	return strings.ToLower(name)
+}
+
+func (p chainPlan) normalize(ctx context.Context, nodes []option.Outbound, s settings) (*option.Options, int) {
+	h := proxyOptions()
+	h.DefaultProxy = s.AutoMode
+	h.BalancerStrategy = s.BalancerStrategy
+	h.TLSTricks.EnableFragment = s.TLSFragment
+	h.TLSTricks.FragmentSize = s.TLSFragmentSize
+	h.TLSTricks.FragmentSleep = s.TLSFragmentSleep
+	h.TLSTricks.MixedSNICase = s.TLSMixedSNICase
+	hop := config.ChainHopOptions{Mode: s.ChainMode}
+	if s.usesProvider() {
+		// Choose the provider-assigned peer, never search address ranges.
+		hop.Warp.Endpoint = config.WarpEndpointProfile
+		hop.Psiphon.Region = s.PsiphonRegion
+		hop.Psiphon.Scanner = &config.ChainPsiphonScannerOptions{Enabled: new(bool)}
+	} else if p.hop.Options != nil {
+		// Pass only the explicitly pinned member to Hiddify's profile-hop builder.
+		// Never send a profile path, a subscription URL, or user routing rules.
+		profile := &option.Options{Outbounds: []option.Outbound{p.hop}}
+		content, err := profile.MarshalJSONContext(ctx)
+		if err != nil {
+			return nil, badChain
+		}
+		hop.Profile.Content = string(content)
+	}
+	if s.ChainStatus != config.ChainStatusOff {
+		h.ChainStatus = s.ChainStatus
+		if s.ChainStatus == config.ChainStatusExtraSecurity {
+			h.ExtraSecurity = hop
+		} else {
+			h.Unblocker = hop
+		}
+	}
+	buildMu.Lock()
+	defer buildMu.Unlock()
+	built, err := config.ParseBuildConfig(ctx, h, &config.ReadOptions{Options: &option.Options{Outbounds: nodes}})
+	if err != nil || built == nil {
+		if s.ChainStatus != config.ChainStatusOff {
+			return nil, badChain
+		}
+		return nil, buildFailed
+	}
+	return built, ok
+}
+
+// Only the complete two-hop members appear in the final selector. This also
+// makes URL, bandwidth and health tests use exactly the route they measure.
+// A fixed exit needs its own detour per candidate: sharing its upstream
+// selector would test the active node even when measuring another member.
+func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s settings, cfg *option.Options, dir string) ([]option.Outbound, int) {
+	input := make([]option.Outbound, 0, len(nodes))
+	tags := make([]string, 0, len(nodes))
+	for i, out := range nodes {
+		if p.blocked[i] {
+			continue
+		}
+		out.Tag = nodeTag(i)
+		out.Lazy = true
+		input = append(input, out)
+		tags = append(tags, out.Tag)
+	}
+	built, code := p.normalize(ctx, input, s)
+	if code != ok {
+		return nil, code
+	}
+	normalized := make(map[string]option.Outbound, len(built.Outbounds))
+	for _, out := range built.Outbounds {
+		normalized[out.Tag] = out
+	}
+	selected := normalized[selectedTag]
+	if selected.Type != C.TypeSelector {
+		return nil, buildFailed
+	}
+	selection := &option.SelectorOutboundOptions{Outbounds: tags, Default: nodeTag(p.initial), InterruptExistConnections: false}
+	selected.Options = selection
+	selected.Lazy = false
+	result := []option.Outbound{selected}
+	if len(tags) > 1 && s.usesBalancer() && !s.fixedProvider() {
+		// The builder supplies the strategy, pool size and thresholds; only the
+		// complete, verified chains in the manual selector are eligible here.
+		group := normalized[config.OutboundRoundRobinTag]
+		options, valid := group.Options.(*option.BalancerOutboundOptions)
+		if !valid || group.Type != C.TypeBalancer {
+			return nil, buildFailed
+		}
+		options.Outbounds = append([]string(nil), tags...)
+		if s.preferFirst() {
+			firstTag(options.Outbounds, nodeTag(p.preferred))
+		}
+		options.InterruptExistConnections = false
+		group.Tag, group.Lazy = balanceTag, false
+		result = append(result, group)
+		selection.Outbounds = append(selection.Outbounds, balanceTag)
+	}
+	var hopJSON []byte
+	var expected, detour string
+	if s.usesProvider() {
+		provider, code := s.providerOptions(built, normalized, cfg, selection, dir)
+		if code != ok {
+			return nil, code
+		}
+		result = append(result, provider)
+		if !s.fixedProvider() {
+			expected, detour = s.providerTag(), s.providerTag()
+		}
+	} else if p.hop.Options != nil {
+		group := config.ChainHopTag(s.ChainStatus, config.ChainModeProfile)
+		tag := config.ChainProfileMemberTag(group, pinnedTag)
+		hop := normalized[tag]
+		if hop.Type != p.hop.Type {
+			return nil, badChain
+		}
+		if s.ChainStatus == config.ChainStatusUnblocker {
+			if !s.prepare(&hop, "", "", pinnedTag) {
+				return nil, badChain
+			}
+			result = append(result, hop)
+			expected, detour = group, pinnedTag
+		} else {
+			var err error
+			hopJSON, err = hop.MarshalJSONContext(ctx)
+			if err != nil {
+				return nil, badChain
+			}
+			// Bound expansion of embedded certificates across a large profile.
+			if len(hopJSON)*len(tags) > 32<<20 {
+				return nil, tooLarge
+			}
+		}
+	}
+	for i, tag := range tags {
+		out := normalized[tag]
+		if out.Type != input[i].Type {
+			return nil, buildFailed
+		}
+		mainTag := tag
+		if hopJSON != nil {
+			mainTag = "hdy-entry-" + strings.TrimPrefix(tag, proxyPrefix)
+		}
+		if !s.prepare(&out, expected, detour, mainTag) {
+			return nil, buildFailed
+		}
+		result = append(result, out)
+		if hopJSON != nil {
+			var exit option.Outbound
+			if err := exit.UnmarshalJSONContext(ctx, hopJSON); err != nil || exit.Type != p.hop.Type ||
+				!s.prepare(&exit, selectedTag, mainTag, tag) {
+				return nil, badChain
+			}
+			result = append(result, exit)
+		}
+	}
+	return result, ok
+}
+
+func (s settings) prepare(out *option.Outbound, expected, detour, tag string) bool {
+	dialer, valid := out.Options.(option.DialerOptionsWrapper)
+	if !valid || !supportedDetour(*out, expected) {
+		return false
+	}
+	d := dialer.TakeDialerOptions()
+	d.BindInterface = ""
+	d.RoutingMark = 0
+	d.Inet4BindAddress = nil
+	d.Inet6BindAddress = nil
+	d.NetworkStrategy = nil
+	d.NetworkType = nil
+	d.FallbackNetworkType = nil
+	d.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+	d.Detour = detour
+	if detour != "" && s.ChainStatus == config.ChainStatusExtraSecurity {
+		// In this order the upstream hop passes the exit's hostname to
+		// the selected entry instead of resolving it on the local network.
+		d.DomainResolver = nil
+	}
+	if transport := nodeTransport(*out); transport != nil {
+		if download := transport.XHTTPOptions.Download; download != nil {
+			// A separately routed XHTTP download must never bypass the entry.
+			if download.Detour != "" && download.Detour != expected {
+				return false
+			}
+			if detour != "" {
+				download.Detour = detour
+			}
+		}
+		s.completeTLS(*out, transport, &d)
+	}
+	dialer.ReplaceDialerOptions(d)
+	out.Tag = tag
+	out.Lazy = true
+	return true
+}
+
+func nodeTransport(out option.Outbound) *option.V2RayTransportOptions {
+	switch o := out.Options.(type) {
+	case *option.VLESSOutboundOptions:
+		return o.Transport
+	case *option.VMessOutboundOptions:
+		return o.Transport
+	case *option.TrojanOutboundOptions:
+		return o.Transport
+	}
+	return nil
+}
+
+// v6.2.1 config/outbound.go sets fragmentation and mixed case on applicable
+// transports. Fill in the extra settings supported by its sing-box fork.
+// Do not change trust anchors, insecure, server name or the uTLS fingerprint.
+func (s settings) completeTLS(out option.Outbound, transport *option.V2RayTransportOptions, d *option.DialerOptions) {
+	switch transport.Type {
+	case C.V2RayTransportTypeWebsocket, C.V2RayTransportTypeGRPC, C.V2RayTransportTypeHTTPUpgrade, C.V2RayTransportTypeXHTTP, C.V2RayTransportTypeHTTP:
+	default:
+		return
+	}
+	wrapper, ok := out.Options.(option.OutboundTLSOptionsWrapper)
+	if !ok {
+		return
+	}
+	tls := wrapper.TakeOutboundTLSOptions()
+	if tls == nil || !tls.Enabled || (tls.Reality != nil && tls.Reality.Enabled) {
+		return
+	}
+	if s.TLSFragment && d.TLSFragment.Enabled && s.TLSFragmentPackets != "tlshello" {
+		d.TLSFragment.Method = "range"
+		d.TLSFragment.Range = s.TLSFragmentPackets
+	}
+	if s.TLSPadding && tls.UTLS != nil && tls.UTLS.Enabled {
+		if tls.TLSTricks == nil {
+			tls.TLSTricks = &option.TLSTricksOptions{}
+		}
+		tls.TLSTricks.PaddingMode = "random"
+		tls.TLSTricks.PaddingSize = s.TLSPaddingSize
+		wrapper.ReplaceOutboundTLSOptions(tls)
+	}
+}

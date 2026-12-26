@@ -1,0 +1,12 @@
+{
+  "name": "hiddify-routing-icons",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test trace.test.cjs render.test.cjs"
+  },
+  "dependencies": {
+    "@neplex/vectorizer": "0.1.0",
+    "sharp": "0.35.6"
+  }
+}

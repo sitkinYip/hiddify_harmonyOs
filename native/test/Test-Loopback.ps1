@@ -1,0 +1,64 @@
+# Windows-only data-plane integration test. No physical NIC, Internet or
+# device is required. All host listeners bind temporary loopback ports.
+[CmdletBinding()]
+param(
+    [string]$GoRoot = "$env:LOCALAPPDATA\HarmonyOS\Hiddify\go",
+    [string]$GeoComparisonDirectory = ''
+)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$core = "$root\upstream\hiddify-core-v6.2.1"
+$dest = "$root\.research\go-agent\loopback"
+$env:GOROOT = $GoRoot
+$env:Path = "$GoRoot\bin;$env:Path"
+$env:GOENV = 'off'
+$env:GOWORK = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOOS = 'windows'
+$env:GOARCH = 'amd64'
+$env:CGO_ENABLED = '0'
+New-Item -ItemType Directory -Force $dest | Out-Null
+$native = "$root\native\go"
+# Share the production platform API stubs. The test only substitutes the OHOS
+# file descriptors and Network Kit, both unavailable on the Windows host.
+$platform = Get-Content -LiteralPath "$native\platform.go" -Raw
+$index = $platform.IndexOf('func (*platform) Initialize(')
+if ($index -lt 0) { throw 'Review platform.go and update the loopback test.' }
+$mock = Get-Content -LiteralPath "$PSScriptRoot\loopback_windows.go" -Raw
+Set-Content -LiteralPath "$dest\loopback.go" -Value ($mock + "`n" + $platform.Substring($index)) -Encoding utf8
+Copy-Item -LiteralPath "$PSScriptRoot\control_windows.go" -Destination "$dest\control.go" -Force
+Copy-Item -LiteralPath "$PSScriptRoot\bandwidth_windows.go" -Destination "$dest\bandwidth.go" -Force
+Copy-Item -LiteralPath "$PSScriptRoot\chain_windows.go" -Destination "$dest\chain_fixture.go" -Force
+Copy-Item -LiteralPath "$PSScriptRoot\provider_windows.go" -Destination "$dest\provider_fixture.go" -Force
+$files = @("$dest\loopback.go", "$dest\control.go", "$dest\bandwidth.go", "$dest\chain_fixture.go", "$dest\provider_fixture.go")
+foreach ($name in 'routing','coverage','management','fake_dns','policy','udp','metadata','connections','routeprobe','keeptop','checks') {
+    Copy-Item -LiteralPath "$PSScriptRoot\${name}_windows.go" -Destination "$dest\${name}_fixture.go" -Force
+    $files += "$dest\${name}_fixture.go"
+}
+foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','subscription.go','settings.go','routing.go','rulesets.go','policy_dns.go','management.go','chain.go','provider.go','probes.go','command.go','auto.go','reload.go','metadata.go','connections.go','routeprobe.go','keeptop.go','checks.go') {
+    Copy-Item -LiteralPath "$native\$name" -Destination "$dest\$name" -Force
+    $files += "$dest\$name"
+}
+Push-Location -LiteralPath $core
+try {
+    if ((git rev-parse HEAD) -ne 'bb574df75ae6f703420e1748657eecc2e9fff9ce') {
+        throw 'Expected hiddify-core v6.2.1'
+    }
+    # Run the pure-Go helpers as a separate test package. Neither the test
+    # fixture nor the test runner is linked into the loopback or device binary.
+    Copy-Item -LiteralPath "$native\identity.go","$PSScriptRoot\identity_windows_test.go" -Destination $dest -Force
+    go test -mod=readonly -trimpath -buildvcs=false -count=1 -v "$dest\identity.go" "$dest\identity_windows_test.go"
+    if ($LASTEXITCODE) { throw 'Installation identity tests failed.' }
+    $tags = ((Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }) -split '=')[1].Trim()
+    $overlay = & "$root\tools\Core-Overlay.ps1" -Core $core -OutDir $dest
+    go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags -o "$dest\loopback.exe" @files
+    if ($LASTEXITCODE) { throw 'Host test build failed.' }
+    # A disposable root for local HTTPS in this one Go process only.
+    $env:GODEBUG = 'x509usefallbackroots=1'
+    $env:HIDDIFY_TEST_RULES = "$root\entry\src\main\resources\rawfile\hdy-rules"
+    $env:HIDDIFY_TEST_COMPARE_RULES = $GeoComparisonDirectory
+    & "$dest\loopback.exe"
+    if ($LASTEXITCODE) { throw "Loopback test failed ($LASTEXITCODE)." }
+} finally {
+    Pop-Location
+}

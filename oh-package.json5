@@ -1,0 +1,8 @@
+{
+  "modelVersion": "26.0.0",
+  "description": "Hiddify for HarmonyOS",
+  "license": "GPL-3.0-only",
+  "dependencies": {
+  },
+  "devDependencies": {}
+}

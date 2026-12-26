@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Hiddify"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "管理订阅和 VPN 连接"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Hiddify"
+    }
+  ]
+}

@@ -1,0 +1,689 @@
+import { Want } from '@kit.AbilityKit';
+import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
+import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import core from 'libhiddify.so';
+import { AUTO_NODE, CHAIN_ERRORS, ProfileStore } from '../profiles/ProfileStore';
+import { AppSettings, effectiveSettings, loadSettings } from '../settings/SettingsStore';
+import { TunnelNotice } from '../notifications/TunnelNotice';
+import { TunnelStats } from './HttpsProbe';
+import { SessionNodes } from './NodeCommands';
+import { NetworkWatch } from './NetworkWatch';
+import { OwnerWatch } from './VpnOwner';
+import { COMMAND, Signal, STATUS, TUN_ADDRESS, TUN_ADDRESS6, VPN_DNS, listen, notify, unlisten, vpnWant } from './VpnChannel';
+
+interface ProviderStatus {
+  code: number;
+  provider?: string;
+}
+
+interface CoreStats extends TunnelStats {
+  stopped?: number;
+  failures: number;
+  lookups: number;
+  bootstrap: number;
+  bootstrapFailed: number;
+  lastError: number;
+}
+
+function defaultRoute(address: string, family: number): vpnExtension.RouteInfo {
+  return {
+    interface: 'vpn-tun',
+    destination: { address: { address: address, family: family }, prefixLength: 0 },
+    // On API 26, "::" as a next hop advertises a route without installing
+    // it in the kernel. A directly attached IPv6 route needs an empty gateway.
+    gateway: { address: family === 1 ? '0.0.0.0' : '', family: family },
+    hasGateway: false,
+    isDefaultRoute: true
+  };
+}
+
+function networkConfig(settings: AppSettings, bundle: string): vpnExtension.VpnConfig {
+  // Capture both families even when IPv6 is disabled in Go. Leaving ::/0
+  // off the TUN gives the physical interface an unfiltered exit.
+  const config: vpnExtension.VpnConfig = {
+    addresses: [
+      { address: { address: TUN_ADDRESS, family: 1 }, prefixLength: 30 },
+      { address: { address: TUN_ADDRESS6, family: 2 }, prefixLength: 64 }
+    ],
+    routes: [defaultRoute('0.0.0.0', 1), defaultRoute('::', 2)],
+    dnsAddresses: [VPN_DNS],
+    isIPv4Accepted: true,
+    isIPv6Accepted: true,
+    isBlocking: true,
+    mtu: settings.mtu
+  };
+  if (settings.appMode !== 'all') {
+    const apps = settings.apps.filter((name: string) => name.length > 0 && name !== bundle);
+    if (apps.length === 0 || apps.length > 256) {
+      throw new Error('Empty or invalid application list');
+    }
+    // The independent UI process must always be able to verify the tunnel.
+    if (settings.appMode === 'include' && apps.length < 256) {
+      config.trustedApplications = apps.concat(bundle);
+    } else if (settings.appMode === 'exclude') {
+      config.blockedApplications = apps;
+    } else {
+      throw new Error('Invalid application policy');
+    }
+  }
+  return config;
+}
+
+function coreFailure(result: number): string {
+  switch (result) {
+    case 26:
+      return '链式代理配置无效，请重新选择节点';
+    case 27:
+      return '两跳不能使用同一节点，请更换主节点';
+    case 28:
+      return '请在链式代理设置中确认服务商授权';
+    case 29:
+      return '使用服务商作为出口时，请先手动选择主节点';
+    case 13:
+      return '配置中没有可用的代理节点';
+    case 14:
+    case 17:
+      return '所选节点已失效，请重新选择';
+    case 15:
+      return '无法生成连接配置，请检查订阅';
+    case 16:
+      return '无法访问应用工作目录';
+    case 18:
+      return '配置过大，无法启动';
+    default:
+      return `Go 核心启动失败（${result}）`;
+  }
+}
+
+export default class HiddifyVpnAbility extends VpnExtensionAbility {
+  private bundle: string = '';
+  private session: string = '';
+  private ownerPid: number = 0;
+  private owner: OwnerWatch = new OwnerWatch();
+  private notice: TunnelNotice = new TunnelNotice();
+  private noticePending: boolean = false;
+  private verified: boolean = false;
+  private autoStart: boolean = false;
+  private routeKey: string = '';
+  private providerStage: string = '';
+  private wakeProvider?: () => void;
+  private nodes?: SessionNodes;
+  private network: NetworkWatch = new NetworkWatch((online: boolean) => this.uplink(online));
+  private netRevision: number = 0;
+  private ipv6: boolean = true;
+  private visible: boolean = true;
+  private ownerLost: boolean = false;
+  private destroyed: boolean = false;
+  private sampleTimer: number = -1;
+  private hasReply: boolean = false;
+  private lastError: number = 0;
+  private phase: Signal = Signal.Awaiting;
+  private subscriber?: commonEventManager.CommonEventSubscriber;
+  private connection?: vpnExtension.VpnConnection;
+  private fd: number = -1;
+  private guard: boolean = false;
+  private allowLan: boolean = false;
+  private blockedReason: string = '';
+  private blocking: boolean = false;
+  private pendingReload: string = '';
+  private tunnelConfig: string = '';
+  private reloading: boolean = false;
+  private watching: boolean = false;
+  private baseUp: number = 0;
+  private baseDown: number = 0;
+  private totalUp: number = 0;
+  private totalDown: number = 0;
+  private created: boolean = false;
+  private coreInvoked: boolean = false;
+  private deadline: number = -1;
+  private pending: Promise<void> = Promise.resolve();
+
+  onCreate(want: Want): void {
+    this.bundle = this.context.applicationInfo.name;
+    const id = want.parameters?.['session'];
+    const pid = want.parameters?.['owner'];
+    if (typeof id !== 'string' || !/^[0-9a-fA-F-]{36}$/.test(id) || typeof pid !== 'number' || pid <= 0) {
+      hilog.error(0, 'Hiddify', 'VPN extension missing session');
+      return;
+    }
+    this.session = id;
+    this.ownerPid = pid;
+    this.pending = this.subscribe();
+  }
+
+  onDestroy(): void {
+    this.destroyed = true;
+    this.close();
+  }
+
+  private async subscribe(): Promise<void> {
+    try {
+      this.subscriber = await listen(this.bundle, COMMAND, (message) => this.command(message));
+      if (this.phase === Signal.Awaiting) {
+        // An authorization dialog may return after the user cancels in the UI.
+        // Never acquire a TUN until the original session confirms it is still active.
+        this.deadline = setTimeout(() => {
+          this.ownerLost = true;
+          this.close('启动请求已过期，请重试');
+        }, 10000);
+        this.report();
+      }
+    } catch {
+      this.close('无法接收连接指令，请重试');
+    }
+  }
+
+  private command(message: commonEventManager.CommonEventData): void {
+    if (message.code === Signal.RulesUpdated) {
+      if (this.phase === Signal.Ready && this.verified) {
+        this.reload(false);
+      } else if (this.phase === Signal.Starting || this.phase === Signal.Ready) {
+        this.queueReload(false);
+      }
+      return;
+    }
+    if (message.code === Signal.Query) {
+      // Only a freshly attached page queries without an existing session ID.
+      if (message.data && message.data !== this.session) {
+        return;
+      }
+      this.visible = true;
+      this.report();
+      this.reportNetwork();
+      return;
+    }
+    if (message.code === Signal.OwnerExit && message.data === this.ownerPid.toString()) {
+      this.ownerExited();
+      return;
+    }
+    if (message.data !== this.session) {
+      return;
+    }
+    if (message.code === Signal.Stop) {
+      this.close();
+    } else if (message.code === Signal.Fault) {
+      this.close('隧道未通过连通性检查');
+    } else if (message.code === Signal.Reload) {
+      this.reload(message.parameters?.['detail'] === 'replace');
+    } else if (message.code === Signal.Verified && this.phase === Signal.Ready) {
+      this.verified = true;
+      if (this.noticePending) {
+        this.noticePending = false;
+        this.notice.enable(this.bundle, true);
+      }
+      if (this.pendingReload) {
+        const replace = this.pendingReload === 'replace';
+        this.pendingReload = '';
+        this.reload(replace);
+      }
+    } else if (message.code === Signal.Visibility) {
+      this.visible = message.parameters?.['detail'] === 'visible';
+    } else if (message.code === Signal.NodeRequest && this.phase === Signal.Ready) {
+      this.nodes?.execute(this.bundle, this.session, message.parameters?.['detail'] as string);
+    } else if (message.code === Signal.CheckReply && this.phase === Signal.Ready) {
+      this.checkReply(Number(message.parameters?.['detail']));
+    } else if (message.code === Signal.Activate && this.phase === Signal.Awaiting) {
+      clearTimeout(this.deadline);
+      this.phase = Signal.Starting;
+      this.report();
+      this.pending = this.open();
+    }
+  }
+
+  private reportNetwork(): void {
+    if (this.visible && this.netRevision !== 0 && this.phase === Signal.Ready) {
+      notify(this.bundle, STATUS, this.session, Signal.Network, this.netRevision.toString());
+    }
+  }
+
+  private async uplink(online: boolean): Promise<void> {
+    if (this.phase !== Signal.Ready) {
+      return;
+    }
+    const next = Math.abs(this.netRevision) + 1;
+    this.netRevision = online ? next : -next;
+    if (online) {
+      // Go refreshes the current path and re-tests automatic choices in place.
+      // The existing TUN and established streams are not destroyed here.
+      try {
+        const task: Promise<string> = core.command('{"op":"network"}');
+        await task;
+      } catch {
+        hilog.warn(0, 'Hiddify', 'Uplink refresh failed');
+      }
+    }
+    if (Math.abs(this.netRevision) === next) {
+      this.reportNetwork();
+    }
+  }
+
+  private async checkReply(port: number): Promise<void> {
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+      return;
+    }
+    let confirmed = false;
+    try {
+      const task: Promise<number> = core.hasReply(port);
+      confirmed = (await task) === 1;
+    } catch {
+      hilog.warn(0, 'Hiddify', 'VPN check unavailable');
+    }
+    if (this.phase === Signal.Ready) {
+      notify(this.bundle, STATUS, this.session, Signal.Reply, (confirmed ? port : -port).toString());
+    }
+  }
+
+  private ownerExited(): void {
+    this.ownerLost = true;
+    this.close();
+  }
+
+  private progress(stage: string): void {
+    if (this.providerStage !== stage && this.phase === Signal.Starting) {
+      this.providerStage = stage;
+      this.report();
+    }
+  }
+
+  // Provider initialization can outlive the regular TUN startup timeout.
+  // Never publish Ready or make the HTTPS probe until the provider is up.
+  private async waitForProvider(): Promise<boolean> {
+    this.deadline = setTimeout(() => this.close('连接链式代理服务超时，请重试'), 190000);
+    try {
+      while (this.phase === Signal.Starting) {
+        const request: Promise<string> = core.command('{"op":"status","index":-1}');
+        const status = JSON.parse(await request) as ProviderStatus;
+        if (this.phase !== Signal.Starting) {
+          return false;
+        }
+        if (status.code !== 0 || !status.provider || status.provider === 'failed') {
+          this.close('链式代理服务未能建立连接');
+          return false;
+        }
+        if (status.provider === 'ready') {
+          this.providerStage = '';
+          return true;
+        }
+        if (!['registering', 'searching', 'connecting'].includes(status.provider)) {
+          this.close('无法确认链式代理服务状态');
+          return false;
+        }
+        this.progress(status.provider);
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => resolve(), 1000);
+          this.wakeProvider = (): void => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+        this.wakeProvider = undefined;
+      }
+    } catch {
+      this.close('无法确认链式代理服务状态');
+    } finally {
+      clearTimeout(this.deadline);
+    }
+    return false;
+  }
+
+  private queueReload(replace: boolean): void {
+    // A background rule update may start between the UI's verification and
+    // its next command. Never downgrade a queued profile replacement.
+    this.pendingReload = replace || this.pendingReload === 'replace' ? 'replace' : 'policy';
+  }
+
+  private reload(replace: boolean): void {
+    if (this.phase === Signal.Starting) {
+      this.queueReload(replace);
+      return;
+    }
+    if (this.phase !== Signal.Ready && this.phase !== Signal.Blocked) {
+      return;
+    }
+    const rebuild = replace || this.phase === Signal.Blocked;
+    this.reloading = true;
+    this.phase = Signal.Starting;
+    this.verified = false;
+    this.providerStage = '';
+    this.blockedReason = '';
+    this.nodes?.close();
+    this.nodes = undefined;
+    clearTimeout(this.sampleTimer);
+    this.report();
+    this.pending = this.pending.then(() => this.open(rebuild));
+  }
+
+  private async acquire(config: vpnExtension.VpnConfig): Promise<void> {
+    let connection: vpnExtension.VpnConnection;
+    try {
+      connection = vpnExtension.createVpnConnection(this.context);
+    } catch (reason) {
+      throw reason as Error;
+    }
+    this.connection = connection;
+    await connection.protectProcessNet();
+    if (this.phase !== Signal.Starting) {
+      return;
+    }
+    try {
+      this.fd = await connection.create(config);
+    } catch (reason) {
+      throw reason as Error;
+    }
+    this.created = true;
+    this.tunnelConfig = JSON.stringify(config);
+    this.reportGuard();
+  }
+
+  private async stopEngine(): Promise<number> {
+    if (!this.coreInvoked) {
+      return 0;
+    }
+    const task: Promise<number> = core.stop();
+    const result = await task;
+    this.coreInvoked = false;
+    this.baseUp = this.totalUp;
+    this.baseDown = this.totalDown;
+    hilog.info(0, 'Hiddify', 'Core stop=%{public}d', result);
+    return result;
+  }
+
+  private async open(rebuild: boolean = true): Promise<void> {
+    let step = '检查应用进程';
+    try {
+      const monitored = this.reloading ||
+        await this.owner.start(this.context.filesDir, this.session, this.ownerPid, () => this.ownerExited());
+      if (this.phase !== Signal.Starting) {
+        return;
+      }
+      if (!monitored) {
+        this.close('无法监测应用进程，请重新打开应用');
+        return;
+      }
+      step = '读取设置';
+      const settings = effectiveSettings(await loadSettings(this.context));
+      if (this.phase !== Signal.Starting) {
+        return;
+      }
+      const config = networkConfig(settings, this.bundle);
+      this.guard = !!settings.killSwitch;
+      this.reportGuard();
+      this.allowLan = settings.killSwitchAllowLan !== false;
+      if (this.created && this.tunnelConfig !== JSON.stringify(config)) {
+        this.close('应用范围或 MTU 已变更，请重新连接');
+        return;
+      }
+      // Take both default routes before loading a protected profile. The
+      // extension owns the original descriptor even if parsing/start fails.
+      if (this.guard && !this.created) {
+        step = '创建虚拟网卡';
+        await this.acquire(config);
+        if (this.phase !== Signal.Starting) {
+          return;
+        }
+      }
+      step = '读取配置';
+      const store = new ProfileStore(this.context);
+      const profile = await store.active();
+      this.autoStart = profile.selected === AUTO_NODE;
+      settings.bestIndex = profile.bestIndex ?? -1;
+      this.ipv6 = settings.ipv6;
+      step = '读取链式代理';
+      const options = await store.nativeSettings(profile, settings);
+      this.routeKey = await store.measurementKey(settings);
+      const provider = !!settings.chainStatus && settings.chainStatus !== 'off' &&
+        !!settings.chainMode && settings.chainMode !== 'profile';
+      if (this.phase !== Signal.Starting) {
+        return;
+      }
+      this.noticePending = settings.notify;
+      step = '创建虚拟网卡';
+      if (!this.created) {
+        await this.acquire(config);
+      } else if (!settings.notify) {
+        await this.notice.close();
+      }
+      if (this.phase !== Signal.Starting) {
+        return;
+      }
+      // Go duplicates the borrowed descriptor. The original belongs to VpnConnection.
+      step = '启动 Go 核心';
+      if (provider) {
+        this.progress('connecting');
+      }
+      let result = 30;
+      if (!rebuild && this.coreInvoked && !provider) {
+        const request: Promise<string> = core.command(JSON.stringify({ op: 'reload', settings: options }));
+        result = (JSON.parse(await request) as ProviderStatus).code;
+        hilog.info(0, 'Hiddify', 'Core hot reload=%{public}d', result);
+      }
+      if (result === 30 && this.phase === Signal.Starting) {
+        if (await this.stopEngine() !== 0) {
+          this.close('无法重载核心，请重试');
+          return;
+        }
+        if (this.phase !== Signal.Starting) {
+          return;
+        }
+        this.coreInvoked = true;
+        const task: Promise<number> = core.connectWithOptions(this.fd, profile.content, profile.selected,
+          this.context.filesDir, options);
+        result = await task;
+        hilog.info(0, 'Hiddify', 'Core start=%{public}d', result);
+      }
+      if (this.phase !== Signal.Starting) {
+        return;
+      }
+      if (result !== 0) {
+        this.close(coreFailure(result));
+        return;
+      }
+      if (provider && (!await this.waitForProvider() || this.phase !== Signal.Starting)) {
+        return;
+      }
+      this.nodes = new SessionNodes(store, profile, () => this.close('节点切换未能保存，请重新连接'));
+      this.phase = Signal.Ready;
+      if (!this.watching) {
+        this.network.start();
+        this.watching = true;
+      }
+      this.reloading = false;
+      this.report();
+      this.sampleTimer = setTimeout(() => this.sample(), 800);
+    } catch (err) {
+      if (step === '读取配置') {
+        this.close('没有可用配置，请先导入或更新订阅');
+        return;
+      }
+      if (step === '读取设置') {
+        this.close('请检查分流设置和应用列表');
+        return;
+      }
+      if (step === '读取链式代理') {
+        const message = (err as Error).message;
+        this.close(CHAIN_ERRORS.includes(message) ? message : '链式代理节点已失效，请重新选择');
+        return;
+      }
+      const code = (err as BusinessError).code;
+      hilog.error(0, 'Hiddify', 'VPN stage=%{public}s code=%{public}d', step, code ?? -1);
+      this.close(code === 2203002 ? '已有 VPN 连接，请先断开' : `${step}失败（${code ?? 0}）`);
+    }
+  }
+
+  private async sample(): Promise<void> {
+    try {
+      const task: Promise<string> = core.stats();
+      const data = await task;
+      const counters = JSON.parse(data) as CoreStats;
+      if (this.phase !== Signal.Ready) {
+        return;
+      }
+      if (counters.stopped === 1) {
+        this.close('核心已停止接收流量，请重试');
+        return;
+      }
+      // Whitelist counters before crossing the process boundary.
+      const stats: TunnelStats = { up: this.baseUp + counters.up, down: this.baseDown + counters.down,
+        answered: counters.answered };
+      if (!Number.isFinite(stats.up) || !Number.isFinite(stats.down) || !Number.isFinite(stats.answered)) {
+        return;
+      }
+      this.totalUp = stats.up;
+      this.totalDown = stats.down;
+      if (!this.hasReply && stats.answered > 0) {
+        this.hasReply = true;
+        hilog.info(0, 'Hiddify', 'Proxy TCP reply confirmed');
+      } else if (!this.hasReply && counters.lastError > 0 && this.lastError !== counters.lastError) {
+        this.lastError = counters.lastError;
+        hilog.info(0, 'Hiddify', 'VPN diag failures=%{public}d dns=%{public}d bootstrapFailed=%{public}d err=%{public}d',
+          counters.failures, counters.lookups, counters.bootstrapFailed, counters.lastError);
+      }
+      if (this.visible) {
+        notify(this.bundle, STATUS, this.session, Signal.Stats, JSON.stringify(stats));
+      }
+      this.notice.sample(stats.up, stats.down);
+    } catch {
+      hilog.warn(0, 'Hiddify', 'VPN counters unavailable');
+    } finally {
+      if (this.phase === Signal.Ready) {
+        this.sampleTimer = setTimeout(() => this.sample(), 1800);
+      }
+    }
+  }
+
+  private reportGuard(): void {
+    if (this.created && this.guard) {
+      notify(this.bundle, STATUS, this.session, Signal.Guarding);
+    }
+  }
+
+  private report(detail: string = ''): void {
+    if (this.blocking && this.phase === Signal.Blocked) {
+      // A native operation can still hold the borrowed fd. Acknowledge the
+      // heartbeat without advertising a fully installed guard until it ends.
+      this.reportGuard();
+      return;
+    }
+    let value = detail;
+    if (this.phase === Signal.Ready) {
+      value = (this.ipv6 ? 'dual' : 'v4') + ':' + this.routeKey + (this.guard ? ':guard' : '');
+    } else if (this.phase === Signal.Blocked) {
+      value = this.blockedReason;
+    } else if (this.phase === Signal.Starting) {
+      value = this.providerStage;
+    }
+    // A replacement page can distinguish a recovering tunnel from a fresh start.
+    let status = this.phase;
+    if (this.reloading && status === Signal.Starting) {
+      status = Signal.Reloading;
+    }
+    if (this.phase === Signal.Ready) {
+      if (this.verified) {
+        status = Signal.Verified;
+      } else if (this.autoStart) {
+        status = Signal.AutoReady;
+      }
+    }
+    notify(this.bundle, STATUS, this.session, status, value);
+    if (this.phase === Signal.Starting) {
+      // A recreated UI missed acquire(). It must request a fault, not a
+      // disconnect, if the in-flight operation exceeds its deadline.
+      this.reportGuard();
+    }
+  }
+
+  private async block(): Promise<void> {
+    try {
+      await this.notice.close();
+      await this.stopEngine();
+      if (this.phase !== Signal.Blocked) {
+        return;
+      }
+      this.coreInvoked = true;
+      const task: Promise<number> = core.connectWithOptions(this.fd, '#guard', '#guard', this.context.filesDir,
+        this.allowLan ? '#hdy-block-lan#' : '#hdy-block#');
+      const result = await task;
+      hilog.info(0, 'Hiddify', 'VPN guard=%{public}d', result);
+      if (result !== 0) {
+        throw new Error('guard');
+      }
+    } catch {
+      // Keeping the original descriptor open still captures both families.
+      this.blockedReason = '核心不可用，局域网例外已暂停';
+    } finally {
+      this.blocking = false;
+      if (this.phase === Signal.Blocked) {
+        this.report();
+      }
+    }
+  }
+
+  private close(detail: string = ''): void {
+    if (this.phase === Signal.Closing || this.phase === Signal.Closed) {
+      return;
+    }
+    clearTimeout(this.deadline);
+    clearTimeout(this.sampleTimer);
+    this.wakeProvider?.();
+    this.wakeProvider = undefined;
+    this.nodes?.close();
+    this.nodes = undefined;
+    if (detail && this.guard && this.created && !this.ownerLost && !this.destroyed) {
+      if (this.phase !== Signal.Blocked) {
+        this.phase = Signal.Blocked;
+        // A retry always rebuilds from the latest saved profile and options.
+        this.pendingReload = '';
+        this.blockedReason = detail;
+        this.verified = false;
+        this.blocking = true;
+        this.pending = this.pending.then(() => this.block());
+      }
+      return;
+    }
+    this.network.stop();
+    this.phase = Signal.Closing;
+    this.report();
+    this.release(detail);
+  }
+
+  private async release(detail: string): Promise<void> {
+    // Do not close a descriptor while its asynchronous create/start is still pending.
+    await this.pending;
+    this.owner.close();
+    unlisten(this.subscriber);
+    this.subscriber = undefined;
+    if (this.coreInvoked) {
+      try {
+        const result = await this.stopEngine();
+        if (result !== 0) {
+          detail = detail || `Go 核心停止失败（${result}）`;
+        }
+      } catch {
+        detail = detail || 'Go 核心停止失败';
+      }
+    }
+    if (this.connection && this.created) {
+      try {
+        await this.connection.destroy();
+      } catch {
+        detail = detail || '虚拟网卡释放失败，请检查系统 VPN 设置';
+      }
+    }
+    this.connection = undefined;
+    try {
+      await this.notice.close();
+    } catch {
+      hilog.warn(0, 'Hiddify', 'Failed to close VPN notification');
+    }
+    this.phase = Signal.Closed;
+    this.report(detail);
+    if (this.ownerLost && !this.destroyed) {
+      try {
+        await vpnExtension.stopVpnExtensionAbility(vpnWant(this.bundle, this.session));
+      } catch {
+        hilog.warn(0, 'Hiddify', 'Owner exited after tunnel teardown');
+      }
+    }
+  }
+}

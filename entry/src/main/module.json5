@@ -1,0 +1,82 @@
+{
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "description": "$string:module_desc",
+    "mainElement": "EntryAbility",
+    "deviceTypes": [
+      "phone"
+    ],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "$profile:main_pages",
+    "requestPermissions": [
+      { "name": "ohos.permission.INTERNET" },
+      { "name": "ohos.permission.VIBRATE" },
+      { "name": "ohos.permission.GET_NETWORK_INFO" },
+      { "name": "ohos.permission.GET_BUNDLE_INFO" }
+    ],
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:hiddify",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:hiddify",
+        "startWindowBackground": "$color:start_window_background",
+        "exported": true,
+        "launchType": "singleton",
+        "skills": [
+          {
+            "entities": [
+              "entity.system.home"
+            ],
+            "actions": [
+              "ohos.want.action.home"
+            ]
+          },
+          {
+            "actions": ["ohos.want.action.viewData"],
+            "uris": [
+              { "scheme": "hiddify" },
+              { "scheme": "v2ray" },
+              { "scheme": "v2rayn" },
+              { "scheme": "v2rayng" },
+              { "scheme": "clash" },
+              { "scheme": "clashmeta" },
+              { "scheme": "sing-box" }
+            ]
+          },
+          {
+            "actions": ["ohos.want.action.viewData"],
+            "uris": [
+              { "scheme": "file", "type": "general.plain-text", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.json", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.yaml", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.conf", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.png", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.jpeg", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.zip-archive", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "com.sitkinyip.hiddify.ovpn", "linkFeature": "FileOpen" }
+            ]
+          }
+        ]
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "RuleUpdateAbility",
+        "srcEntry": "./ets/settings/RuleUpdateAbility.ets",
+        "type": "workScheduler",
+        "exported": false
+      },
+      {
+        "name": "HiddifyVpnAbility",
+        "srcEntry": "./ets/vpn/HiddifyVpnAbility.ets",
+        "type": "vpn",
+        "exported": false
+      }
+    ]
+  }
+}

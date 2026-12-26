@@ -1,0 +1,6 @@
+{
+  "name": "libhiddify.so",
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "types": "./Index.d.ts"
+}

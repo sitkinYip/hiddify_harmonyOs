@@ -1,0 +1,227 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/hiddify/hiddify-core/v2/config"
+	"github.com/hiddify/hiddify-core/v2/hcore"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/experimental/libbox"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing/service"
+	"github.com/sagernet/sing/service/filemanager"
+)
+
+const (
+	selectedTag = config.OutboundSelectTag
+	proxyPrefix = "hdy-node-"
+)
+
+func nodeTag(i int) string { return proxyPrefix + strconv.Itoa(i) }
+
+func validDir(dir string) bool {
+	return filepath.IsAbs(dir) && filepath.Clean(dir) == dir && dir != "/"
+}
+
+func openProxy(fd int, content, node, dir string) (*session, int) {
+	return openWithSettings(fd, content, node, dir, "")
+}
+
+func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
+	if fd < 0 {
+		return nil, invalidDescriptor
+	}
+	if !validDir(dir) {
+		return nil, badDirectory
+	}
+	// Only the VPN extension supplies this private sentinel as the options
+	// argument. Never interpret subscription text as a command to enter guard.
+	if raw == "#hdy-block-lan#" || raw == "#hdy-block#" {
+		return openBlocker(fd, raw == "#hdy-block-lan#")
+	}
+	options, valid := readSettings(raw)
+	if !valid {
+		return nil, badRequest
+	}
+	nodes, code := parsePreferred(content, &options.preferred)
+	if code != ok {
+		return nil, code
+	}
+	selected := -1
+	if node != autoTag {
+		for i, out := range nodes {
+			if node == out.Tag {
+				selected = i
+				break
+			}
+		}
+		if selected < 0 {
+			return nil, missingNode
+		}
+	}
+	s, code := startProxy(fd, nodes, dir, options, selected)
+	if code != ok {
+		return nil, code
+	}
+	options.ChainContent = ""
+	s.proxies.connections = newConnectionBook(nodes, options)
+	s.nodes = newController(options, len(nodes))
+	s.nodes.state.Selected, s.nodes.state.Active = selected, s.proxies.initial
+	s.nodes.engine = s.proxies
+	for i, out := range s.proxies.out {
+		if out == nil {
+			s.nodes.state.Delays[i] = -1
+		}
+	}
+	s.nodes.run()
+	return s, ok
+}
+
+type proxySet struct {
+	keep        *keepPlan
+	connections connectionBook
+	managed     []option.Outbound
+	dir         string
+	initial     int
+	preferred   int
+	balance     *autoOutbound
+	selector    *group.Selector
+	out         []adapter.Outbound
+	provider    adapter.Outbound
+	router      adapter.Router
+	dns         adapter.DNSRouter
+}
+
+// fd < 0 is private to the offline probe worker. No inbound is created.
+func startProxy(fd int, nodes []option.Outbound, dir string, options settings, selected int) (*session, int) {
+	if fd < 0 {
+		if options.usesProvider() {
+			return nil, unsupportedMode
+		}
+		selected = -1
+	}
+	plan, code := options.planChain(nodes, selected)
+	if code != ok {
+		return nil, code
+	}
+	ctx, cancel := context.WithCancel(libbox.BaseContext(nil))
+	s := &session{cancel: cancel, stats: &traffic{}}
+	defer func() {
+		if s.proxies == nil {
+			_ = s.close()
+		}
+	}()
+	ctx = filemanager.WithDefault(ctx, dir, dir, os.Getuid(), os.Getgid())
+	ctx = service.ContextWith[adapter.PlatformInterface](ctx, &platform{input: fd, output: fd, stats: s.stats})
+	ctx = service.ContextWith[adapter.DialObserver](ctx, s.stats)
+	registry, valid := service.FromContext[adapter.DNSTransportRegistry](ctx).(*dns.TransportRegistry)
+	if !valid {
+		return nil, buildFailed
+	}
+	dns.RegisterTransport(registry, "local", newBootstrap)
+	if fd >= 0 && options.useFakeDNS() {
+		registerFakeDNS(registry, dir)
+	}
+	rulesCtx, releaseRules := context.WithCancel(ctx)
+	s.releaseRules = releaseRules
+	cfg, code := buildProxy(rulesCtx, nodes, options, plan, fd < 0, dir)
+	if code != ok {
+		return nil, code
+	}
+	if options.usesProvider() && !options.initProviderDirectory(dir) {
+		return nil, badDirectory
+	}
+	live, code := launchProxy(ctx, s, cfg, options, plan)
+	if code == ok && fd >= 0 {
+		live.proxies.dir = dir
+		for _, out := range cfg.Outbounds {
+			if out.Tag != directTag {
+				live.proxies.managed = append(live.proxies.managed, out)
+			}
+		}
+	}
+	return live, code
+}
+
+func launchProxy(ctx context.Context, s *session, cfg *option.Options, options settings, plan chainPlan) (*session, int) {
+	initial := plan.initial
+	if options.usesBalancer() && !registerAuto(ctx) {
+		return nil, buildFailed
+	}
+	// Use the upstream daemon lifecycle directly. The higher-level StartService
+	// persists the last profile and installs an Android/Apple TUN wrapper.
+	running, err := hcore.NewService(ctx, *cfg, nil)
+	if err != nil {
+		return nil, createFailed
+	}
+	s.running = running
+	if running.Instance() == nil || running.Instance().Box() == nil {
+		return nil, startFailed
+	}
+	instance := running.Instance().Box()
+	manager := instance.Outbound()
+	target := nodeTag(initial)
+	if options.fixedProvider() {
+		target = options.providerTag()
+	}
+	selector, valid := manager.Default().(*group.Selector)
+	if !valid || !selector.SelectOutbound(target) || selector.Selected("tcp").Tag() != target {
+		return nil, selectorFailed
+	}
+	resolver := service.FromContext[adapter.DNSRouter](running.Instance().Context())
+	if resolver == nil {
+		return nil, startFailed
+	}
+	p := &proxySet{initial: initial, preferred: plan.preferred, selector: selector, router: instance.Router(), dns: resolver, out: make([]adapter.Outbound, len(plan.blocked))}
+	p.keep = plan.keep
+	if group, found := manager.Outbound(balanceTag); found {
+		var valid bool
+		p.balance, valid = group.(*autoOutbound)
+		if !valid {
+			return nil, selectorFailed
+		}
+	}
+	if options.usesProvider() {
+		var found bool
+		p.provider, found = manager.Outbound(options.providerTag())
+		if !found || p.provider == nil {
+			return nil, badChain
+		}
+	}
+	for i := range plan.blocked {
+		if plan.blocked[i] {
+			continue
+		}
+		out, found := manager.Outbound(nodeTag(i))
+		if !found {
+			return nil, selectorFailed
+		}
+		p.out[i] = out
+	}
+	if options.fixedProvider() {
+		p.out[initial] = p.provider
+	}
+	s.proxies = p
+	return s, ok
+}
+
+// Normalize all standalone nodes in one pass. Stable internal tags avoid
+// collisions with group names and keep subscription metadata out of the box.
+// Lazy members are created on use. One bad server cannot poison startup.
+func buildProxy(ctx context.Context, nodes []option.Outbound, options settings, plan chainPlan, offline bool, dir string) (*option.Options, int) {
+	cfg, code := options.platformProfile(ctx, offline, dir)
+	if code != ok {
+		return nil, code
+	}
+	outs, code := plan.build(ctx, nodes, options, cfg, dir)
+	if code != ok {
+		return nil, code
+	}
+	cfg.Outbounds = append(outs, cfg.Outbounds...)
+	return cfg, ok
+}

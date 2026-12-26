@@ -1,0 +1,4 @@
+interface:
+  display_name: "Hiddify 鸿蒙界面"
+  short_description: "检查鸿蒙连接页、配置列表和设置项的层级、操作反馈及中文文案"
+  default_prompt: "用 $hiddify-ui 审查这个界面，直接删掉重复说明，保留必要状态和恢复操作。"

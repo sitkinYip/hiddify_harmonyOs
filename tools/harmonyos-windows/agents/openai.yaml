@@ -1,0 +1,4 @@
+interface:
+  display_name: "HarmonyOS on Windows"
+  short_description: "定位 DevEco 套件、切换鸿蒙工具环境并核对官方文档与 SDK 声明"
+  default_prompt: "用 $harmonyos-windows 检查本机鸿蒙环境，并验证当前项目所需的官方 API。"

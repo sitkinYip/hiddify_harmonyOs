@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.sitkinyip.hiddify",
+    "vendor": "sitkinYip",
+    "versionCode": 1,
+    "versionName": "0.1.0",
+    "icon": "$media:hiddify",
+    "label": "$string:app_name"
+  }
+}

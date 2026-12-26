@@ -1,0 +1,81 @@
+// Offline lookup only. A match does not imply installation. See docs/known-routing-apps.md.
+export interface KnownApp {
+  bundleName: string;
+  label: string;
+  aliases: string[];
+}
+
+export const KNOWN_APPS: KnownApp[] = [
+  // Third-party apps
+  { bundleName: 'cn.wps.mobileoffice.hap', label: 'WPS移动版', aliases: ['WPS', 'WPS Office'] },
+  { bundleName: 'com.alibaba.wireless_hmos', label: '阿里巴巴', aliases: ['1688'] },
+  { bundleName: 'com.alipay.mobile.client', label: '支付宝', aliases: ['Alipay', '支付寶'] },
+  { bundleName: 'com.amap.hmapp', label: '高德地图', aliases: ['高德', 'AMap'] },
+  { bundleName: 'com.baidu.baiduapp', label: '百度', aliases: ['Baidu'] },
+  { bundleName: 'com.baidu.hmmap', label: '百度地图', aliases: [] },
+  { bundleName: 'com.baidu.netdisk.hmos', label: '百度网盘', aliases: ['百度云'] },
+  { bundleName: 'com.bankabc.openharmonyapp.release', label: '中国农业银行', aliases: ['农业银行', '农行'] },
+  { bundleName: 'com.boc.bocsoft.mbs.personal', label: '中国银行', aliases: ['中行'] },
+  { bundleName: 'com.ccb.mobilebank.hm', label: '中国建设银行', aliases: ['建设银行', '建行'] },
+  { bundleName: 'com.chinarailway.ticketingHM', label: '铁路12306', aliases: ['12306'] },
+  { bundleName: 'com.ctrip.harmonynext', label: '携程旅行', aliases: ['携程', 'Ctrip'] },
+  { bundleName: 'com.dewu.hos', label: '得物', aliases: ['Poizon'] },
+  { bundleName: 'com.dingtalk.hmos', label: '钉钉', aliases: ['DingTalk'] },
+  { bundleName: 'com.dragon.read.next', label: '番茄免费小说', aliases: ['番茄小说'] },
+  { bundleName: 'com.happyelements.OhosAnimal', label: '开心消消乐', aliases: [] },
+  { bundleName: 'com.icbc.harmonyclient', label: '中国工商银行', aliases: ['工商银行', '工行'] },
+  { bundleName: 'com.jd.hm.mall', label: '京东', aliases: ['JD', '京東'] },
+  { bundleName: 'com.kiloo.subwaysurf.huaweihm', label: '地铁跑酷', aliases: [] },
+  { bundleName: 'com.kuaishou.hmapp', label: '快手', aliases: ['Kuaishou'] },
+  { bundleName: 'com.kugou.hmmusic', label: '酷狗音乐', aliases: ['酷狗'] },
+  { bundleName: 'com.larus.nova.hm', label: '豆包', aliases: ['Doubao'] },
+  { bundleName: 'com.lemon.hm.lv', label: '剪映', aliases: [] },
+  { bundleName: 'com.phoenix.read.next', label: '红果免费短剧', aliases: ['红果短剧'] },
+  { bundleName: 'com.qiyi.video.hmy', label: '爱奇艺', aliases: ['iQIYI'] },
+  { bundleName: 'com.quark.ohosbrowser', label: '夸克', aliases: ['夸克浏览器', 'Quark'] },
+  { bundleName: 'com.qunar.hos', label: '去哪儿旅行', aliases: ['去哪儿'] },
+  { bundleName: 'com.sankuai.dianping', label: '大众点评', aliases: [] },
+  { bundleName: 'com.sankuai.hmeituan', label: '美团', aliases: ['Meituan', '美團'] },
+  { bundleName: 'com.sdu.didi.hmos.psnger', label: '滴滴出行', aliases: ['滴滴', 'DiDi'] },
+  { bundleName: 'com.sina.weibo.stage', label: '微博', aliases: ['Weibo', '新浪微博'] },
+  { bundleName: 'com.ss.hm.article.news', label: '今日头条', aliases: ['头条'] },
+  { bundleName: 'com.ss.hm.article.video', label: '西瓜视频', aliases: [] },
+  { bundleName: 'com.ss.hm.ugc.aweme', label: '抖音', aliases: ['Douyin'] },
+  { bundleName: 'com.taobao.idlefish4ohos', label: '闲鱼', aliases: ['Xianyu'] },
+  { bundleName: 'com.taobao.taobao4hmos', label: '淘宝', aliases: ['Taobao', '淘寶'] },
+  { bundleName: 'com.tencent.hm.qqmusic', label: 'QQ音乐', aliases: ['QQ Music'] },
+  { bundleName: 'com.tencent.jkchess.huawei', label: '金铲铲之战', aliases: [] },
+  { bundleName: 'com.tencent.meeting.app', label: '腾讯会议', aliases: [] },
+  { bundleName: 'com.tencent.mqq', label: 'QQ', aliases: ['腾讯QQ', '騰訊QQ'] },
+  { bundleName: 'com.tencent.mtthm', label: 'QQ浏览器', aliases: ['QQ Browser'] },
+  { bundleName: 'com.tencent.qqmail.hmos', label: 'QQ邮箱', aliases: ['QQ Mail'] },
+  { bundleName: 'com.tencent.tmgp.pubgmhd.hw', label: '和平精英', aliases: [] },
+  { bundleName: 'com.tencent.tmgp.sgame.hw', label: '王者荣耀', aliases: [] },
+  { bundleName: 'com.tencent.videohm', label: '腾讯视频', aliases: ['Tencent Video'] },
+  { bundleName: 'com.tencent.wechat', label: '微信', aliases: ['WeChat', 'Weixin'] },
+  { bundleName: 'com.tmri.app.harmony12123', label: '交管12123', aliases: [] },
+  { bundleName: 'com.uc.mobile', label: 'UC浏览器', aliases: ['UC Browser'] },
+  { bundleName: 'com.vip.hosapp', label: '唯品会', aliases: [] },
+  { bundleName: 'com.ximalaya.ting.xmharmony', label: '喜马拉雅', aliases: [] },
+  { bundleName: 'com.xingin.xhs_hos', label: '小红书', aliases: ['Xiaohongshu', '小紅書'] },
+  { bundleName: 'com.xunmeng.pinduoduo.hos', label: '拼多多', aliases: ['Pinduoduo'] },
+  { bundleName: 'com.youku.next', label: '优酷视频', aliases: ['优酷', 'Youku'] },
+  { bundleName: 'yylx.danmaku.bili', label: '哔哩哔哩', aliases: ['B站', 'Bilibili'] },
+
+  // Huawei apps
+  { bundleName: 'com.huawei.hmos.ailife', label: '智慧生活', aliases: ['华为智慧生活'] },
+  { bundleName: 'com.huawei.hmos.browser', label: '浏览器', aliases: ['华为浏览器', 'Huawei Browser'] },
+  { bundleName: 'com.huawei.hmos.clouddrive', label: '云空间', aliases: ['华为云空间'] },
+  { bundleName: 'com.huawei.hmos.health', label: '运动健康', aliases: ['华为运动健康'] },
+  { bundleName: 'com.huawei.hmos.meetime', label: '畅连', aliases: [] },
+  { bundleName: 'com.huawei.hmos.vmall', label: '华为商城', aliases: [] },
+  { bundleName: 'com.huawei.hmsapp.appgallery', label: '应用市场', aliases: ['华为应用市场', 'AppGallery'] },
+  { bundleName: 'com.huawei.hmsapp.books', label: '华为阅读', aliases: [] },
+  { bundleName: 'com.huawei.hmsapp.gamecenter', label: '游戏中心', aliases: ['华为游戏中心'] },
+  { bundleName: 'com.huawei.hmsapp.himovie', label: '华为视频', aliases: [] },
+  { bundleName: 'com.huawei.hmsapp.music', label: '音乐', aliases: ['华为音乐'] },
+  { bundleName: 'com.huawei.hmsapp.thememanager', label: '主题', aliases: ['华为主题'] },
+
+  // Starward_hos
+  { bundleName: 'com.sitkin.starward', label: '赴星之约', aliases: ['Starward'] }
+];
