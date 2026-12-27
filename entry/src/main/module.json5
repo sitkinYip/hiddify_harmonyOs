@@ -12,6 +12,7 @@
     "pages": "$profile:main_pages",
     "requestPermissions": [
       { "name": "ohos.permission.INTERNET" },
+      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
       { "name": "ohos.permission.VIBRATE" },
       { "name": "ohos.permission.GET_NETWORK_INFO" },
       { "name": "ohos.permission.GET_BUNDLE_INFO" }
@@ -27,6 +28,10 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "launchType": "singleton",
+        "backgroundModes": ["dataTransfer"],
+        "metadata": [
+          { "name": "ohos.ability.shortcuts", "resource": "$profile:shortcuts_config" }
+        ],
         "skills": [
           {
             "entities": [
@@ -68,6 +73,15 @@
       }
     ],
     "extensionAbilities": [
+      {
+        "name": "SwitchFormAbility",
+        "srcEntry": "./ets/switchform/SwitchFormAbility.ets",
+        "type": "form",
+        "exported": true,
+        "metadata": [
+          { "name": "ohos.extension.form", "resource": "$profile:switch_form" }
+        ]
+      },
       {
         "name": "RuleUpdateAbility",
         "srcEntry": "./ets/settings/RuleUpdateAbility.ets",

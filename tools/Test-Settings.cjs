@@ -15,6 +15,11 @@ const body = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText;
 const load = new Function('exports', 'require', body);
+const provider = {};
+const providerSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/settings/ProviderOptions.ets'), 'utf8');
+new Function('exports', 'require', ts.transpileModule(providerSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+}).outputText)(provider, () => ({ url: { URL: { parseURL: text => new URL(text) } } }));
 const self = 'org.example.self';
 const context = { applicationInfo: { name: self }, databaseDir: '/data/test', getApplicationContext: () => context };
 
@@ -56,6 +61,7 @@ function fixture() {
     }
   };
   const kits = {
+    './ProviderOptions': provider,
     '@kit.CoreFileKit': {fileIo: {access: async name => state.files.has(name)}},
     '@kit.AbilityKit': {},
     '@kit.ArkTS': {
@@ -90,6 +96,21 @@ function testValidation(store) {
   const valid = patch => validateSettings({ ...defaultSettings(), ...patch }, self);
   assert.equal(valid({}), '');
   assert.equal(defaultSettings().haptics, false);
+  assert.equal(store.localProxyOpen(defaultSettings()), false);
+  const sharing = { ...defaultSettings(), serviceMode: 'proxy', lanSharingPassword: 'fixture',
+    localProxyAuth: true, allowConnectionFromLan: true, lanSharingAllowedIps: ['192.0.2.8', 'fd00::/8'] };
+  assert.equal(valid(sharing), '');
+  assert.equal(store.localProxyOpen(sharing), true);
+  assert.deepEqual(store.copySettings(sharing), sharing);
+  assert.notEqual(store.copySettings(sharing).lanSharingAllowedIps, sharing.lanSharingAllowedIps);
+  assert.equal(store.effectiveSettings({ ...sharing, localProxyAuth: false, allowConnectionFromLan: false }).lanSharingPassword, undefined);
+  for (const patch of [{serviceMode:'proxy',killSwitch:true},{mixedPort:12338},{mixedPort:0},{lanSharingPort:65536},
+    {allowConnectionFromLan:true},{lanSharingAllowedIps:['192.0.2.3/88']},{lanSharingAllowedIps:['example.org']},
+    {localProxyAuth:true},{lanSharingPassword:'ab'},{lanSharingPassword:'x'.repeat(256)},
+    {localProxyAuth:true,lanSharingPassword:''},{allowConnectionFromLan:true,lanSharingPassword:''},
+    {allowConnectionFromLan:true,lanSharingPassword:'    '}]) {
+    assert.ok(valid(patch));
+  }
   assert.equal(defaultSettings().userAgent, '');
   assert.equal(valid({ userAgent: 'Example/1.0 (HarmonyOS; test)', haptics: true }), '');
   assert.equal(valid({ userAgent: 'x'.repeat(512) }), '');
@@ -613,6 +634,123 @@ function testNetworkOptions(store) {
 function testProviders(store) {
   const { defaultSettings, validateSettings, validateChainSelection, chainProvider } = store;
   const plain = defaultSettings();
+  const { providerJson, providerFromJson, providerRuntime, providerIssue } = provider;
+  const hops = providerFromJson({
+    unblocker: {
+      mode: 'warp_auto',
+      warp: { 'license-key': 'LOCAL_LICENSE', endpoint: 'scan', mtu: 1300, 'noise-size': '3-9',
+        scanner: { 'search-noise': false, count: 4, ports: [2408] },
+        masque: { vhttp: 'h3', 'use-ipv6': true, 'ech-enabled': false, 'ech-config': 'unused' },
+        awg: { jc: 5, jmin: 4, jmax: 12 } },
+      psiphon: { region: 'AUTO', 'protocol-mode': 'inproxy', 'beast-mode': true,
+        'conduit-pairing-id': 'SAMPLE_CONDUIT', 'osl-root-url': 'https://lists.invalid/osl/' }
+    },
+    'extra-security.warp.license-key': 'OTHER_LICENSE',
+    'extra-security.psiphon.protocol-mode': 'cdn', 'psiphon-keep-server': true
+  });
+  const active = providerRuntime(hops, 'unblocker', 'warp_auto');
+  assert.equal(active.warp['license-key'], 'LOCAL_LICENSE');
+  assert.deepEqual(active.warp.scanner, { 'search-noise': false, count: 4, ports: [2408] });
+  assert.deepEqual(active.warp.masque, { vhttp: 'h3', 'use-ipv6': true, 'ech-enabled': false });
+  assert.deepEqual(active.warp.awg, { jc: 5, jmin: 4, jmax: 12 });
+  assert.equal(active.warp['noise-size'], '3-9');
+  assert.doesNotMatch(JSON.stringify(active), /SAMPLE_CONDUIT|OTHER_LICENSE|unused|lists.invalid/);
+  const exit = providerRuntime(hops, 'extra_security', 'warp');
+  assert.deepEqual(exit.warp, { 'license-key': 'OTHER_LICENSE', endpoint: 'profile' });
+  assert.deepEqual(providerRuntime(hops, 'extra_security', 'psiphon').psiphon, { 'protocol-mode': 'cdn' });
+  assert.equal(providerRuntime(hops, 'unblocker', 'psiphon').psiphon['conduit-pairing-id'], 'SAMPLE_CONDUIT');
+  assert.deepEqual(providerJson(hops, true), {});
+  assert.deepEqual(providerFromJson(providerJson(hops, false)), hops);
+  for (const [stored, core] of Object.entries({ auto:'warp_auto', wireguard:'warp', amneziaWg:'warp_awg', masque:'warp_masque' })) {
+    const imported = providerFromJson({ 'unblocker.warp.tunnel': stored, 'unblocker.psiphon.region': 'unitedStates' });
+    assert.equal(imported.unblocker.tunnel, core);
+    assert.equal(imported.unblocker.region, 'US');
+    assert.equal(providerJson(imported, false).unblocker.warp.tunnel, stored);
+  }
+  const modified = providerFromJson({ 'unblocker.psiphon.protocol-mode': 'direct' }, hops);
+  assert.equal(modified.unblocker['protocol-mode'], 'direct');
+  assert.equal(hops.unblocker['protocol-mode'], 'inproxy');
+  assert.equal(providerRuntime(modified, 'unblocker', 'psiphon').psiphon['conduit-pairing-id'], undefined);
+  const copy = store.copySettings({ ...plain, providerHops: hops });
+  copy.providerHops.unblocker['license-key'] = '';
+  assert.equal(hops.unblocker['license-key'], 'LOCAL_LICENSE');
+  for (const invalid of [
+    { 'unblocker.warp.scanner': { count: 100000 } },
+    { 'unblocker.psiphon.osl-root-url': 'http://test.invalid/' },
+    { 'unblocker.psiphon.osl-root-url': 'https://user:pwd@test.invalid/' },
+    { 'extra-security.psiphon.protocol-mode': 'inproxy' },
+    { 'unblocker.warp.noise': '4-1' },
+    { 'unblocker.warp.mtu': 1 },
+    { 'unblocker.warp.masque.vhttp': 'h4' },
+    { 'unblocker.warp.masque.ech-enabled': 'false' }
+  ]) {
+    assert.throws(() => providerFromJson(invalid));
+  }
+  const custom = providerFromJson({ 'unblocker.warp.endpoint': 'custom' });
+  assert.ok(providerIssue(custom, 'unblocker', 'warp'));
+  assert.equal(providerIssue(custom, 'unblocker', 'warp_masque'), '');
+  // Exercise the real quick row and editor, omitting only ArkUI rendering.
+  const loadComponent = (name, marker, config, direction) => {
+    const file = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/settings', name + '.ets'), 'utf8');
+    const code = file.slice(0, file.indexOf(marker)).replace('@Component', '')
+      .replace('export struct', 'export class').replace(/@(Prop|State) /g, '') + '\n}';
+    const mod = {};
+    const imports = { './ProviderOptions': provider, './SettingsStore': store,
+      '../components/Material': { nodeMaterial: () => undefined }, '../profiles/ProfileStore': { AUTO_NODE: '#hdy-auto#' } };
+    new Function('exports', 'require', ts.transpileModule(code, {
+      compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+    }).outputText)(mod, key => imports[key] ?? {});
+    const instance = new mod['Hdy' + name]();
+    return Object.assign(instance, { config, chainSide: direction, initialDirection: direction, profiles: [
+      { id: 'main', selected: 'a', nodes: ['a', 'b'] }, { id: 'second', selected: 'c', nodes: ['c'] }
+    ], onCommit: data => { instance.saved = data; }, onOpen: () => { instance.opened = true; } });
+  };
+  const profileChain = { ...plain, chainStatus: 'unblocker', chainMode: 'profile', chainNode: 'c',
+    chainProfileId: 'second', chainGroup: true };
+  const quick = loadComponent('ChainQuick', '  build()', profileChain, 'unblocker');
+  quick.toggle();
+  assert.equal(quick.saved.chainStatus, 'off');
+  assert.equal(quick.saved.chainGroup, undefined);
+  quick.config = quick.saved;
+  quick.toggle();
+  assert.equal(quick.saved.chainStatus, 'unblocker');
+  assert.equal(quick.saved.chainGroup, true);
+  quick.profiles.pop();
+  quick.toggle();
+  assert.equal(quick.opened, true);
+  const serviceQuick = loadComponent('ChainQuick', '  build()', { ...plain, chainStatus: 'unblocker',
+    chainMode: 'psiphon', chainConsent: 'psiphon', providerHops: hops }, 'unblocker');
+  serviceQuick.toggle();
+  assert.equal(serviceQuick.saved.chainConsent, '');
+  assert.deepEqual(serviceQuick.saved.providerHops, hops);
+  serviceQuick.config = serviceQuick.saved;
+  serviceQuick.toggle();
+  assert.equal(serviceQuick.opened, true);
+  const edit = loadComponent('ChainEditor', '  @Builder', serviceQuick.config, 'extra_security');
+  const fresh = loadComponent('ChainEditor', '  @Builder', plain, 'unblocker');
+  fresh.initialMethod = 'warp';
+  fresh.aboutToAppear();
+  assert.equal(fresh.hops.unblocker.endpoint, 'scan');
+  assert.equal(fresh.canCommit(), false);
+  const legacy = loadComponent('ChainEditor', '  @Builder', { ...plain, chainStatus: 'unblocker',
+    chainMode: 'warp_auto', chainConsent: 'warp' }, 'unblocker');
+  legacy.aboutToAppear();
+  assert.equal(legacy.hops.unblocker.endpoint, 'profile');
+  edit.initialMethod = 'warp';
+  edit.aboutToAppear();
+  assert.equal(edit.method, 'warp_auto');
+  assert.equal(edit.mode, 'extra_security');
+  assert.equal(edit.canCommit(), false);
+  edit.consent = 'warp';
+  edit.chooseMode('unblocker');
+  assert.equal(edit.canCommit(), false);
+  edit.chooseMethod('psiphon');
+  edit.consent = 'psiphon';
+  edit.region = 'DE';
+  edit.commit();
+  assert.equal(edit.saved.psiphonRegion, 'DE');
+  assert.equal(edit.saved.providerHops.unblocker.region, 'DE');
+  assert.equal(hops.unblocker.region, '');
   assert.equal(chainProvider('profile'), '');
   const main = 'main';
   const auto = '#hdy-auto#';
@@ -803,7 +941,8 @@ async function testStorage(state) {
   state.db.prepare('UPDATE settings SET payload=?').run(JSON.stringify(previous));
   assert.deepEqual(await extension.loadSettings(context), updated);
   const service = { ...updated, chainMode: 'psiphon', chainConsent: 'psiphon',
-    chainProfileId: '', chainNode: '', psiphonRegion: 'SG' };
+    chainProfileId: '', chainNode: '', psiphonRegion: 'SG',
+    providerHops: provider.providerFromJson({ 'extra-security.psiphon.protocol-mode': 'cdn' }) };
   await ui.saveSettings(context, service);
   assert.deepEqual(await extension.loadSettings(context), service);
   await assert.rejects(ui.saveSettings(context, { ...service, chainMode: 'warp_auto' }));
@@ -843,7 +982,37 @@ async function testStorage(state) {
   assert.equal(state.cursors, 0);
 }
 
+async function testProxyLinks() {
+  const code = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/settings/ProxyLinks.ets'), 'utf8');
+  const text = ts.transpileModule(code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText;
+  let seed = '0OI1lAbCd2345abcdefghijk';
+  const nets = [{ type: 0, ip: '10.0.0.1' }, { type: 3, ip: '172.19.0.1' }, { type: 1, ip: '192.168.4.3' }];
+  const connection = {
+    NetBearType: { BEARER_VPN: 3, BEARER_WIFI: 1, BEARER_ETHERNET: 2 },
+    getAllNets: async () => nets, getNetCapabilities: async net => ({ bearerTypes: [net.type] }),
+    getConnectionProperties: async net => ({ linkAddresses: [{ address: { address: net.ip } }] })
+  };
+  const api = {};
+  new Function('exports', 'require', text)(api, id => id === 'libhiddify.so' ?
+    { default: { seed: async () => seed } } : { connection });
+  assert.equal(await api.proxyPassword(), 'AbCd-2345');
+  seed = '';
+  await assert.rejects(api.proxyPassword());
+  assert.equal(await api.sharingAddress(), '192.168.4.3');
+  nets.pop();
+  assert.equal(await api.sharingAddress(), '');
+  assert.equal(api.proxyLink('', 12338, 'private'), '');
+  assert.equal(api.proxyLink('127.0.0.1', 12334, ''), 'socks://127.0.0.1:12334#Localhost only');
+  assert.equal(api.proxyLink('fd00::2', 12338, 'a@b#c'), 'socks://hiddify:a%40b%23c@[fd00::2]:12338#LAN only');
+  assert.equal(api.proxyLink('192.168.4.3', 12338, 'a&b?', true),
+    'tg://socks?server=192.168.4.3&port=12338&user=hiddify&pass=a%26b%3F');
+  console.log('PASS private LAN address, fresh proxy secret and encoded SOCKS/Telegram links');
+}
+
 async function main() {
+  await testProxyLinks();
   const state = fixture();
   try {
     testValidation(state.process());

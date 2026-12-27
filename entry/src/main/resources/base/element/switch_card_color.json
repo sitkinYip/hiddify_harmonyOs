@@ -1,0 +1,12 @@
+{
+  "color": [
+    { "name": "hdy_card_paper", "value": "#FFFFFF" },
+    { "name": "hdy_card_sky", "value": "#EDF0FE" },
+    { "name": "hdy_card_live", "value": "#DFE7FF" },
+    { "name": "hdy_card_idle", "value": "#F7F9FF" },
+    { "name": "hdy_card_online", "value": "#344CC5" },
+    { "name": "hdy_card_switch", "value": "#455FE9" },
+    { "name": "hdy_card_guard", "value": "#914E06" },
+    { "name": "hdy_card_guard_switch", "value": "#B3630A" }
+  ]
+}

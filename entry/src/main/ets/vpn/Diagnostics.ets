@@ -53,7 +53,7 @@ const FLOW_KEYS: string[] = ['code', 'connections', 'items', 'total', 'matched',
   'id', 'network', 'inbound', 'inboundType', 'source', 'destination', 'original', 'host', 'protocol', 'rule', 'process',
   'chain', 'startedAt', 'upload', 'download', 'uploadSpeed', 'downloadSpeed'];
 const META_KEYS: string[] = ['code', 'meta', 'index', 'protocol', 'port', 'server', 'exit', 'warning', 'upgrade',
-  'removeAt', 'failure', 'hop', 'hopType', 'hopDelay', 'running', 'services', 'ip', 'country', 'region', 'city', 'org',
+  'removeAt', 'failure', 'hop', 'hopType', 'hopDelay', 'deepSearch', 'running', 'services', 'ip', 'country', 'region', 'city', 'org',
   'asn', 'id', 'category', 'status', 'detail', 'kinds', 'risk', 'reason'];
 const FLOW_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 

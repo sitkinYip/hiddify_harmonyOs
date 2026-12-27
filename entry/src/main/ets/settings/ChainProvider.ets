@@ -1,4 +1,6 @@
 import { chainProvider, WARP_MODES } from './SettingsStore';
+import { HdyProviderFields } from './ProviderFields';
+import { REGION_KEYS as REGIONS } from './ProviderOptions';
 
 // Hiddify App: lib/core/model/constants.dart. Hyperlink opens the browser only on tap.
 const WARP_TERMS: string = 'https://www.cloudflare.com/application/terms/';
@@ -8,21 +10,24 @@ const PSIPHON_PRIVACY: string = 'https://psiphon.ca/en/privacy.html';
 const TUNNELS: string[] = ['自动', 'WireGuard', 'AmneziaWG', 'MASQUE'];
 
 // Keep the choices in sync with PsiphonRegion in singbox_config_enum.dart.
-const REGIONS: string[] = ['', 'AT', 'AU', 'BE', 'BG', 'CA', 'CH', 'CZ', 'DE', 'DK', 'EE', 'ES',
-  'FI', 'FR', 'GB', 'HR', 'HU', 'IE', 'IN', 'IT', 'JP', 'LV', 'NL', 'NO', 'PL', 'PT', 'RO', 'RS',
-  'SE', 'SG', 'SK', 'US'];
 const REGION_NAMES: string[] = ['自动', '奥地利', '澳大利亚', '比利时', '保加利亚', '加拿大', '瑞士', '捷克', '德国',
   '丹麦', '爱沙尼亚', '西班牙', '芬兰', '法国', '英国', '克罗地亚', '匈牙利', '爱尔兰', '印度', '意大利', '日本',
   '拉脱维亚', '荷兰', '挪威', '波兰', '葡萄牙', '罗马尼亚', '塞尔维亚', '瑞典', '新加坡', '斯洛伐克', '美国'];
 
-function menuOptions(names: string[]): SelectOption[] {
-  return names.map((name: string): SelectOption => {
+function menuOptions(names: string[], codes: string[] = []): SelectOption[] {
+  return names.map((name: string, index: number): SelectOption => {
     const option: SelectOption = { value: name };
+    if (codes[index]) {
+      option.icon = $rawfile('node-flags/' + codes[index].toLowerCase() + '.svg');
+    }
     return option;
   });
 }
 
 interface ProviderOptions {
+  entryHop: boolean;
+  values: Record<string, string>;
+  onValues: (data: Record<string, string>) => void;
   method: string;
   region: string;
   consent: string;
@@ -53,6 +58,22 @@ function disclosure(method: string): string {
 }
 
 @Builder
+export function HdyPsiphonRegion(region: string, choose: (value: string) => void) {
+  Select(menuOptions(REGION_NAMES, REGIONS))
+    .selected(REGIONS.indexOf(region))
+    .value(REGION_NAMES[REGIONS.indexOf(region)] ?? region)
+    .fontColor($r('app.color.ui_accent'))
+    .backgroundColor($r('app.color.ui_surface'))
+    .constraintSize({ minHeight: 44, maxWidth: '65%' })
+    .id('hdy-chain-psiphon-region')
+    .onSelect((i: number): void => {
+      if (i >= 0 && i < REGIONS.length) {
+        choose(REGIONS[i]);
+      }
+    })
+}
+
+@Builder
 export function HdyChainProvider($$: ProviderOptions) {
   Column({ space: 10 }) {
     Row({ space: 10 }) {
@@ -74,21 +95,11 @@ export function HdyChainProvider($$: ProviderOptions) {
             }
           })
       } else {
-        Select(menuOptions(REGION_NAMES))
-          .selected(REGIONS.indexOf($$.region))
-          .value(REGION_NAMES[REGIONS.indexOf($$.region)] ?? $$.region)
-          .fontColor($r('app.color.ui_accent'))
-          .backgroundColor($r('app.color.ui_surface'))
-          .constraintSize({ minHeight: 44 })
-          .id('hdy-chain-psiphon-region')
-          .onSelect((i: number): void => {
-            if (i >= 0 && i < REGIONS.length) {
-              $$.onRegion(REGIONS[i]);
-            }
-          })
+        HdyPsiphonRegion($$.region, $$.onRegion)
       }
     }
     .width('100%')
+    HdyProviderFields({ entryHop: $$.entryHop, method: $$.method, values: $$.values, onChange: $$.onValues })
     Text(disclosure($$.method))
       .fontSize(14)
       .fontColor($r('app.color.ui_secondary'))

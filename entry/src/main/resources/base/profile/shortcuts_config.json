@@ -1,0 +1,49 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "hdy_connect",
+      "label": "$string:hdy_connect",
+      "icon": "$media:hdy_shortcut_connect",
+      "wants": [
+        {
+          "bundleName": "com.sitkinyip.hiddify",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hdyAction": "connect"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "hdy_disconnect",
+      "label": "$string:hdy_disconnect",
+      "icon": "$media:hdy_shortcut_disconnect",
+      "wants": [
+        {
+          "bundleName": "com.sitkinyip.hiddify",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hdyAction": "disconnect"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "hdy_toggle",
+      "label": "$string:hdy_toggle",
+      "icon": "$media:hdy_shortcut_toggle",
+      "wants": [
+        {
+          "bundleName": "com.sitkinyip.hiddify",
+          "moduleName": "entry",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hdyAction": "toggle"
+          }
+        }
+      ]
+    }
+  ]
+}

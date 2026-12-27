@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { util, url } from '@kit.ArkTS';
 import { preferences, relationalStore } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
+import { ProviderHops, copyProviderHops, providerIssue } from './ProviderOptions';
 
 export interface RouteRule {
   id: string;
@@ -75,6 +76,17 @@ export interface AppLists {
 export const APP_REGIONS: string[] = ['cn', 'ir', 'ru', 'af', 'id', 'tr', 'br', 'other'];
 
 export interface AppSettings {
+  serviceMode?: string;
+  mixedPort?: number;
+  enableMixedPort?: boolean;
+  localProxyInVpn?: boolean;
+  localProxyAuth?: boolean;
+  allowConnectionFromLan?: boolean;
+  lanSharingPort?: number;
+  lanSharingAllowedIps?: string[];
+  // undefined has never been activated. An empty string is an explicit removal.
+  lanSharingPassword?: string;
+  hideLocalProxyOnPick?: boolean;
   bestIndex?: number;
   userAgent?: string;
   haptics?: boolean;
@@ -93,6 +105,7 @@ export interface AppSettings {
   chainMode?: string;
   chainConsent?: string;
   psiphonRegion?: string;
+  providerHops?: ProviderHops;
   chainProfileId?: string;
   chainGroup?: boolean;
   chainNode?: string;
@@ -140,7 +153,7 @@ export interface AppSettings {
   quickItems: string[];
 }
 
-export const QUICK_ITEMS: string[] = ['ipv6', 'apps', 'lan', 'final', 'dns', 'rules'];
+export const QUICK_ITEMS: string[] = ['mode', 'share', 'extra', 'unblocker', 'ipv6', 'apps', 'lan', 'final', 'dns', 'rules'];
 export const RULE_UPDATE_INTERVALS: number[] = [0, 24, 120, 168, 720];
 export const AUTO_MODES: string[] = [
   'lowest', 'stable', 'spread', 'first-alive', 'gaming', 'streaming', 'speed', 'first'
@@ -262,6 +275,8 @@ export function hasCustomInterval(config: AppSettings): boolean {
 
 export function defaultSettings(): AppSettings {
   return {
+    serviceMode: 'tun', mixedPort: 12334, enableMixedPort: true, localProxyInVpn: false, localProxyAuth: false,
+    allowConnectionFromLan: false, lanSharingPort: 12338, lanSharingAllowedIps: [], hideLocalProxyOnPick: false,
     theme: 'system', notify: false, userAgent: '', haptics: false,
     killSwitch: false, killSwitchAllowLan: true, killSwitchCustomRouting: false,
     killSwitchHold: true, killSwitchInQuickSettings: false,
@@ -279,7 +294,8 @@ export function defaultSettings(): AppSettings {
     systemDirect: false, blockAds: false, blockQuic: true, ruleSets: [], ruleUpdateHours: 120,
     testUrl: 'https://cp.cloudflare.com/generate_204',
     timeoutMs: 5000, intervalSec: 600, toleranceMs: 50, concurrency: 4,
-    quickItems: ['ipv6', 'apps', 'lan', 'rules']
+    // Keep 'lan' for the existing bypass preference. Android's LAN row is sharing.
+    quickItems: ['mode', 'share', 'extra', 'unblocker']
   };
 }
 
@@ -313,6 +329,11 @@ export function copySettings(config: AppSettings): AppSettings {
     return { enabled: r.enabled, outbound: r.outbound, file: r.file, name: r.name, url: r.url, updatedAt: r.updatedAt };
   });
   const result: AppSettings = {
+    serviceMode: config.serviceMode ?? 'tun', mixedPort: config.mixedPort ?? 12334,
+    enableMixedPort: config.enableMixedPort ?? true, localProxyInVpn: config.localProxyInVpn ?? false,
+    localProxyAuth: config.localProxyAuth ?? false, allowConnectionFromLan: config.allowConnectionFromLan ?? false,
+    lanSharingPort: config.lanSharingPort ?? 12338, lanSharingAllowedIps: config.lanSharingAllowedIps?.slice() ?? [],
+    hideLocalProxyOnPick: config.hideLocalProxyOnPick ?? false,
     userAgent: config.userAgent, haptics: config.haptics,
     killSwitch: config.killSwitch ?? false, killSwitchAllowLan: config.killSwitchAllowLan ?? true,
     killSwitchCustomRouting: config.killSwitchCustomRouting ?? false, killSwitchHold: config.killSwitchHold ?? true,
@@ -338,8 +359,14 @@ export function copySettings(config: AppSettings): AppSettings {
   if (config.bestIndex !== undefined) {
     result.bestIndex = config.bestIndex;
   }
+  if (config.lanSharingPassword !== undefined) {
+    result.lanSharingPassword = config.lanSharingPassword;
+  }
   if (config.chainGroup !== undefined) {
     result.chainGroup = config.chainGroup;
+  }
+  if (config.providerHops !== undefined) {
+    result.providerHops = copyProviderHops(config.providerHops);
   }
   if (config.systemDirect !== undefined) {
     result.systemDirect = config.systemDirect;
@@ -380,6 +407,12 @@ export function copySettings(config: AppSettings): AppSettings {
 // not to the connected session's bypassLan rule. Never persist this projection.
 export function effectiveSettings(config: AppSettings): AppSettings {
   const active = copySettings(config);
+  if (!active.allowConnectionFromLan) {
+    active.lanSharingAllowedIps = [];
+    if (!active.localProxyAuth && active.lanSharingPassword !== undefined) {
+      active.lanSharingPassword = undefined;
+    }
+  }
   if (active.appLists) {
     active.appLists = undefined;
   }
@@ -475,6 +508,12 @@ function validateChain(config: AppSettings): string {
     (config.chainGroup && (mode !== 'profile' || !config.chainStatus || config.chainStatus === 'off')) ||
     (config.chainNode !== undefined && typeof config.chainNode !== 'string')) {
     return '链式代理设置无效';
+  }
+  if (config.providerHops !== undefined) {
+    const issue = providerIssue(config.providerHops, config.chainStatus ?? 'off', mode);
+    if (issue) {
+      return issue;
+    }
   }
   if (config.psiphonRegion !== undefined && (typeof config.psiphonRegion !== 'string' ||
     (config.psiphonRegion !== '' && !/^[A-Z]{2}$/.test(config.psiphonRegion)))) {
@@ -832,6 +871,46 @@ function validateRouting(config: AppSettings): string {
   return '';
 }
 
+export function localProxyOpen(config: AppSettings): boolean {
+  return config.enableMixedPort !== false && (config.serviceMode === 'proxy' || !!config.localProxyInVpn);
+}
+
+export function validateListeners(config: AppSettings): string {
+  if ((config.serviceMode !== undefined && !['tun', 'proxy'].includes(config.serviceMode)) ||
+    (config.enableMixedPort !== undefined && typeof config.enableMixedPort !== 'boolean') ||
+    (config.allowConnectionFromLan !== undefined && typeof config.allowConnectionFromLan !== 'boolean') ||
+    (config.localProxyInVpn !== undefined && typeof config.localProxyInVpn !== 'boolean') ||
+    (config.localProxyAuth !== undefined && typeof config.localProxyAuth !== 'boolean') ||
+    (config.hideLocalProxyOnPick !== undefined && typeof config.hideLocalProxyOnPick !== 'boolean')) {
+    return '代理设置格式不正确';
+  }
+  if (config.serviceMode === 'proxy' && config.killSwitch) {
+    return '断网保护需要 VPN 模式';
+  }
+  if ((config.mixedPort !== undefined && !bounded(config.mixedPort, 1, 65535)) ||
+    (config.lanSharingPort !== undefined && !bounded(config.lanSharingPort, 1, 65535))) {
+    return '端口应为 1 至 65535 之间的整数';
+  }
+  if ((config.mixedPort ?? 12334) === (config.lanSharingPort ?? 12338)) {
+    return '本机端口和共享端口不能相同';
+  }
+  if (config.lanSharingAllowedIps !== undefined && (!Array.isArray(config.lanSharingAllowedIps) ||
+    config.lanSharingAllowedIps.length > 256 ||
+    config.lanSharingAllowedIps.some((ip: string): boolean => typeof ip !== 'string' || !cidr(ip)))) {
+    return '请填写有效的 IP 地址或 CIDR，最多 256 项';
+  }
+  const password = config.lanSharingPassword;
+  if ((config.allowConnectionFromLan || config.localProxyAuth) &&
+    (typeof password !== 'string' || !password.trim())) {
+    return '局域网共享和本机认证需要代理密码';
+  }
+  if (password !== undefined && (typeof password !== 'string' || (password.length > 0 &&
+    (Array.from(password).length < 4 || byteCount(password) > 255 || /[\x00-\x1f\x7f-\x9f]/.test(password))))) {
+    return '代理密码至少 4 个字符，最多 255 字节';
+  }
+  return '';
+}
+
 export function validateSettings(config: AppSettings, self: string): string {
   if (!config || !['system', 'light', 'dark'].includes(config.theme) ||
     (config.haptics !== undefined && typeof config.haptics !== 'boolean') ||
@@ -844,7 +923,7 @@ export function validateSettings(config: AppSettings, self: string): string {
     config.userAgent.length > 512 || /[^\x20-\x7e]/.test(config.userAgent))) {
     return 'User-Agent 仅支持可打印的 ASCII 字符，最多 512 个字符';
   }
-  const extras = validateRouting(config) || validateExtras(config);
+  const extras = validateListeners(config) || validateRouting(config) || validateExtras(config);
   if (extras) {
     return extras;
   }

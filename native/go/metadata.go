@@ -22,21 +22,22 @@ import (
 // No subscription text, server host names, auth, error strings, redirect
 // targets or response bodies cross the process boundary.
 type nodeMeta struct {
-	hopTested bool
-	Index     int          `json:"index"`
-	Protocol  string       `json:"protocol"`
-	Port      int          `json:"port"`
-	Server    nodeAddress  `json:"server"`
-	Exit      nodeAddress  `json:"exit"`
-	Warning   string       `json:"warning"`
-	Upgrade   string       `json:"upgrade"`
-	RemoveAt  int64        `json:"removeAt"`
-	Failure   string       `json:"failure"`
-	Hop       string       `json:"hop"`
-	HopType   string       `json:"hopType"`
-	HopDelay  int          `json:"hopDelay"`
-	Running   bool         `json:"running"`
-	Services  []siteAnswer `json:"services"`
+	hopTested  bool
+	Index      int          `json:"index"`
+	Protocol   string       `json:"protocol"`
+	Port       int          `json:"port"`
+	Server     nodeAddress  `json:"server"`
+	Exit       nodeAddress  `json:"exit"`
+	Warning    string       `json:"warning"`
+	Upgrade    string       `json:"upgrade"`
+	RemoveAt   int64        `json:"removeAt"`
+	Failure    string       `json:"failure"`
+	Hop        string       `json:"hop"`
+	HopType    string       `json:"hopType"`
+	DeepSearch bool         `json:"deepSearch,omitempty"`
+	HopDelay   int          `json:"hopDelay"`
+	Running    bool         `json:"running"`
+	Services   []siteAnswer `json:"services"`
 }
 
 type nodeAddress struct {
@@ -314,6 +315,7 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 		meta.Hop, meta.HopType = "pending", hopType
 		if options.usesProvider() {
 			meta.HopType = options.ChainMode
+			meta.DeepSearch = !options.fixedProvider() && p.canRetryProvider()
 			switch p.providerStatus() {
 			case "ready":
 				meta.Hop = "ready"

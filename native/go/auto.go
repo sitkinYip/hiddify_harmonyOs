@@ -247,7 +247,9 @@ func (a *autoOutbound) forgetRecent(index int) {
 // handlers. Exclude the app's tunnel diagnostics too when SNI/DNS identifies
 // their host. Do not keep any of the flow's source or destination metadata.
 func userFlow(metadata *adapter.InboundContext) bool {
-	if metadata.Inbound != "vpn" || metadata.Destination.Port == 53 || metadata.Protocol == C.ProtocolDNS {
+	client := metadata.Inbound == "vpn" || strings.HasPrefix(metadata.Inbound, config.InboundMixedTag) ||
+		strings.HasPrefix(metadata.Inbound, config.InboundLanSharingTag)
+	if !client || metadata.Destination.Port == 53 || metadata.Protocol == C.ProtocolDNS {
 		return false
 	}
 	if metadata.Destination.Port == 443 {

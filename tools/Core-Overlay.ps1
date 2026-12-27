@@ -8,6 +8,7 @@ $source = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\metadata_h
 $mapping = @{ $target = $source }
 $mapping["$Core\v2\config\ohos_rule_groups.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\rule_groups_config.go").Path
 $mapping["$Core\v2\config\ohos_dns.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\dns_config.go").Path
+$mapping["$Core\v2\config\ohos_inbounds.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\inbounds_config.go").Path
 foreach ($name in 'route','network','log','fetch') {
     $mapping["$Core\v2\hcore\ohos_$name.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\${name}_hcore.go").Path
 }
@@ -26,6 +27,30 @@ $wgGenerated = Join-Path $OutDir 'hdy-wg-endpoint.go'
 $wgClient = "$anchor`n`tif e.options.ListenPort == 0 {`n`t`tisUDPListener = false`n`t}"
 [IO.File]::WriteAllText($wgGenerated, $wgSource.Replace($anchor, $wgClient), [Text.UTF8Encoding]::new($false))
 $mapping[$wg] = $wgGenerated
+# Let the pinned implementation obtain X25519 agreement from HUKS. Leave
+# its wire formats, password paths, authentication and KDFs unchanged.
+$secret = "$Core\hiddify-sing-box\hiddify\secret"
+$mapping["$secret\ohos_agreement.go"] =
+    (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\agreement_secret.go").Path
+foreach ($file in 'secret','envelope') {
+    $path = "$secret\$file.go"
+    $source = [IO.File]::ReadAllText($path)
+    $fn = if ($file -eq 'secret') { 'contentKey' } else { 'envelopeKey' }
+    $edits = @{ "func $fn(priv *ecdh.PrivateKey," = "func $fn(priv HarmonyAgreement," }
+    if ($file -eq 'secret') {
+        $edits['func appPrivateKey() (*ecdh.PrivateKey, error) {'] =
+            'func appPrivateKey() (HarmonyAgreement, error) { if HarmonyRecipient != nil { return HarmonyRecipient() }'
+    }
+    foreach ($anchor in $edits.Keys) {
+        if ($source.IndexOf($anchor) -lt 0 -or $source.IndexOf($anchor) -ne $source.LastIndexOf($anchor)) {
+            throw 'Review config key provider against the pinned source.'
+        }
+        $source = $source.Replace($anchor, $edits[$anchor])
+    }
+    $generated = Join-Path $OutDir "hdy-$file.go"
+    [IO.File]::WriteAllText($generated, $source, [Text.UTF8Encoding]::new($false))
+    $mapping[$path] = $generated
+}
 $body = @{ Replace = $mapping } | ConvertTo-Json -Depth 3
 [IO.File]::WriteAllText($overlay, $body, [Text.UTF8Encoding]::new($false))
 $overlay

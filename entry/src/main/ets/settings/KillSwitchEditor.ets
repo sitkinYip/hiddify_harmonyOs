@@ -58,6 +58,7 @@ export struct HdyKillSwitch {
           if (custom) {
             next.killSwitchCustomRouting = true;
           } else {
+            next.serviceMode = 'tun';
             next.killSwitch = true;
           }
           this.onCommit(next);

@@ -104,6 +104,7 @@ function fixture() {
     async importProfile(...args) { imports.push(args); return { nodes: ['Demo'] }; }
   };
   const page = Object.assign(new ui.Actions(), {
+    syncDesktop() {},
     active: true, visible: true, storesReady: true, sheetVisible: true, panel: HdyPanel.Add, pasteTicket: 0, pasting: false,
     store, files: [], importRows: [], authRow: '', retryFiles: new Map(), pendingInputs: [], inputName: '', inputText: '', username: '', password: '',
     coreStatus: HdyCoreState.Ready, profiles: items.map(p => ({ ...p })), nodeView: { testing: false },
@@ -125,7 +126,7 @@ function fixture() {
       async disconnect() { stops.push(page.sessionId); }
     },
     record(text, warning = false) { events.push([text, warning]); },
-    pageVisibility() {}, ruleSchedule: {configure() {}},
+    handleSystemAction() {}, pageVisibility() {}, ruleSchedule: {configure() {}},
     getUIContext: () => ({
       getHostContext: () => ({}),
       getPromptAction: () => ({ showToast: ({ message }) => toasts.push(message) }),

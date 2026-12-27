@@ -83,6 +83,7 @@ function fixture() {
     }
   };
   function load(name) {
+    if (name === './ProviderOptions') name = '../settings/ProviderOptions';
     if (hooks[name]) return hooks[name];
     if (modules.has(name)) return modules.get(name);
     if (!sources.has(name)) {

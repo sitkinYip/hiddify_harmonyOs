@@ -17,6 +17,7 @@ import (
 // IP byte counts include headers, delivery attempts and DNS. Only sing-box's
 // first-answer notification is evidence of a TCP answer via the outbound.
 type traffic struct {
+	totals                       func() (int64, int64)
 	readerStopped                atomic.Bool
 	up, down, answered           atomic.Uint64
 	failures, lookups, lastError atomic.Uint64
@@ -136,9 +137,14 @@ func snapshot() string {
 	} else if s.readerStopped.Load() {
 		stopped = 1
 	}
+	up, down := s.up.Load(), s.down.Load()
+	if s.totals != nil {
+		sent, received := s.totals()
+		up, down = uint64(max(0, sent)), uint64(max(0, received))
+	}
 	data, _ := json.Marshal(map[string]uint64{
 		"stopped": stopped,
-		"up":      s.up.Load(), "down": s.down.Load(), "answered": s.answered.Load(),
+		"up":      up, "down": down, "answered": s.answered.Load(),
 		"failures": s.failures.Load(), "lookups": s.lookups.Load(), "lastError": s.lastError.Load(),
 		"bootstrap": s.bootstrap.Load(), "bootstrapFailed": s.bootstrapFailed.Load(),
 	})

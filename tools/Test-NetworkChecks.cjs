@@ -19,6 +19,7 @@ function load(file, imports) {
   return exports;
 }
 const settings = load('settings/SettingsStore', {
+  './ProviderOptions': load('settings/ProviderOptions', { '@kit.ArkTS': {} }),
   '@kit.CoreFileKit': {},
   '@kit.AbilityKit': {}, '@kit.ArkTS': {util:{generateRandomUUID:()=>'example-rule'}}, '@kit.ArkData': {}
 });

@@ -165,7 +165,7 @@ function fixture() {
   const Editor = load(editorMethods, {}, deps).Actions;
   const page = Object.assign(new Page(), { config: settings.defaultSettings(), profiles: [],
     vpnStatus: deps.VpnState.Idle, switching: -2, controller: { settingsSession: () => '' },
-    ruleSchedule: { configure() {} },
+    syncDesktop() {}, ruleSchedule: { configure() {} },
     getUIContext: () => ({ getHostContext: () => ctx }), notifyFailure(text) { state.notice = text; } });
   const editor = Object.assign(new Editor(), { config: page.config, context: () => ctx,
     getUIContext: () => ({ getPromptAction: () => ({ showToast: () => { state.toast = true; } }) }),

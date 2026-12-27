@@ -23,6 +23,7 @@ type request struct {
 }
 
 type status struct {
+	Share       *shareReply     `json:"share,omitempty"`
 	Fetch       *profileReply   `json:"fetch,omitempty"`
 	Usage       []int64         `json:"usage,omitempty"`
 	Invalid     []int           `json:"invalid,omitempty"`
@@ -40,6 +41,7 @@ type status struct {
 	Meta        *nodeMeta       `json:"meta,omitempty"`
 	Code        int             `json:"code"`
 	Provider    string          `json:"provider,omitempty"`
+	DeepSearch  bool            `json:"deepSearch,omitempty"`
 	Selected    int             `json:"selected"`
 	Active      int             `json:"active"`
 	Recent      int             `json:"recent"`
@@ -75,6 +77,8 @@ func command(raw string) (response status) {
 		return emptyStatus(0).withCode(badRequest)
 	}
 	switch q.Op {
+	case "profileKey", "profileEncode", "profileDecode", "profileSeal":
+		return profileProtection(q)
 	case "editDocument":
 		return editDocument(q)
 	case "profileFetch":
@@ -162,7 +166,13 @@ func (c *controller) execute(q request) (reply status) {
 	}
 	index := q.Index
 	c.state.Provider = c.engine.providerStatus()
+	c.state.DeepSearch = c.engine.canRetryProvider()
 	switch q.Op {
+	case "providerSearch":
+		if index != -1 || !c.settings.usesProvider() || c.settings.fixedProvider() {
+			return emptyStatus(0).withCode(unsupportedMode)
+		}
+		return emptyStatus(0).withCode(c.engine.retryProvider())
 	case "select", "rollback", "test", "speed", "wake":
 		if c.settings.fixedProvider() {
 			return c.state.clone().withCode(unsupportedMode)

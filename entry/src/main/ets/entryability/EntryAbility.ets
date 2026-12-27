@@ -21,6 +21,28 @@ import { window } from '@kit.ArkUI';
 import { stopVpnOnExit } from '../vpn/VpnChannel';
 import { CatalogStore } from '../settings/AppCatalog';
 import { receiveProfileWant } from '../profiles/ProfileInputs';
+import { receiveSystemAction } from '../switchform/SystemActions';
+import { cardCommand, desktopSession } from '../switchform/DesktopSession';
+import { rpc } from '@kit.IPCKit';
+
+class CardReply implements rpc.Parcelable {
+  marshalling(data: rpc.MessageSequence): boolean {
+    try {
+      data.writeInt(1);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  unmarshalling(data: rpc.MessageSequence): boolean {
+    try {
+      return data.readInt() === 1;
+    } catch {
+      return false;
+    }
+  }
+}
 
 export default class EntryAbility extends UIAbility {
   private mainWindow?: window.Window;
@@ -49,9 +71,41 @@ export default class EntryAbility extends UIAbility {
     }
   };
 
+  private acceptWant(want: Want, launch: AbilityConstant.LaunchParam): void {
+    desktopSession.cancelReturn();
+    if (!receiveSystemAction(this.context, want, launch)) {
+      receiveProfileWant(want);
+    } else if (typeof want.parameters?.['hdyAction'] === 'string') {
+      desktopSession.shortcut(want.parameters['hdyAction'] as string);
+    } else if (typeof want.parameters?.['hdyNoticeStop'] === 'string' &&
+      desktopSession.controller.noticeMatches(want.parameters['hdyNoticeStop'] as string)) {
+      desktopSession.shortcut('disconnect');
+    }
+  }
+
   onCreate(want: Want, launch: AbilityConstant.LaunchParam): void {
     AppStorage.setOrCreate<number>('hdyLastExit', launch.lastExitReason);
-    receiveProfileWant(want);
+    desktopSession.init(this.context);
+    try {
+      this.callee.on('hdySwitch', (data: rpc.MessageSequence): rpc.Parcelable => {
+        let op = '';
+        try {
+          op = cardCommand(this.context, data.readString());
+        } catch {
+          return new CardReply();
+        }
+        if (op) {
+          hilog.info(0, 'Hiddify', 'Card command %{public}s', op);
+          desktopSession.call(op);
+        } else {
+          hilog.warn(0, 'Hiddify', 'Card command rejected');
+        }
+        return new CardReply();
+      });
+    } catch {
+      hilog.warn(0, 'Hiddify', 'Card callback unavailable');
+    }
+    this.acceptWant(want, launch);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
     } catch {
@@ -59,8 +113,8 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  onNewWant(want: Want): void {
-    receiveProfileWant(want);
+  onNewWant(want: Want, launch: AbilityConstant.LaunchParam): void {
+    this.acceptWant(want, launch);
   }
 
   async onWindowStageCreate(stage: window.WindowStage): Promise<void> {
@@ -123,10 +177,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    desktopSession.foreground(true);
     AppStorage.setOrCreate<boolean>('hdyVisible', true);
   }
 
   onBackground(): void {
+    desktopSession.foreground(false);
     AppStorage.setOrCreate<boolean>('hdyVisible', false);
   }
 
@@ -144,5 +200,11 @@ export default class EntryAbility extends UIAbility {
   onDestroy(): void {
     hilog.info(0, 'Hiddify', 'VPN owner UI destroyed');
     stopVpnOnExit(this.context);
+    desktopSession.destroy();
+    try {
+      this.callee.off('hdySwitch');
+    } catch {
+      hilog.warn(0, 'Hiddify', 'Card callback already detached');
+    }
   }
 }

@@ -20,6 +20,8 @@ import (
 const (
 	selectedTag = config.OutboundSelectTag
 	proxyPrefix = "hdy-node-"
+	// Only an explicit proxy-mode start may omit the platform TUN.
+	proxyOnlyFD = -2
 )
 
 func nodeTag(i int) string { return proxyPrefix + strconv.Itoa(i) }
@@ -33,7 +35,7 @@ func openProxy(fd int, content, node, dir string) (*session, int) {
 }
 
 func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
-	if fd < 0 {
+	if fd < 0 && fd != proxyOnlyFD {
 		return nil, invalidDescriptor
 	}
 	if !validDir(dir) {
@@ -42,11 +44,17 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 	// Only the VPN extension supplies this private sentinel as the options
 	// argument. Never interpret subscription text as a command to enter guard.
 	if raw == "#hdy-block-lan#" || raw == "#hdy-block#" {
+		if fd < 0 {
+			return nil, invalidDescriptor
+		}
 		return openBlocker(fd, raw == "#hdy-block-lan#")
 	}
 	options, valid := readSettings(raw)
 	if !valid {
 		return nil, badRequest
+	}
+	if (fd == proxyOnlyFD) != (options.ServiceMode == "proxy") {
+		return nil, invalidDescriptor
 	}
 	nodes, code := parsePreferred(content, &options.preferred)
 	if code != ok {
@@ -71,6 +79,9 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 	options.ChainContent = ""
 	s.proxies.connections = newConnectionBook(nodes, options)
 	s.proxies.observeUsage(s.running.Instance().TrafficManager())
+	if fd == proxyOnlyFD && s.proxies.connections.manager != nil {
+		s.stats.totals = s.proxies.connections.manager.Total
+	}
 	s.nodes = newController(options, len(nodes))
 	s.nodes.state.Selected, s.nodes.state.Active = selected, s.proxies.initial
 	s.nodes.engine = s.proxies
@@ -103,9 +114,10 @@ type proxySet struct {
 	dns         adapter.DNSRouter
 }
 
-// fd < 0 is private to the offline probe worker. No inbound is created.
+// Offline workers never bind sockets, even with a proxy-mode settings copy.
 func startProxy(fd int, nodes []option.Outbound, dir string, options settings, selected int) (*session, int) {
-	if fd < 0 {
+	offline := fd < 0 && fd != proxyOnlyFD
+	if offline {
 		if options.usesProvider() {
 			return nil, unsupportedMode
 		}
@@ -115,7 +127,7 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	if code != ok {
 		return nil, code
 	}
-	if fd >= 0 {
+	if !offline {
 		options.pools = options.makeRulePools(nodes, plan.blocked)
 	}
 	ctx, cancel := context.WithCancel(libbox.BaseContext(nil))
@@ -133,19 +145,19 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 		return nil, buildFailed
 	}
 	dns.RegisterTransport(registry, "local", newBootstrap)
-	if fd >= 0 && options.useFakeDNS() {
+	if !offline && options.useFakeDNS() {
 		registerFakeDNS(registry, dir)
 	}
 	rulesCtx, releaseRules := context.WithCancel(ctx)
 	s.releaseRules = releaseRules
-	cfg, code := buildProxy(rulesCtx, nodes, options, plan, fd < 0, dir)
+	cfg, code := buildProxy(rulesCtx, nodes, options, plan, offline, dir)
 	if code != ok {
 		return nil, code
 	}
 	if options.usesProvider() && !options.initProviderDirectory(dir) {
 		return nil, badDirectory
 	}
-	if fd >= 0 {
+	if !offline {
 		s.journal = startJournal(dir, cfg)
 	}
 	live, code := launchProxy(ctx, s, cfg, options, plan)
@@ -153,7 +165,7 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 		live.proxies.endpoints = cfg.Endpoints
 		live.proxies.logins = plan.logins
 	}
-	if code == ok && fd >= 0 {
+	if code == ok && !offline {
 		live.proxies.dir = dir
 		for _, out := range cfg.Outbounds {
 			if out.Tag != directTag && out.Tag != fragmentTag {

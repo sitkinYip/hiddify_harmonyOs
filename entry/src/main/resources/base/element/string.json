@@ -1,5 +1,9 @@
 {
   "string": [
+    { "name": "hdy_connect", "value": "连接" },
+    { "name": "hdy_disconnect", "value": "断开连接" },
+    { "name": "hdy_toggle", "value": "切换连接" },
+    { "name": "hdy_form_desc", "value": "使用当前配置连接或断开 Hiddify" },
     {
       "name": "module_desc",
       "value": "Hiddify"

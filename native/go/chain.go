@@ -157,11 +157,9 @@ func (p chainPlan) normalize(ctx context.Context, nodes *option.Options, s setti
 	h.TLSTricks.FragmentSleep = s.TLSFragmentSleep
 	h.TLSTricks.MixedSNICase = s.TLSMixedSNICase
 	hop := config.ChainHopOptions{Mode: s.ChainMode}
+	h.PsiphonKeepServer = s.Provider.KeepServer
 	if s.usesProvider() {
-		// Choose the provider-assigned peer, never search address ranges.
-		hop.Warp.Endpoint = config.WarpEndpointProfile
-		hop.Psiphon.Region = s.PsiphonRegion
-		hop.Psiphon.Scanner = &config.ChainPsiphonScannerOptions{Enabled: new(bool)}
+		hop = s.providerHop()
 	} else if p.group != nil {
 		content, err := p.group.content(ctx, s)
 		if err != nil {

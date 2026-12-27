@@ -320,6 +320,10 @@ func run() error {
 }
 
 func main() {
+	if err := testMixed(); err != nil {
+		fmt.Fprintln(output, err)
+		os.Exit(1)
+	}
 	if err := testProfileFetch(); err != nil {
 		fmt.Fprintln(output, err)
 		os.Exit(1)

@@ -37,7 +37,8 @@ export enum Signal {
   Guarding,
   VpnLogin,
   RequestOwner,
-  ConfirmOwner
+  ConfirmOwner,
+  ProviderChoice
 }
 
 export function validVpnId(id: string): boolean {
@@ -48,8 +49,15 @@ export function vpnWant(bundle: string, session: string): Want {
   return { bundleName: bundle, abilityName: 'HiddifyVpnAbility', parameters: { session: session, owner: process.pid } };
 }
 
+let localExit: (() => void) | undefined = undefined;
+
+export function onProxyExit(stop?: () => void): void {
+  localExit = stop;
+}
+
 // UIAbility destruction is distinct from onBackground and page re-creation.
 export function stopVpnOnExit(context: common.UIAbilityContext): void {
+  localExit?.();
   notify(context.applicationInfo.name, COMMAND, process.pid.toString(), Signal.OwnerExit);
   releaseOwner();
 }

@@ -63,6 +63,9 @@ function chainCommand(op: string): boolean {
 }
 
 function allowed(op: string, index: number): boolean {
+  if (op === 'providerSearch') {
+    return index === -1;
+  }
   return (chainCommand(op) || ['test', 'speed', 'clearSpeed', 'cancel', 'status', 'select', 'wake'].includes(op)) &&
     validIndex(index);
 }
@@ -250,6 +253,22 @@ export class SessionNodes {
         data: body.slice(offset * size, (offset + 1) * size)
       };
       notify(bundle, STATUS, session, Signal.NodeResult, JSON.stringify(part));
+    }
+  }
+
+  // The local proxy lives in this process. Keep its selection transaction,
+  // protected-data checks and diagnostics identical to the extension's.
+  async local(op: string, index: number, detail: string): Promise<string> {
+    if (this.closed) {
+      return JSON.stringify(failure(19));
+    }
+    try {
+      if (op === 'diagnostic') {
+        return await this.diagnostics.execute(detail, this.nodes.length, this.hidden);
+      }
+      return JSON.stringify(await this.dispatch(op, index, detail));
+    } catch {
+      return JSON.stringify(failure(20));
     }
   }
 

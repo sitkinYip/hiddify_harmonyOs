@@ -19,6 +19,7 @@ const compile = name => {
   return new Function('exports', 'require', 'Date', 'canIUse', 'setTimeout', js);
 };
 const loadSubscription = compile('Subscription');
+const loadProtection = compile('ProfileProtection');
 const loadStore = compile('ProfileStore');
 const loadFilter = compile('ProfileFilter');
 const keep = {};
@@ -32,7 +33,10 @@ compile('ProfileSchedule')(schedule, () => ({}), Date);
 const settings = {};
 const ark = {url: {URL: {parseURL: input => new URL(input)}}, util: {generateRandomUUID:randomUUID,
   TextEncoder: {create: () => ({encodeInto: s => new TextEncoder().encode(s)})}}};
-compile('../settings/SettingsStore')(settings, id => id === '@kit.ArkTS' ? ark : {}, Date);
+const providerOptions = {};
+compile('../settings/ProviderOptions')(providerOptions, () => ark, Date);
+compile('../settings/SettingsStore')(settings, id => id === '@kit.ArkTS' ? ark :
+  id === './ProviderOptions' ? providerOptions : {}, Date);
 const overrides = {};
 compile('ProfileOverrides')(overrides, id => id === '@kit.ArkTS' ? ark : settings, Date);
 
@@ -119,6 +123,24 @@ function fixture() {
   const core = {
     async command(raw) {
       const command = JSON.parse(raw);
+      if (command.op === 'profileDecode' || command.op === 'profileSeal') {
+        const value = command.content;
+        const options = JSON.parse(command.settings || '{}');
+        let share = { kind: 'plain' };
+        if (value === 'henc://PRIVATE_UNSUPPORTED') {
+          share = options.password === 'TEST_PASSWORD' ? { kind:'decoded', text:'PRIVATE_LOCAL' } :
+            { kind: options.password ? 'wrong' : 'password' };
+        } else if (value === 'henc://PRIVATE_LINK') {
+          share = { kind: 'link', text:value };
+        } else if (value === 'henc://PRIVATE_SEALED' || value === '{"_enc":"PRIVATE_FIELDS"}') {
+          share = { kind: value.startsWith('{') ? 'fields' : 'full', text:value, unlockable:true };
+        } else if (value === 'ENCODED_FIXTURE') {
+          share = { kind:'decoded', text:'PRIVATE_LOCAL' };
+        } else if (value === 'henc://FOREIGN') {
+          share = { kind:'foreign' };
+        }
+        return JSON.stringify({code:0,share});
+      }
       if (command.op !== 'profileFetch' || !api.fallback) throw Error('unsupported command');
       const request = JSON.parse(command.content);
       api.lastBackup = request;
@@ -178,6 +200,7 @@ function fixture() {
     }
   };
   api.process = () => {
+    const protection = {};
     const subscription = {};
     const store = {};
     const filter = {};
@@ -186,11 +209,14 @@ function fixture() {
     const services = {
       '@kit.AbilityKit': {}, '@kit.ArkTS': { util }, '@kit.ArkData': { relationalStore },
       '../settings/RuleFiles': { ensureRules: async () => {} },
+      '../settings/ProviderOptions': providerOptions,
       '../settings/BuiltinRules': { ruleVersions: async () =>
         ({ cnRevision: api.cnRevision ?? '', adsRevision: api.adsRevision ?? '' }) },
       '../settings/SettingsStore': { ...settings, databaseName: async (ctx, name) => name,
+        loadIdentity: async () => ({enabled: false, seed: ''}),
         loadSettings: async () => api.settings ?? {} },
       './ProfileSchedule': schedule,
+      './ProfileProtection': protection,
       './ProfileReport': report,
       './ProfileFilter': filter,
       './KeepTop': keep,
@@ -203,6 +229,7 @@ function fixture() {
       if (!(id in services)) throw Error('Unexpected dependency: ' + id);
       return services[id];
     };
+    loadProtection(protection, resolve, clock);
     loadSubscription(subscription, resolve, clock, undefined, (fire, ms) => {
       api.pauses.push(ms);
       queueMicrotask(fire);
@@ -747,6 +774,16 @@ async function main() {
       assert.equal(runtime.chainNode, '');
       assert.equal(runtime.chainMode, mode);
       assert.equal(runtime.psiphonRegion, mode === 'psiphon' ? 'US' : '');
+      const providerHops = { unblocker: { 'license-key': 'LICENSE', 'protocol-mode': 'direct',
+        'conduit-pairing-id': 'PRIVATE_PAIR', 'endpoint': 'profile' },
+        extraSecurity: { 'license-key': 'PRIVATE_OTHER' }, keepServer: true };
+      const limited = JSON.parse(await app.extension.nativeSettings(auto, {...config, providerHops}));
+      assert.doesNotMatch(JSON.stringify(limited), /PRIVATE_|providerHops/);
+      assert.equal(limited.provider.warp?.['license-key'], provider === 'warp' ? 'LICENSE' : undefined);
+      assert.equal(limited.provider.psiphon?.['protocol-mode'], provider === 'psiphon' ? 'direct' : undefined);
+      assert.notEqual(await app.ui.measurementKey(config), await app.ui.measurementKey({...config, providerHops}));
+      const disabled = JSON.parse(await app.extension.nativeSettings(auto, {...config, chainStatus: 'off', providerHops}));
+      assert.deepEqual(disabled.provider, { keepServer: true });
       assert.equal(config.chainNode, 'PRIVATE_NODE');
       const exit = {...config, chainStatus: 'extra_security'};
       await fails(app.extension.nativeSettings(auto, exit), /手动选择/);
@@ -1163,10 +1200,12 @@ async function main() {
     assert.equal((await app.ui.list()).length, 3);
   });
 
-  await check('protected payloads never enter a sharing or editing result', async app => {
+  await check('only authenticated original ciphertext is shareable from a protected row', async app => {
     for (const text of ['henc://PRIVATE_SEALED', '{"_enc":"PRIVATE_FIELDS"}']) {
       const p = await app.ui.importProfile(text, 'Locked');
       assert.equal(p.protectedConfig, true);
+      assert.equal((await app.ui.sealedDetail(p.id, p.updatedAt)).text, text);
+      await fails(app.ui.sealedDetail(p.id, p.updatedAt + 1), /变更/);
       await fails(app.ui.duplicate(p.id), /受保护/);
       assert.deepEqual(await app.ui.detail(p.id), { source: '', content: '' });
       await fails(app.ui.edit(p.id, 'Locked', 'PRIVATE_LOCAL', 0, p.updatedAt), /受保护/);
@@ -1174,6 +1213,27 @@ async function main() {
       assert.equal((await app.extension.active()).content, text);
       assert.equal((await app.ui.list())[0].name, 'Renamed');
     }
+  });
+
+  await check('encrypted subscriptions never use ArkTS HTTP, expose their URL or share the downloaded body', async app => {
+    const source = 'henc://PRIVATE_LINK';
+    app.fallback = {status:200,problem:0,body:'PRIVATE_ORIGINAL',header:{}};
+    const p = await app.ui.importProfile(source, '');
+    assert.equal(p.protectedConfig, true);
+    assert.equal(p.remote, true);
+    assert.equal(app.lastBackup.source, source);
+    assert.equal(app.requests.length,0);
+    assert.equal((await app.ui.sealedDetail(p.id,p.updatedAt)).text, source);
+    assert.deepEqual(await app.ui.detail(p.id), {source:'',content:''});
+    assert.equal(await app.ui.findSource(source),p.id);
+    app.fallback.body = 'PRIVATE_UPDATED';
+    const refreshed = await app.ui.refresh(p.id);
+    assert.equal((await app.ui.sealedDetail(p.id,refreshed.updatedAt)).text,source);
+    app.fallback.body = 'henc://FOREIGN';
+    await fails(app.ui.refresh(p.id), /本机公钥/);
+    assert.equal((await app.extension.active()).content,'PRIVATE_UPDATED');
+    await app.ui.importProfile('ENCODED_FIXTURE','');
+    assert.equal((await app.extension.active()).content,'PRIVATE_LOCAL');
   });
 
   await check('password unlock only after a successful parse; authentication never enters storage', async app => {

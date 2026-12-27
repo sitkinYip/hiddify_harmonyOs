@@ -49,6 +49,93 @@ type stageFixture struct {
 
 func (s stageFixture) Status() adapter.Status { return s.stage }
 
+// Exercise the actual upstream option builder before replacing every service
+// with a loopback proxy. This fixture never starts a WARP or Psiphon dialer.
+func checkProviderFields(ctx context.Context, nodes []option.Outbound, s settings, dir string) error {
+	body := `{"warp":{"license-key":"TEST_ONLY","endpoint":"profile","mtu":1340}}`
+	if s.ChainMode == "psiphon" {
+		body = `{"keepServer":true,"psiphon":{"protocol-mode":"cdn","osl-root-url":"https://lists.invalid/"}}`
+		if !s.fixedProvider() {
+			body = `{"keepServer":true,"psiphon":{"protocol-mode":"inproxy","conduit-pairing-id":"TEST_PAIR","beast-mode":true}}`
+		}
+	} else if !s.fixedProvider() {
+		switch s.ChainMode {
+		case "warp_auto":
+			body = `{"warp":{"license-key":"TEST_ONLY","endpoint":"scan","mtu":1340,"scanner":{"search-noise":false,"count":4,"concurrency":1,"timeout":300},"masque":{"vhttp":"h2","udp-keepalive":19},"awg":{"jc":3,"jmin":2,"jmax":4}}}`
+		case "warp_masque":
+			body = `{"warp":{"license-key":"TEST_ONLY","endpoint":"profile","mtu":1340,"masque":{"vhttp":"h3","use-ipv6":true,"udp-timeout":12}}}`
+		case "warp_awg":
+			body = `{"warp":{"license-key":"TEST_ONLY","endpoint":"profile","mtu":1340,"awg":{"jc":1,"jmin":1,"jmax":3}}}`
+		case "warp":
+			body = `{"warp":{"license-key":"TEST_ONLY","endpoint":"custom","clean-ip":"warp.invalid","clean-port":2408,"mtu":1340,"noise":"2-3","noise-size":"32-64"}}`
+		}
+	}
+	if err := json.Unmarshal([]byte(body), &s.Provider); err != nil {
+		return err
+	}
+	plan, code := s.planChain(nodes, 0)
+	if code != ok {
+		return fmt.Errorf("configured plan %d", code)
+	}
+	cfg, code := buildProxy(ctx, nodes, s, plan, false, dir)
+	if code != ok {
+		return fmt.Errorf("configured build %d", code)
+	}
+	if s.ChainMode == "psiphon" {
+		for _, out := range cfg.Outbounds {
+			if out.Type != C.TypePsiphon {
+				continue
+			}
+			p := out.Options.(*option.PsiphonOutboundOptions)
+			if time.Duration(p.ServerAffinityGracePeriod) != 10*time.Second || p.EgressRegion != "DE" ||
+				(s.fixedProvider() && (p.ProtocolMode != "cdn" || p.ObfuscatedServerListRootURL != "https://lists.invalid/")) ||
+				(!s.fixedProvider() && (p.ProtocolMode != "inproxy" || p.InproxyPersonalCompartmentID != "TEST_PAIR" ||
+					p.Scanner == nil || p.Scanner.SearchTimeout >= 0)) {
+				return errors.New("Psiphon option mismatch")
+			}
+			return nil
+		}
+		return errors.New("missing Psiphon outbound")
+	}
+	if len(cfg.Endpoints) != 1 {
+		return errors.New("missing WARP endpoint")
+	}
+	w := cfg.Endpoints[0].Options.(*option.WARPEndpointOptions)
+	if w.Profile.License != "TEST_ONLY" || w.MTU != 1340 {
+		return errors.New("WARP license or MTU mismatch")
+	}
+	if !s.fixedProvider() {
+		switch s.ChainMode {
+		case "warp_auto":
+			if w.Scanner == nil || w.Scanner.SearchNoise || w.Scanner.Count != 4 || w.Scanner.Concurrency != 1 ||
+				w.MASQUE == nil || w.MASQUE.VHTTP != "h2" || w.AWG == nil {
+				return errors.New("auto protocol tuning lost")
+			}
+		case "warp_masque":
+			if w.MASQUE == nil || w.MASQUE.VHTTP != "h3" || !w.MASQUE.UseIPv6 || time.Duration(w.UDPTimeout) != 12*time.Second {
+				return errors.New("MASQUE settings lost")
+			}
+		case "warp_awg":
+			if w.AWG == nil {
+				return errors.New("AWG settings lost")
+			}
+		case "warp":
+			if w.Server != "warp.invalid" || w.ServerPort != 2408 || w.Scanner != nil || !w.Noise.FakePacket.Enabled {
+				return errors.New("custom endpoint settings lost")
+			}
+		}
+	}
+	return nil
+}
+
+type deepFixture struct {
+	stageFixture
+	calls int
+}
+
+func (d *deepFixture) DeepSearchAvailable() bool { return d.calls == 0 }
+func (d *deepFixture) StartDeepSearch() error    { d.calls++; return nil }
+
 func checkProvider(mode, direction, target string) error {
 	exit, err := localProxy(strings.TrimPrefix(target, "https://"), 'Z', 0)
 	if err != nil {
@@ -123,6 +210,14 @@ func checkProvider(mode, direction, target string) error {
 	ctx = service.ContextWith[adapter.PlatformInterface](ctx, &platform{input: 1, output: 1, stats: session.stats})
 	registry := service.FromContext[adapter.DNSTransportRegistry](ctx).(*dns.TransportRegistry)
 	dns.RegisterTransport(registry, "local", newBootstrap)
+	if err := checkProviderFields(ctx, nodes, s, dir); err != nil {
+		return err
+	}
+	bad := s
+	bad.Provider.Warp = &config.ChainWarpOptions{Endpoint: "scan", Scanner: &config.ChainWarpScannerOptions{CIDRs: []string{"127.0.0.0/8"}}}
+	if _, code := bad.planChain(nodes, 0); code != badChain {
+		return errors.New("non-provider range accepted")
+	}
 	cfg, code := buildProxy(ctx, nodes, s, plan, false, dir)
 	if code != ok {
 		return fmt.Errorf("build %d", code)
@@ -157,6 +252,14 @@ func checkProvider(mode, direction, target string) error {
 		session.nodes.state.Selected = 0
 	}
 	original := session.proxies.provider
+	if !s.fixedProvider() {
+		retry := &deepFixture{stageFixture: stageFixture{original, adapter.StatusFailed}}
+		session.proxies.provider = retry
+		if !command(`{"op":"status"}`).DeepSearch || command(`{"op":"providerSearch"}`).Code != ok ||
+			command(`{"op":"providerSearch"}`).Code == ok || retry.calls != 1 {
+			return errors.New("provider retry availability")
+		}
+	}
 	session.proxies.provider = stageFixture{original, adapter.StatusRegistering}
 	session.nodes.run()
 	if st := command(`{"op":"status"}`); st.Provider != "registering" || st.Testing || hits.Load() > 0 {

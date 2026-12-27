@@ -30,6 +30,7 @@ export interface NodeInfo {
   failure: string;
   hop: string;
   hopType: string;
+  deepSearch?: boolean;
   hopDelay: number;
   running: boolean;
   services: ServiceResult[];

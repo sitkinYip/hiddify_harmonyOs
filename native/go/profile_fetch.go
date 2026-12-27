@@ -19,7 +19,7 @@ func profileFetch(q request) status {
 	result := emptyStatus(0)
 	var input struct{ Source, Agent, Auth, HWID string }
 	if len(q.Content) > 65536 || json.Unmarshal([]byte(q.Content), &input) != nil ||
-		len(input.Source) > 16384 || len(input.Agent) > 512 || strings.ContainsAny(input.Agent, "\r\n\x00") ||
+		len(input.Source) > 32768 || len(input.Agent) > 512 || strings.ContainsAny(input.Agent, "\r\n\x00") ||
 		len(input.Auth) > 8192 || len(input.HWID) > 512 {
 		return result.withCode(badRequest)
 	}

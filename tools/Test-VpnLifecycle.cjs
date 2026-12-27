@@ -237,13 +237,14 @@ function simulation(options = {}) {
   const core = {
     connectWithOptions: async (fd, body, node, dir, cfg) => {
       const guard = cfg === '#hdy-block-lan#' || cfg === '#hdy-block#';
-      const expected = [api.fd, guard ? '#guard' : api.content, guard ? '#guard' :
+      const mixed = !guard && settings.serviceMode === 'proxy';
+      const expected = [mixed ? -2 : api.fd, guard ? '#guard' : api.content, guard ? '#guard' :
         (api.saved || (options.auto ? '#hdy-auto#' : names[0])), app.filesDir];
       const start = { fd, body, node, config: guard ? cfg : checkOptions(cfg) };
       const stopped = api.stopped, started = api.starts.length;
       queueMicrotask(() => {
         assert.equal(stopped, started, 'overlapping Go instances');
-        assert.ok(Number.isInteger(fd) && fd > 0);
+        assert.ok(Number.isInteger(fd) && (mixed ? fd === -2 : fd > 0));
         assert.deepEqual([fd, body, node, dir], expected);
       });
       api.starts.push(start);
@@ -278,7 +279,11 @@ function simulation(options = {}) {
           revision:'PRIVATE_REVISION', password:'PRIVATE_PASSWORD' }] });
       }
       if (op === 'status' && options.provider) {
-        return JSON.stringify({ code: 0, provider: options.provider(now), secret: 'PRIVATE_PROVIDER' });
+        return JSON.stringify({ code: 0, provider: options.provider(now, api), deepSearch: !!options.offer &&
+          !api.commands.includes('providerSearch'), secret: 'PRIVATE_PROVIDER' });
+      }
+      if (op === 'providerSearch') {
+        return JSON.stringify({ code: options.retryFailure ? 21 : 0 });
       }
       let code = 0;
       if (op === 'select') {
@@ -324,7 +329,12 @@ function simulation(options = {}) {
     'libhiddify.so': { default: core },
     '@kit.ArkData': {},
     '../notifications/TunnelNotice': { TunnelNotice: class {
-      enable(bundle, enabled) { assert.equal(bundle, app.applicationInfo.name); api.notifying = enabled; }
+      enable(bundle, enabled, _proxy, _session, _context, stop, hold) {
+        assert.equal(bundle, app.applicationInfo.name);
+        api.notifying = enabled;
+        api.noticeStop = stop;
+        api.noticeHold = hold;
+      }
       sample() { if (api.notifying) api.notices++; }
       async close() { if (api.notifying) api.notifying = false; api.noticeClosed++; }
     } },
@@ -351,6 +361,7 @@ function simulation(options = {}) {
     } }
   };
   function load(id) {
+    if (id === './ProviderOptions') id = '../settings/ProviderOptions';
     if (mocks[id]) return mocks[id];
     if (modules.has(id)) return modules.get(id);
     if (!source.has(id)) {
@@ -379,6 +390,9 @@ function simulation(options = {}) {
       states.push(VpnState[state]);
     }, (up, down) => samples.push([up, down]));
     api.logins = [];
+    api.offers = [];
+    api.ui.onProviderOffer = token => api.offers.push(token);
+    api.ui.proxyMode = () => settings.serviceMode === 'proxy' && !settings.killSwitch;
     api.ui.onVpnLogin = (raw, session) => {
       api.loginSession = session;
       api.logins.push(JSON.parse(raw));
@@ -423,6 +437,90 @@ async function check(name, options, test) {
 }
 
 async function main() {
+  await check('proxy-only: no VPN, same private selection, live updates, notice, exit', {
+    settings: { serviceMode: 'proxy', notify: true, localProxyAuth: true, lanSharingPassword: 'PRIVATE_SECRET' }
+  }, async app => {
+    app.expect('Connected');
+    assert.equal(app.sockets, 0);
+    assert.equal(app.probes, 0);
+    assert.equal(app.starts[0].fd, -2);
+    assert.equal(app.starts[0].config.lanSharingPassword, 'PRIVATE_SECRET');
+    assert.equal(app.ui.activeRoute(), routeKey);
+    assert.equal(app.notifying, true);
+    assert.deepEqual(app.samples.at(-1), [120, 190]);
+    const session = app.ui.settingsSession();
+    assert.equal(app.ui.noticeMatches(session), true);
+    assert.equal((await app.node('select', 1)).code, 0);
+    assert.equal(app.saved, 'PRIVATE_NODE1');
+    app.settings.mixedPort = 23456;
+    app.ui.reload(true);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.starts.at(-1).config.mixedPort, 23456);
+    assert.equal(app.ui.settingsSession(), session);
+    app.updatedRules();
+    await app.advance(0);
+    assert.equal(app.reloads.length, 1);
+    app.expect('Connected');
+    app.background();
+    app.network(12);
+    await app.advance(1900);
+    app.foreground();
+    assert.equal(app.probes, 0);
+    assert.ok(app.commands.includes('network'));
+    app.removed();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.notifying, false);
+    assert.equal(app.ui.noticeMatches(session), false);
+  });
+  await check('proxy-only: refuse no listener and no fallback to VPN', {
+    settings: { serviceMode: 'proxy', enableMixedPort: false }
+  }, app => {
+    app.expect('Failed');
+    assert.equal(app.starts.length, 0);
+    assert.equal(app.sockets, 0);
+  });
+  await check('proxy-only: cancelled start cannot reopen a listener', {
+    settings: { serviceMode: 'proxy' }, delay: true
+  }, async app => {
+    app.expect('Starting');
+    await app.ui.disconnect();
+    app.resume();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.stopped, 1);
+  });
+  await check('proxy-only: switch from VPN and back with one core', {}, async app => {
+    app.expect('Connected');
+    app.settings.serviceMode = 'proxy';
+    app.ui.restart(app.ui.settingsSession(), true);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.starts.at(-1).fd, -2);
+    assert.equal(app.destroyed, 1);
+    app.settings.serviceMode = 'tun';
+    app.ui.restart(app.ui.settingsSession(), true);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.sockets, 2);
+    assert.ok(app.starts.at(-1).fd > 0);
+  });
+  await check('proxy-only: cancellation waits for in-flight core replacement', {
+    settings: { serviceMode: 'proxy' }, holdStop: true
+  }, async app => {
+    app.ui.reload(true);
+    await app.advance(0);
+    app.expect('Reloading');
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Stopping');
+    app.finishStop();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.starts.length, 1);
+    assert.equal(app.stopped, 1);
+  });
   await check('IPv4, counters, suspended UI and reattachment', {}, async app => {
     app.expect('Connected');
     assert.equal(app.ui.activeRoute(), routeKey);
@@ -585,6 +683,61 @@ async function main() {
     assert.equal(app.stopped, 1);
   });
   const providerSettings = { chainStatus: 'unblocker', chainMode: 'warp_auto', chainConsent: 'warp', notify: true };
+  await check('provider offers one retry, ignores a stale response and verifies HTTPS on the same TUN', {
+    settings: providerSettings, offer: true,
+    provider: (_, api) => api.commands.includes('providerSearch') ? 'ready' : 'failed'
+  }, async app => {
+    app.expect('Starting');
+    assert.equal(app.offers.length, 1);
+    app.ui.answerProvider(crypto.randomUUID(), 'deep');
+    await app.advance(2000);
+    assert.ok(!app.commands.includes('providerSearch'));
+    app.ui.answerProvider(app.offers[0], 'deep');
+    app.ui.answerProvider(app.offers[0], 'deep');
+    await app.advance(3000);
+    app.expect('Connected');
+    assert.equal(app.commands.filter(op => op === 'providerSearch').length, 1);
+    assert.equal(app.sockets, 1);
+    assert.equal(app.starts.length, 1);
+    assert.equal(app.probes, 2);
+  });
+  await check('automatic region fallback rebuilds Psiphon on the same TUN', {
+    settings: { ...providerSettings, chainMode: 'psiphon', chainConsent: 'psiphon', psiphonRegion: 'JP' },
+    offer: true, provider: (_, api) => api.starts.at(-1).config.psiphonRegion ? 'failed' : 'ready'
+  }, async app => {
+    app.expect('Starting');
+    app.settings.psiphonRegion = '';
+    app.ui.answerProvider(app.offers[0], 'any');
+    await app.advance(3000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.starts[0].fd, app.starts[1].fd);
+    assert.equal(app.starts[1].config.psiphonRegion, '');
+    assert.equal(app.probes, 2);
+    assert.ok(!app.commands.includes('providerSearch'));
+  });
+  await check('provider retry refusal never starts a discovery or an HTTPS probe', {
+    settings: providerSettings, offer: true, provider: () => 'failed'
+  }, async app => {
+    app.ui.answerProvider(app.offers[0], 'cancel');
+    await app.advance(2000);
+    app.expect('Failed');
+    assert.equal(app.probes, 0);
+    assert.ok(!app.commands.includes('providerSearch'));
+  });
+  await check('an accepted region change wins over a late ready notification', {
+    settings: { ...providerSettings, chainMode: 'psiphon', chainConsent: 'psiphon', psiphonRegion: 'DE' },
+    offer: true, provider: (_, api) => api.settings.psiphonRegion ? 'failed' : 'ready'
+  }, async app => {
+    app.settings.psiphonRegion = '';
+    app.ui.answerProvider(app.offers[0], 'any');
+    await app.advance(3000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.starts.length, 2);
+    assert.equal(app.starts[1].config.psiphonRegion, '');
+  });
   await check('provider waits for readiness then requires tunnel proof', {
     settings: providerSettings, provider: time => time < 8000 ? 'registering' : time < 42000 ? 'connecting' : 'ready'
   }, async app => {
@@ -667,7 +820,10 @@ async function main() {
     app.expect('Starting');
     await app.advance(2000);
     app.expect('Starting');
-    assert.equal(app.notices, 0);
+    // The extension owns the routes before automatic selection finishes.
+    // Start dataTransfer now so a background card can finish both probes.
+    assert.equal(app.notifying, true);
+    assert.ok(app.notices > 0);
     await app.advance(1600);
     app.expect('Connected');
     assert.equal((await app.node('status')).selected, -1);
@@ -828,9 +984,10 @@ async function main() {
     await app.advance(0);
     assert.equal(app.noticeClosed, 1);
   });
-  await check('no connected notification before proof', { settings: { notify: true }, noReply: true }, app => {
+  await check('verification failure releases the transfer task with the TUN', { settings: { notify: true }, noReply: true }, app => {
     app.expect('Failed');
-    assert.equal(app.notifying, undefined);
+    assert.equal(app.notifying, false);
+    assert.equal(app.noticeClosed, 1);
     assert.equal(app.notices, 0);
   });
   await check('application exclusion preserves UI path', {
@@ -1323,6 +1480,37 @@ async function guardTests() {
 }
 
 async function reloadTests() {
+  await check('the visible notification can stop an in-flight reload', {settings:{notify:true}}, async app => {
+    app.holdProbe = true;
+    app.ui.reload();
+    await app.advance(0);
+    app.expect('Reloading');
+    app.noticeStop();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.notifying, false);
+    app.resumeProbe();
+    await app.advance(0);
+    app.expect('Idle');
+  });
+  for (const hold of [true, false]) {
+    await check('a lost status signal respects the notification hold setting: ' + hold, {
+      settings:{notify:true, killSwitch:true, killSwitchHold:hold}
+    }, async app => {
+      app.dropCommands = app.dropStatus = true;
+      await app.advance(40000);
+      app.expect('Unconfirmed');
+      app.dropCommands = app.dropStatus = false;
+      assert.equal(app.noticeHold, hold);
+      app.noticeStop();
+      if (hold) {
+        app.expect('Unconfirmed');
+        await app.ui.disconnect();
+      }
+      await app.advance(0);
+      app.expect('Idle');
+    });
+  }
   await check('policy reload stays private, rechecks the new route and retains counters', {}, async app => {
     const session = app.ui.connectedSession();
     await app.advance(1000);
@@ -1337,7 +1525,7 @@ async function reloadTests() {
     app.expect('Reloading');
     assert.equal(app.ui.activeRoute(), '');
     assert.equal((await app.node('test')).code, 19);
-    assert.equal(app.notifying, undefined);
+    assert.equal(app.notifying, true);
     app.resumeProbe();
     await app.advance(0);
     app.expect('Connected');

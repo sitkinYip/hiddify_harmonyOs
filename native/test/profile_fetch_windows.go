@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
+
+	"github.com/hiddify/hiddify-core/v2/confenc"
 )
 
 func testProfileFetch() error {
@@ -40,6 +43,32 @@ func testProfileFetch() error {
 	}
 	if fetch("/list", "Basic fixture") != nil || hits.Load() != 2 {
 		return errors.New("insecure subscription credentials were accepted")
+	}
+	private, public, err := confenc.GenerateKeyPair()
+	if err != nil {
+		return err
+	}
+	restore := confenc.SetPrivateKeyForTest(private, public)
+	defer restore()
+	for _, path := range []string{"/list", "/redirect"} {
+		link, err := confenc.EncryptFull([]byte(service.URL+path), confenc.Options{PublicKey: public})
+		if err != nil {
+			return err
+		}
+		data, _ := json.Marshal(fields{"source": link, "agent": "Fixture"})
+		raw, _ := json.Marshal(request{Op: "profileFetch", Content: string(data)})
+		response := command(string(raw))
+		view, _ := json.Marshal(response)
+		want := int32(200)
+		if path == "/redirect" {
+			want = 302
+		}
+		if response.Fetch == nil || response.Fetch.Status != want || strings.Contains(string(view), service.URL) {
+			return errors.New("encrypted profile download did not preserve link privacy")
+		}
+	}
+	if hits.Load() != 4 {
+		return errors.New("encrypted profile followed a redirect")
 	}
 	for _, link := range []string{"http://user:pass@127.0.0.1:8080#Fixture", "https://127.0.0.1:443?sni=example.invalid#Fixture"} {
 		nodes, code := parseNodes(link)

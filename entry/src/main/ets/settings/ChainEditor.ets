@@ -2,6 +2,7 @@ import { AUTO_NODE, VpnProfile } from '../profiles/ProfileStore';
 import { AppSettings, chainProvider, copySettings, validateChainSelection } from './SettingsStore';
 import { HdyChoice, HdySetting } from './SettingsWidgets';
 import { HdyChainProvider } from './ChainProvider';
+import { copyProviderHops, ProviderHops, providerValues } from './ProviderOptions';
 import { HdyNodeIcon } from '../components/HdyNodeIcon';
 import { nodeLabel } from '../components/NodeRegion';
 
@@ -10,6 +11,8 @@ export struct HdyChainEditor {
   @Prop config: AppSettings;
   @Prop profiles: VpnProfile[];
   @Prop page: string;
+  @Prop initialDirection: string = '';
+  @Prop initialMethod: string = '';
   onOpen: (page: string) => void = (_page: string): void => {};
   onCommit: (data: AppSettings) => void = (_data: AppSettings): void => {};
   onProfiles?: () => void;
@@ -18,6 +21,7 @@ export struct HdyChainEditor {
   @State private method: string = 'profile';
   @State private consent: string = '';
   @State private region: string = '';
+  @State private hops: ProviderHops = copyProviderHops();
   @State private profileId: string = '';
   @State private endpoint: string = '';
   @State private group: boolean = false;
@@ -30,9 +34,27 @@ export struct HdyChainEditor {
     this.method = this.config.chainMode ?? 'profile';
     this.consent = this.config.chainConsent ?? '';
     this.region = this.config.psiphonRegion ?? '';
+    this.hops = copyProviderHops(this.config.providerHops);
+    if (this.method === 'psiphon') {
+      this.remember('region', this.region);
+    } else if (chainProvider(this.method) === 'warp') {
+      this.remember('tunnel', this.method);
+      if (this.mode === 'unblocker' && !this.hops.unblocker['endpoint']) {
+        // Preserve pre-migration service grants, which never used discovery.
+        this.remember('endpoint', 'profile');
+      }
+    }
     this.profileId = this.config.chainProfileId || this.profiles[0]?.id || '';
     this.endpoint = this.config.chainNode ?? '';
     this.group = this.config.chainGroup === true;
+    if (['unblocker', 'extra_security'].includes(this.initialDirection)) {
+      this.chooseMode(this.initialDirection);
+      if (this.initialMethod === 'warp') {
+        this.chooseMethod(providerValues(this.hops, this.mode)['tunnel'] ?? 'warp_auto');
+      } else if (this.initialMethod === 'profile' || this.initialMethod === 'psiphon') {
+        this.chooseMethod(this.initialMethod);
+      }
+    }
   }
 
   private extra(): VpnProfile | undefined {
@@ -44,6 +66,29 @@ export struct HdyChainEditor {
     return current ? current.name + ' · ' + (current.selected === AUTO_NODE ? '自动选择' : nodeLabel(current.selected)) : '';
   }
 
+  private setValues(values: Record<string, string>): void {
+    const next = copyProviderHops(this.hops);
+    if (this.mode === 'unblocker') {
+      next.unblocker = values;
+    } else {
+      next.extraSecurity = values;
+    }
+    this.hops = next;
+    this.errorText = '';
+  }
+
+  private remember(key: string, value: string): void {
+    const next = copyProviderHops(this.hops);
+    providerValues(next, this.mode)[key] = value;
+    this.hops = next;
+  }
+
+  private defaultEndpoint(): void {
+    if (this.mode === 'unblocker' && chainProvider(this.method) === 'warp' && !this.hops.unblocker['endpoint']) {
+      this.remember('endpoint', 'scan');
+    }
+  }
+
   private chooseMode(mode: string): void {
     if (this.mode !== mode) {
       this.mode = mode;
@@ -51,6 +96,13 @@ export struct HdyChainEditor {
       this.consent = '';
       if (mode === 'off') {
         this.method = 'profile';
+      } else {
+        const values = providerValues(this.hops, mode);
+        this.region = values['region'] ?? '';
+        if (chainProvider(this.method) === 'warp') {
+          this.method = values['tunnel'] ?? 'warp_auto';
+          this.defaultEndpoint();
+        }
       }
     }
   }
@@ -58,6 +110,8 @@ export struct HdyChainEditor {
   private chooseMethod(method: string): void {
     if (this.method !== method) {
       this.method = method;
+      this.defaultEndpoint();
+      this.region = providerValues(this.hops, this.mode)['region'] ?? '';
       this.consent = '';
       this.errorText = '';
     }
@@ -124,6 +178,15 @@ export struct HdyChainEditor {
     next.chainMode = this.mode === 'off' ? 'profile' : this.method;
     next.chainConsent = next.chainMode === 'profile' ? '' : this.consent;
     next.psiphonRegion = next.chainMode === 'psiphon' ? this.region : '';
+    if (next.chainMode === 'psiphon') {
+      this.remember('region', this.region);
+    } else if (chainProvider(next.chainMode) === 'warp') {
+      this.remember('tunnel', next.chainMode);
+    }
+    if (this.hops.keepServer || this.config.providerHops || Object.keys(this.hops.unblocker).length ||
+      Object.keys(this.hops.extraSecurity).length) {
+      next.providerHops = copyProviderHops(this.hops);
+    }
     const useProfile = this.mode !== 'off' && next.chainMode === 'profile';
     next.chainGroup = useProfile && this.group ? true : undefined;
     next.chainProfileId = useProfile ? this.profileId : '';
@@ -194,7 +257,8 @@ export struct HdyChainEditor {
             HdyChoice({ options: ['profile', 'warp', 'psiphon'], labels: ['配置文件', 'WARP', 'Psiphon'],
               choice: chainProvider(this.method) || 'profile', onPick: (provider: string): void => {
                 if (provider !== chainProvider(this.method)) {
-                  this.chooseMethod(provider === 'warp' ? 'warp_auto' : provider);
+                  this.chooseMethod(provider === 'warp' ?
+                    (providerValues(this.hops, this.mode)['tunnel'] ?? 'warp_auto') : provider);
                 }
               } })
               .id('hdy-chain-provider')
@@ -232,9 +296,17 @@ export struct HdyChainEditor {
           } else if (this.mode !== 'off') {
             Divider().color($r('app.color.ui_divider'))
             HdyChainProvider({
+              entryHop: this.mode === 'unblocker', values: providerValues(this.hops, this.mode),
+              onValues: (values: Record<string, string>): void => this.setValues(values),
               method: this.method, region: this.region, consent: this.consent,
-              onMethod: (method: string): void => this.chooseMethod(method),
-              onRegion: (region: string): void => { this.region = region; },
+              onMethod: (method: string): void => {
+                this.remember('tunnel', method);
+                this.chooseMethod(method);
+              },
+              onRegion: (region: string): void => {
+                this.region = region;
+                this.remember('region', region);
+              },
               onConsent: (provider: string): void => { this.consent = provider; }
             })
             if (this.needsManualNode() && this.onNodes) {
@@ -248,6 +320,15 @@ export struct HdyChainEditor {
               .fontSize(14)
               .fontColor(this.needsManualNode() ? $r('app.color.ui_error') : $r('app.color.ui_secondary'))
           }
+          HdySetting({
+            label: '保持 Psiphon 服务器', icon: $r('sys.symbol.network_acceleration'), switchRow: true,
+            summary: '连接 Psiphon 时优先等待上次的服务器，尽量保持出口 IP 不变。',
+            checked: this.hops.keepServer, onSwitch: (value: boolean): void => {
+              const next = copyProviderHops(this.hops);
+              next.keepServer = value;
+              this.hops = next;
+            }
+          }).id('hdy-provider-keep')
         } else if (this.onProfiles) {
           HdySetting({ label: '添加配置文件', icon: $r('sys.symbol.plus'),
             onOpen: (): void => { this.onProfiles?.(); } })

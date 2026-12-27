@@ -27,6 +27,7 @@ import { AppSettings, autoModeLabel, databaseName, defaultSettings, loadSettings
   AUTO_MODES, MODE_LABELS, copySettings, hasCustomInterval, defaultCheckInterval, needsTransferConsent,
   transferBudget, validateSettings, validateChainSelection } from '../settings/SettingsStore';
 import { SettingsPage, parentSection } from '../settings/SettingsPage';
+import { copyProviderHops, providerValues } from '../settings/ProviderOptions';
 import { scheduledAppLists } from '../settings/AppRecommendations';
 import { suggestionsDue } from '../settings/AppRouting';
 import { discardRules, ensureRules } from '../settings/RuleFiles';
@@ -51,6 +52,8 @@ import { ProfileFilter } from '../profiles/ProfileFilter';
 import { profileSource } from '../profiles/Subscription';
 import { subscriptionOrigin } from '../profiles/ProfileOverrides';
 import { VpnController, VpnState } from '../vpn/VpnController';
+import { takeSystemAction } from '../switchform/SystemActions';
+import { desktopSession } from '../switchform/DesktopSession';
 
 enum HdyPanel {
   Add,
@@ -101,6 +104,8 @@ struct Index {
   @StorageProp('hdyDark') private darkMode: boolean = false;
 
   @StorageProp('hdyVisible') @Watch('pageVisibility') private visible: boolean = true;
+  @StorageProp('hdySystemAction') @Watch('handleSystemAction') private systemAction: number = 0;
+  private lastSystemToggle: number = 0;
   @State private config: AppSettings = defaultSettings();
   @State private section: string = '';
   @State private quickSection: string = '';
@@ -189,7 +194,8 @@ struct Index {
   private nextAppAttempt: number = 0;
   private previousTime: number = 0;
   private readonly nodeSurface: uiMaterial.Material | undefined = nodeMaterial();
-  private controller: VpnController = new VpnController((state: VpnState, detail: string): void => {
+  private controller: VpnController = desktopSession.controller;
+  private connectionChanged = (state: VpnState, detail: string): void => {
     if (state !== this.vpnStatus || state === VpnState.Connected) {
       this.record(this.eventMessage(state, detail), state === VpnState.Failed ||
         (state === VpnState.Connected && !!detail && !detail.includes('正在验证')));
@@ -215,8 +221,10 @@ struct Index {
       this.hopState = emptyHop();
     }
     this.session?.connect(state === VpnState.Connected);
+    this.syncDesktop();
     this.vpnDetail = detail;
-  }, (up: number, down: number): void => {
+  };
+  private trafficChanged = (up: number, down: number): void => {
     const now = Date.now();
     const seconds = this.previousTime > 0 ? Math.max(1, (now - this.previousTime) / 1000) : 2;
     this.upLight = this.light((up - this.upBytes) / seconds);
@@ -227,9 +235,25 @@ struct Index {
     if (this.config.chainGroup && this.visible) {
       this.updateHop();
     }
-  });
+  };
+
+  private syncDesktop(): void {
+    const profile = this.profiles[0];
+    desktopSession.setProfile(profile, this.config.serviceMode === 'proxy' && !this.config.killSwitch,
+      profile ? this.activeLabel() : '');
+  }
 
   private eventMessage(state: VpnState, detail: string): string {
+    if (this.config.serviceMode === 'proxy') {
+      switch (state) {
+        case VpnState.Starting: return '正在启动代理';
+        case VpnState.Connected: return '代理端口已开启';
+        case VpnState.Stopping: return '正在关闭代理';
+        case VpnState.Reloading: return '正在应用代理设置';
+        case VpnState.Failed: return '代理启动失败';
+        default: return '代理已关闭';
+      }
+    }
     if (state === VpnState.Connected) {
       if (!detail) {
         return '隧道 HTTPS 验证通过';
@@ -300,7 +324,21 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    desktopSession.onChange = this.connectionChanged;
+    desktopSession.onStats = this.trafficChanged;
+    desktopSession.beforeCard = async (op: string): Promise<boolean> => {
+      if (!this.active || this.writing || this.switching !== -2 || this.saving ||
+        this.coreStatus !== HdyCoreState.Ready || this.vpnPrompt) {
+        return false;
+      }
+      if (op === 'connect') {
+        await this.session?.cancelOffline();
+      }
+      return this.active;
+    };
+    this.controller.onProviderOffer = (token: string): void => this.offerDeepSearch(token);
     this.controller.onVpnLogin = (raw: string, session: string): void => this.failedLogin(raw, session);
+    this.controller.proxyMode = (): boolean => this.config.serviceMode === 'proxy' && !this.config.killSwitch;
     this.active = true;
     try {
       this.versionName = bundleManager.getBundleInfoForSelfSync(
@@ -313,7 +351,9 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.controller.onProviderOffer = undefined;
     this.controller.onVpnLogin = undefined;
+    this.controller.proxyMode = undefined;
     this.pendingLogin = undefined;
     this.pendingLoginSession = '';
     this.promptSession = '';
@@ -325,7 +365,7 @@ struct Index {
     this.pendingInputs = [];
     this.session?.display(false, false);
     this.session?.cancelOffline();
-    this.controller.detach();
+    desktopSession.unbind();
     this.attached = false;
     this.clearDraft();
   }
@@ -377,7 +417,7 @@ struct Index {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       if (!this.attached) {
-        await this.controller.attach(context);
+        await desktopSession.attach(context);
         if (!this.active) {
           return;
         }
@@ -403,6 +443,7 @@ struct Index {
             current.selected = selected;
             this.profiles = this.profiles.slice();
           }
+          this.syncDesktop();
         }
       }, (message: string): void => this.notifyFailure(message));
       this.session.connect(this.vpnStatus === VpnState.Connected);
@@ -429,6 +470,7 @@ struct Index {
     }
     this.record(this.coreStatus === HdyCoreState.Ready ? 'Hiddify Core 自检通过' : '核心自检失败',
       this.coreStatus === HdyCoreState.Failed, true);
+    this.handleSystemAction();
     this.incoming();
     this.scheduleUpdates(1500);
     if (this.active && this.coreStatus === HdyCoreState.Ready) {
@@ -487,6 +529,7 @@ struct Index {
       await this.pruneRuleChoices();
       this.protocols = [];
       await this.session?.reset(this.profiles[0]);
+      this.syncDesktop();
     }
   }
 
@@ -516,7 +559,50 @@ struct Index {
     }
   }
 
+  private handleSystemAction(): void {
+    if (!this.visible || !this.active || this.coreStatus === HdyCoreState.Loading) {
+      return;
+    }
+    const request = takeSystemAction((session: string): boolean => this.controller.noticeMatches(session));
+    if (!request || (request.op === 'toggle' && this.lastSystemToggle > 0 &&
+      request.time - this.lastSystemToggle < 900)) {
+      return;
+    }
+    this.lastSystemToggle = request.op === 'toggle' ? request.time : 0;
+    // Reveal the connection state on a warm launch, including idempotent
+    // commands. Leave any open editor and its unsaved draft intact.
+    if (!this.sheetVisible && !this.vpnPrompt && !this.writing) {
+      if (['proxyLocal', 'proxyLan', 'about'].includes(this.section)) {
+        this.section = '';
+      }
+      this.tab = 0;
+      this.connections = false;
+      this.leakTest = false;
+      this.networkPage = false;
+    }
+    const idle = this.vpnStatus === VpnState.Idle || this.vpnStatus === VpnState.Failed;
+    if ((request.op === 'connect' && !idle) || (request.op === 'disconnect' && idle)) {
+      return;
+    }
+    if (this.shouldHold()) {
+      this.toast('请在首页长按连接按钮，断开并解除保护');
+      return;
+    }
+    if (idle && this.sheetVisible) {
+      this.toast('请先关闭当前窗口，再连接');
+      return;
+    }
+    if (this.writing || this.switching !== -2 || (this.saving && this.vpnStatus !== VpnState.Connected) ||
+      this.vpnStatus === VpnState.Stopping ||
+      (request.op === 'toggle' && (this.vpnStatus === VpnState.Starting || this.vpnStatus === VpnState.Reloading))) {
+      this.toast('正在切换连接，请稍后重试');
+      return;
+    }
+    this.toggleVpn();
+  }
+
   private pageVisibility(): void {
+    this.handleSystemAction();
     if (this.visible && this.pendingLogin) {
       this.loginIfNeeded(false);
     }
@@ -582,7 +668,7 @@ struct Index {
 
   private networkOptions(value: AppSettings): string {
     const exclude = ['theme', 'haptics', 'quickItems', 'userAgent', 'ruleUpdateHours', 'intervalCustom',
-      'killSwitchHold', 'killSwitchInQuickSettings', 'appLists'];
+      'killSwitchHold', 'killSwitchInQuickSettings', 'appLists', 'hideLocalProxyOnPick'];
     const names = Object.keys(value).filter((key: string) => !exclude.includes(key)).sort();
     const fields = value as Object as Record<string, Object>;
     return JSON.stringify(names.map((key: string) => key + '=' + JSON.stringify(fields[key])));
@@ -606,7 +692,8 @@ struct Index {
       return false;
     }
     const sessionId = this.controller.settingsSession();
-    const rebuild = value.mtu !== this.config.mtu || value.appMode !== this.config.appMode ||
+    const switchingService = (value.serviceMode ?? 'tun') !== (this.config.serviceMode ?? 'tun');
+    const rebuild = switchingService || value.mtu !== this.config.mtu || value.appMode !== this.config.appMode ||
       (value.appMode !== 'all' && JSON.stringify(value.apps) !== JSON.stringify(this.config.apps));
     const changed = this.networkOptions(this.config) !== this.networkOptions(value);
     // Hot reload applies to new flows. Replace the engine without releasing
@@ -633,7 +720,7 @@ struct Index {
     }
     this.writing = true;
     try {
-      if (rebuild && sessionId && (this.config.killSwitch || value.killSwitch) && !await this.confirmRebuild()) {
+      if (rebuild && !switchingService && sessionId && (this.config.killSwitch || value.killSwitch) && !await this.confirmRebuild()) {
         return false;
       }
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -654,6 +741,7 @@ struct Index {
       }
       const switchedOn = !this.config.haptics && value.haptics;
       this.config = value;
+      this.syncDesktop();
       if (this.active && sessionId && changed && !changeMode && this.controller.settingsSession() === sessionId) {
         if (this.vpnStatus === VpnState.Blocked && !value.killSwitch) {
           await this.controller.disconnect();
@@ -909,6 +997,16 @@ struct Index {
     try {
       let raw: string;
       if (this.vpnStatus === VpnState.Connected) {
+        if (op === 'providerSearch') {
+          const result = JSON.parse(await this.controller.nodeCommand('providerSearch', -1)) as InfoReply;
+          if (session !== this.controller.connectedSession()) {
+            return stale;
+          }
+          if (result.code !== 0) {
+            return { code: result.code };
+          }
+          op = 'metadata';
+        }
         raw = await this.controller.diagnostics(JSON.stringify({ op: op, index: index, sites: sites }));
       } else if (op === 'metadata' && index >= 0) {
         const current = await this.store.active();
@@ -988,6 +1086,52 @@ struct Index {
     this.sheetVisible = false;
     this.section = section;
     this.tab = 1;
+  }
+
+  private offerDeepSearch(token: string): void {
+    const cancel = (): void => this.controller.answerProvider(token, 'cancel');
+    const buttons: AlertDialogButtonOptions[] = [
+      { value: '深度搜索', action: (): void => this.controller.answerProvider(token, 'deep') }
+    ];
+    if (this.config.chainStatus === 'unblocker' && this.config.chainMode === 'psiphon' && this.config.psiphonRegion) {
+      buttons.push({ value: '改为自动地区', action: (): void => { this.changeRegion('', token); } });
+    }
+    buttons.push({ value: '暂不搜索', action: cancel });
+    this.getUIContext().showAlertDialog({
+      title: '未找到可用服务器',
+      message: '深度搜索会尝试更多服务商线路，可能增加流量和耗电。',
+      buttons: buttons, buttonDirection: DialogButtonDirection.VERTICAL, cancel: cancel
+    });
+  }
+
+  private async changeRegion(region: string, token: string = ''): Promise<void> {
+    if (this.config.chainMode !== 'psiphon' || region === this.config.psiphonRegion || this.writing ||
+      (token && !this.controller.awaitingProvider(token))) {
+      this.controller.answerProvider(token, 'cancel');
+      return;
+    }
+    const next = copySettings(this.config);
+    next.psiphonRegion = region;
+    next.providerHops = copyProviderHops(this.config.providerHops);
+    providerValues(next.providerHops, next.chainStatus ?? 'off')['region'] = region;
+    if (!token) {
+      await this.persistSettings(next);
+      return;
+    }
+    // A failed provider is still starting. Save only this choice and ask
+    // that same attempt to reload on its existing TUN.
+    this.writing = true;
+    try {
+      await saveSettings(this.inputContext(), next);
+      this.config = next;
+      this.controller.answerProvider(token, 'any');
+      await this.session?.settingsChanged(next);
+    } catch {
+      this.controller.answerProvider(token, 'cancel');
+      this.notifyFailure('无法切换地区，请重试');
+    } finally {
+      this.writing = false;
+    }
   }
 
   private changeHop(edit: boolean): void {
@@ -1180,7 +1324,10 @@ struct Index {
     try {
       this.saving = true;
       await this.session?.cancelOffline();
-      if (this.active && !await this.loginIfNeeded(true)) {
+      if (!this.active || !this.visible || this.sheetVisible || await this.loginIfNeeded(true)) {
+        return;
+      }
+      if (this.active && this.visible && !this.sheetVisible) {
         await this.controller.connect();
       }
     } catch {
@@ -1509,6 +1656,7 @@ struct Index {
         this.batchRows = this.batchRows.filter((row: UpdateRow): boolean => row.id !== id);
       }
       this.profiles = updated;
+      this.syncDesktop();
       if (restart) {
         this.flags = [];
         if (this.panel === HdyPanel.Info && this.sheetVisible) {
@@ -2022,7 +2170,7 @@ struct Index {
       case VpnState.Unconfirmed:
         return '保护状态未确认';
       case VpnState.Connected:
-        return '已连接';
+        return this.config.serviceMode === 'proxy' ? '代理已启动' : '已连接';
       case VpnState.Stopping:
         return '断开连接中…';
       case VpnState.Failed:
@@ -2084,7 +2232,7 @@ struct Index {
         .backgroundColor($r('app.color.ui_surface')).fontColor($r('app.color.ui_text'))
         .placeholderColor($r('app.color.ui_secondary')).borderRadius(14)
         .onChange((value: string): void => { this.unlockPassword = value; })
-      Text('解锁后保存可编辑的配置，不保存密码。绑定官方应用密钥的配置可能无法打开。')
+      Text('打开密码仅用于本次导入。提供解密密码会保存可编辑的配置。')
         .fontSize(13).fontColor($r('app.color.ui_secondary')).width('100%')
     }.width('100%')
   }
@@ -2683,6 +2831,7 @@ struct Index {
             this.nodeAction(this.nodeView.testing ? 'cancel' : 'test', -1);
           },
           onChain: (open: boolean): void => this.changeHop(open),
+          onRegion: (region: string): void => { this.changeRegion(region); },
           onFast: (): void => { this.sheetVisible = false; this.chooseGoal('lowest'); },
           onNodes: (): void => this.showPanel(HdyPanel.Nodes),
           request: (op: string, index: number): Promise<InfoReply> => this.inspect(op, index)
@@ -2906,6 +3055,12 @@ struct Index {
       if (this.profiles.length && this.vpnStatus === VpnState.Connected) {
         this.healthControls()
       }
+      if (this.config.serviceMode === 'proxy' || this.config.allowConnectionFromLan || this.config.localProxyInVpn) {
+        Button(this.config.serviceMode === 'proxy' ? '手动设置代理' : '代理连接信息')
+          .fontSize(15).height(44).fontColor($r('app.color.ui_accent')).id('hdy-home-proxy')
+          .backgroundColor($r('app.color.ui_container')).systemMaterial(this.nodeSurface)
+          .onClick((): void => this.openSetting(this.config.allowConnectionFromLan ? 'proxyLan' : 'proxyLocal'))
+      }
       if (this.profiles.length && failedPool(this.readyDelays(), this.profiles[0].nodes.length,
         this.nodeView.testing)) {
         Text('没有可用节点，点此重新测速').fontSize(14).fontColor($r('app.color.ui_error'))
@@ -3103,6 +3258,7 @@ struct Index {
     })
       .layoutWeight(1)
       .padding({ bottom: this.section ? this.insetBottom : 0 })
+      .visibility(this.tab === 1 && !this.connections && !this.leakTest ? Visibility.Visible : Visibility.None)
   }
 
   @Builder
@@ -3166,7 +3322,10 @@ struct Index {
       } else if (this.tab === 0) {
         this.hdyHeader()
         this.home()
-      } else {
+      }
+      // Keep the editor mounted while a shortcut displays the home page.
+      // Returning to Settings restores the user's unsaved input.
+      if (this.tab === 1 || this.section.length > 0) {
         this.settings()
       }
       if (!this.connections && !this.leakTest && (this.tab === 0 || !this.section)) {
@@ -3227,5 +3386,10 @@ struct Index {
         .transition(TransitionEffect.OPACITY)
       }
     }.width('100%').height('100%')
+    .onTouch((event: TouchEvent): void => {
+      if (event.type === TouchType.Down) {
+        desktopSession.cancelReturn();
+      }
+    })
   }
 }

@@ -8,7 +8,7 @@
 | --- | ---: | --- |
 | P0 | 0 | 原 3 组已实现并完成[关键路径真机复测](proxy.md#断网保护连接中应用设置与导入结果)，保留平台边界说明 |
 | P1 | 0 | 04–13 已接入。分应用、规则组、端点和诊断包的[验收记录](proxy.md#分应用名单规则组端点和诊断包)区分真机、受控对端和脚本测试 |
-| P2 | 5 | 14–19 已接入，见[测速与编辑器](proxy.md#测速订阅与编辑器实测)和[地区规则、DNS 与第二订阅](proxy.md#地区规则dns-与第二订阅实测)。下一组从 20 开始 |
+| P2 | 0 | 14–24 已接入。见[测速与编辑器](proxy.md#测速订阅与编辑器实测)、[地区规则和第二订阅](proxy.md#地区规则dns-与第二订阅实测)及[服务商、共享与设置迁移](proxy.md#服务商共享与设置迁移)。系统入口采用鸿蒙桌面卡片，公网服务商未实连 |
 | P3 | 7 | 高级网络能力、其他协议、外观与系统集成 |
 
 ## P0　已实现的连接保护、配置生效和导入反馈
@@ -51,11 +51,11 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 | 17 | [内置规则](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/route_rules/notifier/rules_notifier.dart#L25-L164) | **已接入**。七个地区和「其他」、鸿蒙系统服务直连、广告与恶意软件／钓鱼／挖矿域名和恶意／钓鱼 IP 拦截。随包 19 份规则，支持更新。四个地区用本国域名后缀配合 IP 库，见[来源和差异](advanced-routing.md) |
 | 18 | [DNS 与全局路由](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/routing_options_page.dart#L555-L624) | **已接入**。系统 DNS、TCP、UDP、裸 IP、TLS、QUIC、HTTPS、预设回退、路由前解析和全局仅 IPv4／优先 IPv4／优先 IPv6。保留两侧独立解析策略、Fake DNS 和旧配置。自定义及系统 DNS 不自动回退到公共服务 |
 | 19 | [第二订阅自动选优](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/settings.md#chain-hop-from-another-subscription) | **已接入**。选择另一份订阅作为前置或落地，节点页切换主组、第二订阅和规则组。支持独立自动选优、手选、Keep Top 和延迟检测。失效时拒绝请求，不降为单跳。仍保留同一份订阅固定一跳 |
-| 20 | [WARP 和 Psiphon](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/chain_options_page.dart) | **部分，联网待验证**。已有授权、模式及部分地区选项。补 WARP 许可、端点与扫描、MTU、噪声和协议参数，Psiphon 保持服务器、协议、配对和 OSL 选项，以及链路详情切区、失败后深度搜索 |
-| 21 | [本地代理和局域网共享](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/inbound_options_page.dart) | **缺失**。补纯代理模式、HTTP / SOCKS 混合端口、VPN 并开本地端口、认证、独立共享端口、来源 IP 白名单和分享码。「绕过局域网」只影响路由。Clash API 端口设置单独评估 |
-| 22 | [设置迁移](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/settings_page.dart)和[快速设置](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/core/router/bottom_sheets/widgets/quick_settings_modal.dart) | **部分**。已有重置、快速设置自定义和断网保护快捷项。补 JSON 文件／剪贴板导入、匿名和完整导出，提示敏感字段。按已实现能力增加服务模式、局域网分享和链式代理快捷项 |
-| 23 | [通知与系统操作](https://github.com/hiddify/hiddify-app/blob/v6.2.1/android/app/src/main/AndroidManifest.xml) | **部分，系统入口待验证**。现有[可选通知](../entry/src/main/ets/notifications/TunnelNotice.ets)展示累计流量并可打开应用。补动态速率、通知断开、系统快捷开关、长按图标连接／断开／切换，保留防误断约束 |
-| 24 | [受保护配置与分享](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/common/qr_code_dialog.dart) | **部分**。已有独立口令解锁。补 Encodify 编解码、加密订阅链接、本应用配置公钥展示、按授权分享原密文、整份或字段加密及限制接收范围。仅绑定官方应用密钥的配置需服务商为本客户端另行签发 |
+| 20 | [WARP 和 Psiphon](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/chain_options_page.dart) | [前置和落地参数](../entry/src/main/ets/settings/ProviderOptions.ets)分开保存。WARP 许可、内置端点查找、自定义端点、MTU、噪声、MASQUE、AmneziaWG，Psiphon 地区、协议、配对、OSL、保持服务器、失败后深度搜索。只在用户授权的链路启用，未连接公网服务商 |
+| 21 | [本地代理和局域网共享](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/inbound_options_page.dart) | [纯代理](../entry/src/main/ets/vpn/LocalProxy.ets)、VPN 共用本机端口、HTTP / SOCKS 混合监听、独立共享端口、密码、来源白名单和二维码。纯代理由应用进程持有。没有另开 Clash 控制端口 |
+| 22 | [设置迁移](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/settings_page.dart)和[快速设置](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/core/router/bottom_sheets/widgets/quick_settings_modal.dart) | [JSON 文件和剪贴板](../entry/src/main/ets/settings/SettingsExchange.ets)导入、匿名及完整网络设置导出。快捷项增加服务模式、局域网共享、前置和落地。订阅、规则文件及系统授权不随设置迁移 |
+| 23 | [通知与系统操作](https://github.com/hiddify/hiddify-app/blob/v6.2.1/android/app/src/main/AndroidManifest.xml) | [速率、累计流量和断开操作](../entry/src/main/ets/notifications/TunnelNotice.ets)，长按图标连接、断开或切换。系统开关使用[鸿蒙桌面服务卡片](../entry/src/main/ets/switchform/SwitchCard.ets)，没有添加控制中心磁贴。长按防误断仍生效 |
+| 24 | [受保护配置与分享](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/common/qr_code_dialog.dart) | [核心](../native/go/profile_protection.go)处理七种 Encodify 编码、加密链接、整份或敏感字段加密、接收者和解密权限。公钥在通用设置中生成，私钥留在 HUKS。已保护的配置只分享原密文。官方专属密钥仍需服务商重新签发 |
 
 ## P3　扩展能力与平台适配
 
@@ -66,7 +66,7 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 | 27 | [订阅卡片与免费目录](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/profile) | **部分**。补距上次更新时长、流量用尽／不限量和到期状态、Serverless 与兼容性升级提示。免费目录目前隐藏要求额外功能的条目，缺按应用地区与备用源获取、确认后应用所需选项及 12 小时周期 |
 | 28 | [首次引导](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/intro/widget/intro_page.dart)和[通用设置](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/general_page.dart) | **部分**。已有浅色、深色、跟随系统和触感反馈。补语言、地区、纯黑主题、跟随系统减少动画、后台运行指引和核心内存限制 |
 | 29 | [关于和更新](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/about/widget/about_page.dart) | **部分**。已有核心版本。补反馈、源码、社区、条款、隐私、版本检查及测试版渠道。自行签名场景先提供版本提示和更新说明 |
-| 30 | [桌面卡片与外部控制](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/platforms.md#android) | **缺失，平台待验证**。多尺寸卡片、自定义按钮、切换配置、外部控制开关。现有订阅链接唤起只用于导入 |
+| 30 | [桌面卡片与外部控制](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/platforms.md#android) | **部分**。已有切换连接的桌面卡片，支持 1×2 和 2×2。待补自定义按钮、切换配置和授权的外部控制开关。订阅链接只用于预览和导入 |
 | 31 | [FilterNet](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/filternet.md) | **缺失**。断开时按需生成、保存及分享完整网络报告。日常连通性和泄漏检查见 08 |
 
 ## 已实现的主流程
@@ -92,5 +92,5 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 | 自动选择与分流 | [轮询、一致性哈希、会话保持](proxy.md#首个节点和负载均衡实测)和[首页显示](proxy.md#首页节点显示复测)有真机记录，均衡可同时存在多个出口。[Fake DNS 与内置库更新](proxy.md#fake-dns-与内置规则更新实测)已测，后台回调由调试命令触发，未等自然多日周期 |
 | 网络与链路 | [真机切网、锁屏 10 分 21 秒](proxy.md#节点与待机实测)及[固定两跳](proxy.md#分应用两跳与带宽)通过。未覆盖过夜待机、每种协议的公网连通、每个应用的出口或 WARP / Psiphon 真实服务 |
 | 应用清单 | 目标机普通调试签名下沿用安装脚本同步、手动导入和离线匹配，目录是快照。包名存在于目录不能证明当前连接的来源 |
-| 配置边界 | [长期筛选](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/profiles.md)零匹配时，官方允许全部运行，鸿蒙保留上次可用配置并提示。嵌套下载、读取任意本机文件和服务商覆盖用户限制不默认开放。仍受保护的配置禁用原文编辑和分享 |
+| 配置边界 | [长期筛选](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/profiles.md)零匹配时，官方允许全部运行，鸿蒙保留上次可用配置并提示。嵌套下载、读取任意本机文件和服务商覆盖用户限制不默认开放。受保护的配置禁用原文编辑和明文分享，保留原密文分享入口 |
 | 不计入手机缺口 | 桌面托盘、全局热键、路由器模式、桌面专用受信 Wi‑Fi、Apple 开关及电视接收端。官方[默认隐藏的服务商按钮](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/core/model/constants.dart#L73)也未列入。在线分析和第三方崩溃上报留作独立隐私决策 |

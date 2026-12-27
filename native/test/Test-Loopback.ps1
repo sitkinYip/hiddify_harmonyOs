@@ -49,7 +49,9 @@ Copy-Item -LiteralPath "$native\profile_fetch.go","$PSScriptRoot\profile_fetch_w
 $files += "$dest\profile_fetch.go", "$dest\profile_fetch_windows.go"
 Copy-Item -LiteralPath "$PSScriptRoot\profile_graph_windows.go" -Destination $dest -Force
 $files += "$dest\profile_graph_windows.go"
-foreach ($name in 'profile_graph.go','vpn_login.go','editor.go') {
+Copy-Item -LiteralPath "$PSScriptRoot\mixed_windows.go" -Destination $dest -Force
+$files += "$dest\mixed_windows.go"
+foreach ($name in 'profile_graph.go','vpn_login.go','editor.go','profile_protection.go') {
     Copy-Item -LiteralPath "$native\$name" -Destination $dest -Force
     $files += "$dest\$name"
 }
@@ -63,7 +65,7 @@ try {
     Copy-Item -LiteralPath "$native\identity.go","$PSScriptRoot\identity_windows_test.go" -Destination $dest -Force
     go test -mod=readonly -trimpath -buildvcs=false -count=1 -v "$dest\identity.go" "$dest\identity_windows_test.go"
     if ($LASTEXITCODE) { throw 'Installation identity tests failed.' }
-    $tags = ((Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }) -split '=')[1].Trim() + ',with_openvpn,with_sstp'
+    $tags = ((Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }) -split '=')[1].Trim() + ',with_openvpn,with_sstp,with_masque'
     $overlay = & "$root\tools\Core-Overlay.ps1" -Core $core -OutDir $dest
     go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags -o "$dest\loopback.exe" @files
     if ($LASTEXITCODE) { throw 'Host test build failed.' }

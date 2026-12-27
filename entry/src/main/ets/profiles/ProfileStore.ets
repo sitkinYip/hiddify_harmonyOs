@@ -4,6 +4,7 @@ import { relationalStore } from '@kit.ArkData';
 import core from 'libhiddify.so';
 import { AppSettings, chainProvider, databaseName, effectiveSettings, loadSettings, RuleSet } from '../settings/SettingsStore';
 import { ensureRules } from '../settings/RuleFiles';
+import { providerRuntime, ProviderRuntime } from '../settings/ProviderOptions';
 import { ruleVersions, RuleVersions } from '../settings/BuiltinRules';
 import { checkSize, mayBeHttpProxy, profileSource, protectedContent, readSubscription, Subscription,
   unwrapImport, Usage } from './Subscription';
@@ -13,6 +14,7 @@ import { NodeOmissions, nodeOmissions, parseFailure, profileFailure } from './Pr
 import { chosenMember, DEFAULT_KEEP, KeepKinds, keepMatches, KeepRuntime, KeepTop, keepOverride, keepSettings } from './KeepTop';
 import { nodeRegion } from '../components/NodeRegion';
 import { acceptedHints, applyProfileHints, ProfileHints, ProfileRuntime } from './ProfileOverrides';
+import { NEED_PASSWORD, WRONG_PASSWORD, protectCommand, receiveShare, SharedText } from './ProfileProtection';
 
 export const AUTO_NODE = '#hdy-auto#';
 
@@ -261,6 +263,7 @@ interface ParsedNodes extends KeepKinds {
 }
 
 interface RuntimeOptions extends AppSettings {
+  provider?: ProviderRuntime;
   chainKeepTop?: KeepRuntime;
   keepTop?: KeepRuntime;
   cnRevision?: string;
@@ -281,6 +284,10 @@ function runtimeOptions(config: AppSettings, refs: RuleVersions): RuntimeOptions
     return { enabled: rule.enabled, outbound: rule.outbound, file: rule.file };
   }) ?? [];
   prepareChain(options);
+  if (options.providerHops) {
+    options.provider = providerRuntime(options.providerHops, options.chainStatus ?? 'off', options.chainMode ?? 'profile');
+    options.providerHops = undefined;
+  }
   return options;
 }
 
@@ -379,9 +386,6 @@ function summary(row: relationalStore.ResultSet): VpnProfile {
   }
 }
 
-const NEED_PASSWORD = '请使用服务商提供的解锁密码';
-const WRONG_PASSWORD = '解锁失败，请检查密码和应用密钥是否匹配';
-
 async function reveal(content: string, password: string): Promise<string> {
   if (!password) {
     throw new Error(NEED_PASSWORD);
@@ -403,9 +407,17 @@ async function reveal(content: string, password: string): Promise<string> {
   return plain;
 }
 
-async function readNodes(sub: Subscription, filter?: ProfileFilter, password?: string): Promise<ParsedNodes> {
-  if (password) {
-    sub.content = await reveal(sub.content, password);
+async function readNodes(sub: Subscription, filter?: ProfileFilter, password?: string,
+  context?: common.Context): Promise<ParsedNodes> {
+  if (sub.source && context) {
+    const result = await receiveShare(context, sub.content, password);
+    if (result.kind === 'link') {
+      throw new Error('订阅返回了另一个加密链接，请向服务商确认');
+    }
+    if (result.text) {
+      checkSize(result.text);
+      sub.content = result.text;
+    }
   }
   try {
     return await parseSummary(nativeBody(sub.content, filter), !!filter);
@@ -532,6 +544,11 @@ export class ProfileStore {
   async nativeSettings(profile: SessionProfile, settings: AppSettings): Promise<string> {
     const config = effectiveSettings(settings);
     if (profile.hints) {
+      // A subscription can never claim credentials saved for a manually
+      // configured service, even if its requested provider happens to match.
+      if (config.chainStatus === 'off' && profile.hints.enabled.includes('chain')) {
+        config.providerHops = undefined;
+      }
       applyProfileHints(config as ProfileRuntime, profile.hints);
     }
     await ensureRules(this.context, config);
@@ -680,7 +697,8 @@ export class ProfileStore {
       }
       const payload = JSON.stringify(options, PROBE_FIELDS) + JSON.stringify(config.rules) +
         JSON.stringify(options.ruleSets) + JSON.stringify(options.ruleOrder) + JSON.stringify(options.libraryRevisions ?? {}) +
-        JSON.stringify(options.ruleChoices) + String(config.systemDirect) + '#' + revision;
+        JSON.stringify(options.ruleChoices) + (options.provider ? JSON.stringify(options.provider) : '') +
+        String(config.systemDirect) + '#' + revision;
       return await core.digest(payload);
     } catch {
       // If the route cannot be identified, do not read or write a cache.
@@ -816,6 +834,21 @@ export class ProfileStore {
     return { source: saved.source, content: saved.content };
   }
 
+  async sealedDetail(id: string, version: number): Promise<SharedText> {
+    const saved = await this.stored(id);
+    if (!saved.profile.protectedConfig || saved.profile.updatedAt !== version) {
+      throw new Error('配置已变更，请重新打开');
+    }
+    const link = protectedContent(saved.source);
+    const result = await protectCommand('profileSeal', link ? saved.source : saved.content);
+    if (link) {
+      // The server response may be completely plain. Only the original
+      // encrypted link is eligible to leave this storage boundary.
+      return { kind: 'link', text: result.text };
+    }
+    return result;
+  }
+
   async filterOptions(id: string): Promise<FilterOptions> {
     const saved = await this.stored(id);
     if (saved.profile.protectedConfig) {
@@ -828,13 +861,15 @@ export class ProfileStore {
   }
 
   async findSource(input: string): Promise<string> {
-    const source = profileSource(input);
+    const sealed = protectedContent(input);
+    const source = sealed ? input.trim() : profileSource(input);
     const store = await this.database();
     try {
       // Stable among same-source copies. Activating a copy must not retarget a later import.
-      const where = source ? 'source=?' : "source='' AND body=?";
+      const where = sealed ? "(source=? OR (source='' AND body=?))" :
+        (source ? 'source=?' : "source='' AND body=?");
       const rows = await store.queryByStep('SELECT id FROM profiles WHERE ' + where + ' ORDER BY rowid LIMIT 1',
-        [source || unwrapImport(input)]);
+        sealed ? [source, source] : [source || unwrapImport(input)]);
       try {
         return rows.goToNextRow() ? rows.getString(0) : '';
       } finally {
@@ -954,8 +989,18 @@ export class ProfileStore {
     const body = content.trim();
     const next = filter ? normalizedFilter(filter) : profile.filter;
     const filterChanged = JSON.stringify(next) !== JSON.stringify(profile.filter);
-    if (profile.protectedConfig && (body || filterChanged)) {
+    const editFields = !!profile.protectedConfig && !!body && !protectedContent(saved.source) &&
+      saved.content.trimStart().startsWith('{') && body.startsWith('{') &&
+      protectedContent(saved.content) && protectedContent(body);
+    if (profile.protectedConfig && ((body && !editFields) || filterChanged)) {
       throw new Error('受保护的配置无法修改内容');
+    }
+    if (editFields && body !== saved.content) {
+      checkSize(body);
+      const sealed = await protectCommand('profileSeal', body);
+      if (sealed.kind !== 'fields') {
+        throw new Error('请保留受保护的字段');
+      }
     }
     const changes: relationalStore.ValuesBucket = { label: label };
     if (profile.hints && enabledHints && JSON.stringify(enabledHints) !== JSON.stringify(profile.hints.enabled)) {
@@ -965,7 +1010,7 @@ export class ProfileStore {
       profile.hints.enabled = enabledHints.slice();
       changes['updated'] = Math.max(Date.now(), profile.updatedAt + 1);
     }
-    if (!profile.protectedConfig && (body !== saved.content || filterChanged)) {
+    if ((!profile.protectedConfig || editFields) && (body !== saved.content || filterChanged)) {
       checkSize(body);
       if (!body || body.includes('\0') || (profileSource(body) && !mayBeHttpProxy(body))) {
         throw new Error('请填写配置内容，不能填写订阅链接');
@@ -995,7 +1040,7 @@ export class ProfileStore {
   async unlock(id: string, password: string, version: number): Promise<void> {
     const saved = await this.stored(id);
     const profile = saved.profile;
-    if (!profile.protectedConfig || profile.updatedAt !== version) {
+    if (!profile.protectedConfig || profile.updatedAt !== version || protectedContent(saved.source)) {
       throw new Error('配置已变更，请重新打开');
     }
     const plain = await reveal(saved.content, password);
@@ -1012,7 +1057,11 @@ export class ProfileStore {
 
   async importProfile(input: string, name: string, userAgent: string = '', copy: boolean = false,
     auth?: ProfileAuth, password?: string, subscriptionLink: boolean = false): Promise<VpnProfile> {
-    const source = profileSource(input);
+    checkSize(input);
+    const decoded = await receiveShare(this.context, unwrapImport(input), password);
+    const value = decoded.text ?? input;
+    const encryptedLink = decoded.kind === 'link';
+    const source = encryptedLink ? value : profileSource(value);
     if (subscriptionLink && !source && mayBeHttpProxy(input)) {
       throw new Error('请检查订阅链接');
     }
@@ -1021,10 +1070,10 @@ export class ProfileStore {
     const authorization = auth ? authHeader(source, auth) : saved?.authorization ?? '';
     // Never let a failed refresh or an explicitly wrapped subscription turn
     // the saved subscription URL into a different, local profile.
-    const sub = await readSubscription(input, userAgent, authorization, this.context,
-      !saved && !subscriptionLink && !password && /^https?:\/\//i.test(input.trim()));
+    const sub = await readSubscription(value, userAgent, authorization, this.context,
+      !saved && !subscriptionLink && !password && /^https?:\/\//i.test(input.trim()), encryptedLink);
     const filter = saved?.profile.filter;
-    const parsed = await readNodes(sub, filter, password);
+    const parsed = await readNodes(sub, filter, password, this.context);
     let label = name.trim().slice(0, 100);
     if (copy && !label) {
       const original = await this.findSource(input);
@@ -1042,9 +1091,10 @@ export class ProfileStore {
     let sub: Subscription;
     let parsed: ParsedNodes;
     try {
-      sub = await readSubscription(saved.source, userAgent, authorization, this.context);
+      sub = await readSubscription(saved.source, userAgent, authorization, this.context, false,
+        protectedContent(saved.source));
       const filter = saved.profile.filter;
-      parsed = await readNodes(sub, filter, password);
+      parsed = await readNodes(sub, filter, password, this.context);
     } catch (error) {
       // Only sanitized application errors from download/parse go into the
       // status. Preserve both the last successful payload and its revision.
@@ -1079,7 +1129,8 @@ export class ProfileStore {
       lastAttempt: sub.source ? now : 0, failedSince: 0, lastFailure: '', hasAuth: authorization.length > 0,
       keepHeader: sub.keepHeader, keepTop: previous?.keepTop ? keepOverride(previous.keepTop, sub.keepHeader) : undefined,
       upload: sub.usage.upload, download: sub.usage.download, total: sub.usage.total, expire: sub.usage.expire,
-      filter: previous?.filter, protectedConfig: protectedContent(sub.content), contentChanged: saved?.content !== sub.content
+      filter: previous?.filter, protectedConfig: protectedContent(sub.content) || protectedContent(sub.source),
+      contentChanged: saved?.content !== sub.content
     };
     const usage = storedUsage(profile, authorization, retainLogins(profile, parsed, saved));
     if (saved) {

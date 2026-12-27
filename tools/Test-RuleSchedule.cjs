@@ -307,10 +307,10 @@ async function pageLifecycle() {
   });
   const t = fixture();
   const { Page } = compile(file,
-    'const HdyCoreState = { Ready: 1 }; export class Page {\n' + methods.join('\n') + '\n}')({}, t.clock);
+    'const desktopSession = { unbind() {} }; const HdyCoreState = { Ready: 1 }; export class Page {\n' + methods.join('\n') + '\n}')({}, t.clock);
   const page = Object.assign(new Page(), {
     active: true, visible: true, coreStatus: 0, config: t.config, ruleSchedule: t.scheduler,
-    incoming() {}, scheduleUpdates() {}, inputContext: () => t.context,
+    handleSystemAction() {}, incoming() {}, scheduleUpdates() {}, inputContext: () => t.context,
     controller: { detach() {} }, clearDraft() {}
   });
   page.pageVisibility();

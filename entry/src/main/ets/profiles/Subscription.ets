@@ -267,7 +267,20 @@ function httpFailure(status: number, headers: Object): Download {
     proxyCandidate: status >= 400 && status < 500 && ![401, 403, 404, 410, 429].includes(status) };
 }
 
-async function download(source: string, options: http.HttpRequestOptions, headers: Record<string, string>): Promise<Download> {
+async function download(source: string, options: http.HttpRequestOptions, headers: Record<string, string>,
+  encrypted: boolean): Promise<Download> {
+  if (encrypted) {
+    // The URL is opened only inside the Go fetcher. Never fall back to
+    // NetworkKit or redirects when the provider has hidden the destination.
+    const response = await alternate(source, headers);
+    if (!response || response.problem) {
+      return connectionFailure(response?.problem ?? 8);
+    }
+    if (response.status < 200 || response.status >= 300) {
+      return httpFailure(response.status, response.header);
+    }
+    return { result: response.body, header: response.header };
+  }
   let transport = 0;
   for (let attempt = 0; attempt < 2; ++attempt) {
     if (attempt > 0) {
@@ -337,13 +350,14 @@ async function download(source: string, options: http.HttpRequestOptions, header
 }
 
 export async function readSubscription(input: string, userAgent: string = '',
-  authorization: string = '', context?: common.Context, allowProxy: boolean = false): Promise<Subscription> {
+  authorization: string = '', context?: common.Context, allowProxy: boolean = false,
+  encrypted: boolean = false): Promise<Subscription> {
   const text = unwrapImport(input);
   if (!text || text.includes('\0')) {
     throw new Error('请填写订阅链接或节点配置');
   }
   checkSize(text);
-  const source = profileSource(text);
+  const source = encrypted ? text : profileSource(text);
   if (!source) {
     if (authorization) {
       throw new Error('本地配置不支持订阅认证');
@@ -354,7 +368,7 @@ export async function readSubscription(input: string, userAgent: string = '',
       hints: parseProfileHints(inline), downloadNotice: mayBeHttpProxy(text) ? '已识别为 HTTP 代理' : undefined };
   }
   const fragment = text.length > source.length ? profileTitle(text.substring(source.length + 1)) : '';
-  const host = source.split('/')[2].split('?')[0];
+  const host = encrypted ? '加密订阅' : source.split('/')[2].split('?')[0];
   if (userAgent.length > 512 || /[^\x20-\x7e]/.test(userAgent)) {
     throw new Error('订阅 User-Agent 格式不正确');
   }
@@ -381,7 +395,7 @@ export async function readSubscription(input: string, userAgent: string = '',
     expectDataType: http.HttpDataType.STRING
   };
   const possible = allowProxy && !authorization && mayBeHttpProxy(text);
-  const response = await download(source, options, headers);
+  const response = await download(source, options, headers, encrypted);
   if (possible && (response.proxyCandidate || (!response.problem && typeof response.result === 'string' &&
     !response.result.trim()))) {
     return { source: '', title: fragment, content: text, usage: readUsage(''),

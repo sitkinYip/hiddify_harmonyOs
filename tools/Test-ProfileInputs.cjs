@@ -162,6 +162,11 @@ async function run() {
   assert.equal(normalize(source), source);
   assert.equal(normalize('hiddify://import/' + source + '#A'), source + '#A');
   assert.equal(normalize('hiddify://install-config/' + encoded), source);
+  for (const prefix of ['henc://','hiddify-enc:','gz://','zstd://']) {
+    const value = prefix + 'Fixture-Data';
+    assert.equal(normalize('hiddify://import/' + value + '#Label'), value);
+    assert.equal(normalize('hiddify://import?url=' + encodeURIComponent(value)), value);
+  }
   assert.equal(normalize('hiddify://import?url=' + encoded + '#A'), source + '#A');
   assert.equal(normalize('hiddify://import/ss://example.invalid:80#A'), 'ss://example.invalid:80#A');
   for (const invalid of ['clash://install-config', 'hiddify://import/ftp://bad', 'file:///sandbox',

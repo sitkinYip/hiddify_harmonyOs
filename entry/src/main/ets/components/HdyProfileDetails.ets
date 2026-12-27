@@ -61,6 +61,9 @@ export struct HdyProfileDetails {
   @State private loading: boolean = true;
   @State private failed: boolean = false;
   @State private restricted: boolean = false;
+  @State private ciphertext: string = '';
+  @State private encryptedFields: boolean = false;
+  @State private canUnlock: boolean = false;
   @State private saving: boolean = false;
   @State private label: string = '';
   @State private source: string = '';
@@ -132,7 +135,26 @@ export struct HdyProfileDetails {
     this.loading = true;
     try {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const detail = await new ProfileStore(ctx).detail(this.profile.id);
+      const store = new ProfileStore(ctx);
+      const detail = await store.detail(this.profile.id);
+      if (this.profile.protectedConfig || !detail.content) {
+        try {
+          const sealed = await store.sealedDetail(this.profile.id, this.profile.updatedAt);
+          if (!this.active) {
+            return;
+          }
+          this.ciphertext = sealed.text ?? '';
+          this.canUnlock = !!sealed.unlockable;
+          this.encryptedFields = sealed.kind === 'fields';
+          if (this.encryptedFields) {
+            detail.content = this.ciphertext;
+          }
+        } catch {
+          // An older installation may have a password-authorized profile
+          // without its original app key. Never expose its body here.
+          this.canUnlock = true;
+        }
+      }
       if (this.active) {
         this.restricted = !!this.profile.protectedConfig || !detail.content;
         this.rules = this.restricted ? emptyFilter() : normalizedFilter(this.profile.filter) ?? emptyFilter();
@@ -147,7 +169,7 @@ export struct HdyProfileDetails {
             this.shareName = this.shareTag;
             this.page = DetailPage.NodeShare;
           }
-        } else if (this.shareFirst && !this.restricted) {
+        } else if (this.shareFirst && (!this.restricted || this.ciphertext)) {
           this.page = DetailPage.Share;
         } else if (!this.restricted && detail.content.length <= 1024 * 1024 &&
           needsConversion(detail.content, this.document)) {
@@ -822,8 +844,18 @@ export struct HdyProfileDetails {
       Column({ space: 8 }) {
         this.metadata()
         if (this.restricted) {
-          Text('受保护的配置无法筛选、查看原文或分享。').fontColor($r('app.color.ui_secondary')).fontSize(14)
-          if (this.profile.protectedConfig) {
+          if (this.ciphertext) {
+            HdySetting({ icon: $r('sys.symbol.lock'), label: '分享原始密文',
+              onOpen: (): void => this.move(DetailPage.Share) }).id('hdy-detail-share-sealed')
+          }
+          if (this.encryptedFields) {
+            HdySetting({ icon: $r('sys.symbol.doc_text'), label: '编辑未加密字段',
+              onOpen: (): void => {
+                this.draft = this.content;
+                this.move(DetailPage.Raw);
+              } }).id('hdy-detail-raw-fields')
+          }
+          if (this.profile.protectedConfig && this.canUnlock) {
             this.unlock()
           }
         } else {
@@ -1117,6 +1149,8 @@ export struct HdyProfileDetails {
           HdyProfileShare({ name: this.shareName, source: '', content: this.shareBody, nodeOnly: true })
         } else if (this.page === DetailPage.Clean) {
           this.cleanPage()
+        } else if (this.page === DetailPage.Share && this.restricted && this.ciphertext) {
+          HdyProfileShare({ name: this.label, source: '', content: this.ciphertext, sealedOnly: true })
         } else if (this.page === DetailPage.Share && !this.restricted) {
           HdyProfileShare({ name: this.label, source: this.source, content: this.content })
         } else if (this.page === DetailPage.Filter) {

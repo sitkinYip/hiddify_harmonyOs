@@ -59,7 +59,7 @@ func (s settings) clientStrategy(server string) option.DomainStrategy {
 }
 
 func (s settings) useFakeDNS() bool {
-	return s.FakeDNS && s.Final == "proxy"
+	return s.ServiceMode != "proxy" && s.FakeDNS && s.Final == "proxy"
 }
 
 // Existing domain decisions and the two diagnostic hosts precede FakeIP.

@@ -245,8 +245,14 @@ template <Operation op> napi_value Queue(napi_env env, napi_callback_info info)
         }
     } else if constexpr (op == Operation::START || op == Operation::CONNECT || op == Operation::CONNECT_OPTIONS) {
         int32_t fd = -1;
-        if (count < 1 || napi_get_value_int32(env, args[0], &fd) != napi_ok || fd < 0 ||
-            (job->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
+        if (count < 1 || napi_get_value_int32(env, args[0], &fd) != napi_ok) {
+            napi_throw_type_error(env, nullptr, "Invalid VPN descriptor");
+            return nullptr;
+        }
+        // The core accepts this sentinel only when serviceMode == proxy.
+        if (op == Operation::CONNECT_OPTIONS && fd == -2) {
+            job->fd = fd;
+        } else if (fd < 0 || (job->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)) < 0) {
             napi_throw_type_error(env, nullptr, "Invalid VPN descriptor");
             return nullptr;
         }

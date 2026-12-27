@@ -3,8 +3,11 @@ import { process, util } from '@kit.ArkTS';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { TunnelNotice } from '../notifications/TunnelNotice';
 import { HttpsProbe, TunnelStats } from './HttpsProbe';
 import { NodeClient } from './NodeCommands';
+import { LocalProxy } from './LocalProxy';
+import { onProxyExit } from './VpnChannel';
 import { holdOwner, releaseOwner } from './VpnOwner';
 import { COMMAND, Signal, STATUS, listen, notify, unlisten, validVpnId, vpnWant } from './VpnChannel';
 
@@ -37,6 +40,17 @@ function observeAuthorization(receive: (granted: boolean) => void): void {
 }
 
 export class VpnController {
+  proxyMode?: () => boolean;
+  onTraffic?: (up: number, down: number) => void;
+  private readonly notice: TunnelNotice = new TunnelNotice();
+  private notifyEnabled: boolean = false;
+  private noticeHold: boolean = false;
+  private notifiedSession: string = '';
+  private releasing: Promise<void> = Promise.resolve();
+  private context?: common.UIAbilityContext;
+  private local?: LocalProxy;
+  onProviderOffer?: (token: string) => void;
+  private providerOffer: string = '';
   onVpnLogin?: (raw: string, session: string) => void;
   private loginSession: string = '';
   private loginRetry: string = '';
@@ -82,6 +96,7 @@ export class VpnController {
   }
 
   async attach(context: common.UIAbilityContext): Promise<void> {
+    this.context = context;
     this.bundle = context.applicationInfo.name;
     this.filesDir = context.filesDir;
     if (this.subscriber) {
@@ -109,6 +124,12 @@ export class VpnController {
   }
 
   detach(): void {
+    if (this.local) {
+      onProxyExit();
+      this.local.close();
+      this.local = undefined;
+    }
+    this.context = undefined;
     this.cancelLoginRetry();
     this.restartSession = '';
     this.generation++;
@@ -131,6 +152,10 @@ export class VpnController {
     }
     if (!this.subscriber) {
       this.change(VpnState.Failed, '连接服务尚未就绪，请稍后重试');
+      return;
+    }
+    if (this.context && this.proxyMode?.()) {
+      this.startLocal(this.context);
       return;
     }
     if (!canIUse('SystemCapability.Communication.NetManager.Vpn')) {
@@ -162,6 +187,80 @@ export class VpnController {
         this.clearSession();
         this.change(VpnState.Failed, code === 201 ? '未获得 VPN 授权' : `VPN 扩展启动失败（${code ?? 0}）`);
       }
+    }
+  }
+
+  private startLocal(context: common.UIAbilityContext): void {
+    this.cancelLoginRetry();
+    const session = util.generateRandomUUID();
+    this.session = session;
+    const local = new LocalProxy(context, session);
+    this.local = local;
+    local.onRules = (): void => {
+      if (this.local === local) {
+        this.reload();
+      }
+    };
+    local.onFailure = (detail: string): void => {
+      if (this.local === local) {
+        this.requestStop(detail);
+      }
+    };
+    local.onProgress = (stage: string): void => {
+      if (this.local === local && this.state !== VpnState.Stopping) {
+        this.providerProgress(stage);
+      }
+    };
+    local.onLogin = (raw: string): void => {
+      if (this.local === local && this.state === VpnState.Connected) {
+        this.loginSession = session;
+        this.onVpnLogin?.(raw, session);
+      }
+    };
+    local.onStats = (up: number, down: number): void => {
+      if (this.local === local) {
+        this.onTraffic?.(up, down);
+      }
+      if (this.local === local && this.foreground) {
+        this.onStats?.(up, down);
+      }
+    };
+    onProxyExit((): void => { this.disconnect(); });
+    this.change(VpnState.Starting);
+    this.applyLocal(local, true);
+  }
+
+  private async applyLocal(local: LocalProxy, replace: boolean): Promise<void> {
+    this.providerOffer = '';
+    this.providerPending = false;
+    clearTimeout(this.deadline);
+    this.deadline = setTimeout(() => this.requestStop('本地代理启动超时，请重试'), 30000);
+    const key = await local.open(replace);
+    if (this.local !== local || this.state === VpnState.Stopping) {
+      return;
+    }
+    clearTimeout(this.deadline);
+    this.routeKey = key;
+    this.providerOffer = '';
+    this.change(VpnState.Connected);
+    this.flushChanges();
+  }
+
+  private async stopLocal(local: LocalProxy, reason: string): Promise<void> {
+    onProxyExit();
+    this.change(VpnState.Stopping);
+    clearTimeout(this.deadline);
+    const stopped = await local.close();
+    if (this.local !== local) {
+      return;
+    }
+    this.local = undefined;
+    const resume = stopped && !reason && this.restartSession === this.session;
+    this.restartSession = '';
+    this.clearSession(false);
+    this.change(stopped && !reason ? VpnState.Idle : VpnState.Failed, stopped ? reason : '本地代理未正常关闭，请重试');
+    if (resume && this.state === VpnState.Idle) {
+      await this.connect();
     }
   }
 
@@ -247,12 +346,18 @@ export class VpnController {
     if (!this.connectedSession()) {
       return;
     }
-    this.startReload();
-    this.waitingReload = true;
-    notify(this.bundle, COMMAND, this.session, Signal.Reload, replace ? 'replace' : 'policy');
+    if (this.local) {
+      this.change(VpnState.Reloading);
+      this.applyLocal(this.local, replace);
+    } else {
+      this.startReload();
+      this.waitingReload = true;
+      notify(this.bundle, COMMAND, this.session, Signal.Reload, replace ? 'replace' : 'policy');
+    }
   }
 
   private startReload(): void {
+    this.providerOffer = '';
     this.nodes.close();
     this.cancelCheck();
     clearInterval(this.heartbeat);
@@ -272,12 +377,22 @@ export class VpnController {
 
   async nodeCommand(op: string, index: number = -1, detail: string = ''): Promise<string> {
     const session = this.state === VpnState.Connected ? this.session : '';
+    if (session && this.local) {
+      return this.local.command(op, index, detail);
+    }
     return this.nodes.request(this.bundle, session, op, index, detail);
   }
 
   diagnostics(raw: string): Promise<string> {
     const id = this.state === VpnState.Connected ? this.session : '';
+    if (id && this.local) {
+      return this.local.command('diagnostic', -1, raw);
+    }
     return this.nodes.request(this.bundle, id, 'diagnostic', -1, raw);
+  }
+
+  noticeMatches(session: string): boolean {
+    return !!session && session === this.session;
   }
 
   activeRoute(): string {
@@ -285,7 +400,7 @@ export class VpnController {
   }
 
   recheck(): void {
-    if (this.state === VpnState.Connected && this.foreground) {
+    if (!this.local && this.state === VpnState.Connected && this.foreground) {
       // A node switch may complete while the previous path is being probed.
       this.cancelCheck();
       this.scheduleCheck(0, 0);
@@ -297,7 +412,7 @@ export class VpnController {
       return;
     }
     this.foreground = visible;
-    if (!this.session) {
+    if (!this.session || this.local) {
       return;
     }
     notify(this.bundle, COMMAND, this.session, Signal.Visibility, visible ? 'visible' : 'hidden');
@@ -403,6 +518,7 @@ export class VpnController {
       } else if (phase === Signal.Starting) {
         this.providerProgress(message.parameters?.['detail'] as string);
       } else if (ready) {
+        this.providerOffer = '';
         this.checkingStart = true;
         this.armStartTimeout(phase === Signal.AutoReady);
         const detail = message.parameters?.['detail'] as string;
@@ -411,6 +527,10 @@ export class VpnController {
         this.routeKey = parts.length >= 2 && /^[A-Za-z0-9+/]{43}=$/.test(parts[1]) ? parts[1] : '';
         this.guard = parts[2] === 'guard';
         this.systemDns = parts[3] === 'local';
+        this.notifyEnabled = parts[4] === 'notify';
+        // The VPN already owns both routes. Ask for the continuous task
+        // before DNS/HTTPS checks so a card launch can complete in background.
+        this.updateNotice(id, parts[5] === 'hold');
         if (this.providerPending) {
           this.change(VpnState.Starting, '正在验证隧道');
         }
@@ -419,7 +539,37 @@ export class VpnController {
     }
   }
 
+  awaitingProvider(token: string): boolean {
+    return !!this.session && !!token && this.providerOffer === token && !this.checkingStart &&
+      (this.state === VpnState.Starting || this.state === VpnState.Reloading);
+  }
+
+  answerProvider(token: string, choice: string): void {
+    if (this.awaitingProvider(token) && ['any', 'deep', 'cancel'].includes(choice)) {
+      this.providerOffer = 'answered:' + token;
+      if (choice !== 'cancel') {
+        clearTimeout(this.deadline);
+        this.deadline = setTimeout(() => this.requestStop('连接链式代理服务超时，请重试'), 200000);
+      }
+      if (this.local) {
+        this.local.answerProvider(token, choice);
+      } else {
+        notify(this.bundle, COMMAND, this.session, Signal.ProviderChoice, token + ':' + choice);
+      }
+    }
+  }
+
   private providerProgress(stage: string): void {
+    if (typeof stage === 'string' && stage.startsWith('offer:') && validVpnId(stage.slice(6))) {
+      const token = stage.slice(6);
+      if (this.foreground && !this.providerOffer) {
+        this.providerOffer = token;
+        this.change(this.state, '未找到可用的链式代理服务器');
+        this.onProviderOffer?.(token);
+      }
+      return;
+    }
+    this.providerOffer = '';
     let message: string;
     switch (stage) {
       case 'registering': message = '正在注册 WARP'; break;
@@ -526,7 +676,13 @@ export class VpnController {
       if (Number.isFinite(next.up) && Number.isFinite(next.down) && Number.isFinite(next.answered) &&
         next.up >= 0 && next.down >= 0 && next.answered >= 0) {
         this.stats = next;
-        this.onStats?.(next.up, next.down);
+        this.onTraffic?.(next.up, next.down);
+        if (this.notifiedSession === this.session) {
+          this.notice.sample(next.up, next.down);
+        }
+        if (this.foreground) {
+          this.onStats?.(next.up, next.down);
+        }
       }
     } catch {
       // Ignore malformed samples without changing the connection state.
@@ -592,6 +748,10 @@ export class VpnController {
 
   private requestStop(reason: string): void {
     if (!this.session || this.state === VpnState.Stopping) {
+      return;
+    }
+    if (this.local) {
+      this.stopLocal(this.local, reason);
       return;
     }
     if (reason && this.guard) {
@@ -684,12 +844,49 @@ export class VpnController {
     }
   }
 
+  private async updateNotice(id: string, hold: boolean): Promise<void> {
+    if (!this.notifyEnabled) {
+      this.stopNotice();
+      return;
+    }
+    if (this.notifiedSession === id && this.noticeHold === hold) {
+      return;
+    }
+    this.stopNotice();
+    this.notifiedSession = id;
+    this.noticeHold = hold;
+    await this.releasing;
+    if (this.notifiedSession === id && this.session === id && this.context && this.noticeHold === hold) {
+      this.notice.enable(this.bundle, true, false, id, this.context, (): void => {
+        if (this.session === id && this.notifiedSession === id && !this.noticeHold &&
+          (this.state === VpnState.Connected || this.state === VpnState.Starting ||
+            this.state === VpnState.Reloading || this.state === VpnState.Unconfirmed)) {
+          hilog.info(0, 'Hiddify', 'Transfer stop requested');
+          this.disconnect();
+        }
+      }, hold);
+    }
+  }
+
+  private stopNotice(): void {
+    if (this.notifiedSession) {
+      this.notifiedSession = '';
+      this.releasing = this.notice.close();
+    }
+  }
+
   private change(state: VpnState, detail: string = ''): void {
     this.state = state;
+    if (state === VpnState.Blocked || state === VpnState.Failed || state === VpnState.Idle) {
+      this.stopNotice();
+    }
     this.onChange(state, detail);
   }
 
   private clearSession(release: boolean = true): void {
+    this.stopNotice();
+    this.notifyEnabled = false;
+    this.providerOffer = '';
     if (release && this.session) {
       releaseOwner(this.session);
     }

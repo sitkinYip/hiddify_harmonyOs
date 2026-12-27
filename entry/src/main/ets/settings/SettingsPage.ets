@@ -9,23 +9,31 @@ import { HdyKillSwitch, KILL_ROSE } from './KillSwitchEditor';
 import { HdyRuleSetsEditor } from './RuleSetsEditor';
 import { HdyRuleLibraryEditor } from './RuleLibraryEditor';
 import { HdyDnsEditor } from './DnsEditor';
+import { HdyConfigKey } from './HdyConfigKey';
 import { routeFamily, ROUTE_FAMILIES } from './SettingsStore';
 import { APP_MODES, APP_NAMES, EGRESS, EGRESS_NAMES, HdyChoice, HdySetting, RESOLVERS, RESOLVER_NAMES } from './SettingsWidgets';
 import { HdyRuleEditor } from './RuleEditor';
 import { HdyTuning } from './SettingsEditors';
 import { HdyAppsEditor } from './AppsEditor';
 import { HdyChainEditor } from './ChainEditor';
+import { HdyChainQuick } from './ChainQuick';
+import { HdySettingsTransfer } from './SettingsTransfer';
+import { HdyLanSharing, HdyServiceMode, HdyProxyEditor, HdyProxyDetails } from './ProxyEditor';
 import { HdyAutoEditor, HdyTlsEditor } from './NetworkEditors';
 import { VpnProfile } from '../profiles/ProfileStore';
 import { BUILTIN_FILES, regionLabel, ROUTE_NAMES, ROUTE_REGIONS, setRegionalDns } from './SettingsStore';
 import { uiMaterial } from '@kit.ArkUI';
 import { nodeMaterial } from '../components/Material';
 
-const QUICK_NAMES: string[] = ['IPv6 路由', '分应用路由', '绕过局域网', '默认出站', '远程 DNS', '路由规则'];
+const QUICK_NAMES: string[] = ['服务模式', '局域网共享', '落地代理', '前置代理',
+  'IPv6 路由', '分应用路由', '绕过局域网', '默认出站', '远程 DNS', '路由规则'];
 const THEME_MODES: string[] = ['system', 'light', 'dark'];
 const THEME_NAMES: string[] = ['跟随系统', '浅色模式', '深色模式'];
 
 export function parentSection(section: string, quick: boolean = false): string {
+  if (section === 'proxyLocal' || section === 'proxyLan') {
+    return quick ? '' : 'inbound';
+  }
   if (section === 'chainProfile' || section === 'chainNode') {
     return 'chain';
   }
@@ -59,6 +67,8 @@ export struct SettingsPage {
   @State private orderPreview: RouteItem[] = [];
   @State private groupFilter: string = '';
   private duplicateKey: string = '';
+  private quickDirection: string = '';
+  private quickMethod: string = '';
   @State private errorText: string = '';
   @State private pending: boolean = false;
   private selfBundle: string = '';
@@ -69,6 +79,10 @@ export struct SettingsPage {
   }
 
   private navigate(next: string): void {
+    if (next === '') {
+      this.quickDirection = '';
+      this.quickMethod = '';
+    }
     this.routeLink = '';
     this.errorText = '';
     this.getUIContext().animateTo({ duration: 205, curve: Curve.EaseOut }, (): void => {
@@ -78,6 +92,12 @@ export struct SettingsPage {
 
   private back(): void {
     this.navigate(parentSection(this.section, this.quick));
+  }
+
+  private openQuickChain(direction: string, method: string = ''): void {
+    this.quickDirection = direction;
+    this.quickMethod = method;
+    this.navigate('chain');
   }
 
   private publish(next: AppSettings, close: boolean = false, identity?: SubscriptionIdentity): void {
@@ -240,6 +260,8 @@ export struct SettingsPage {
   private titleText(): string {
     switch (this.section) {
       case 'general': return '通用';
+      case 'importSettings': return '导入设置';
+      case 'exportSettings': return '导出设置';
       case 'subscription': return '订阅';
       case 'chain': return '链式代理';
       case 'kill': return '断网保护';
@@ -259,6 +281,8 @@ export struct SettingsPage {
       case 'sets': return '自定义规则集';
       case 'library': return '内置规则库';
       case 'inbound': return '入站';
+      case 'proxyLocal':
+      case 'proxyLan': return '代理连接信息';
       case 'customize': return '自定义';
       case 'about': return '关于';
       default: return '设置';
@@ -320,7 +344,12 @@ export struct SettingsPage {
         .width(44)
         .backgroundColor(Color.Transparent)
         .accessibilityText('更多操作')
-        .bindMenu([{ value: '恢复默认设置', action: (): void => this.reset() }])
+        .id('hdy-settings-more')
+        .bindMenu([
+          { value: '导入设置', action: (): void => this.navigate('importSettings') },
+          { value: '导出设置', action: (): void => this.navigate('exportSettings') },
+          { value: '恢复默认设置', action: (): void => this.reset() }
+        ])
       }
       if (this.quick) {
         Button({ type: ButtonType.Circle }) {
@@ -740,6 +769,26 @@ export struct SettingsPage {
 
   @Builder
   quickRows() {
+    if (this.config.quickItems.includes('mode')) {
+      HdyServiceMode({ config: this.config, connected: this.connected, onCommit: (next: AppSettings): void => this.publish(next),
+        onOpen: (): void => this.navigate('proxyLocal') })
+    }
+    if (this.config.quickItems.includes('share')) {
+      HdyLanSharing({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next),
+        onOpen: (): void => this.navigate('proxyLan') })
+    }
+    if (this.config.quickItems.includes('extra')) {
+      HdyChainQuick({ config: this.config, profiles: this.profiles, chainSide: 'extra_security',
+        onOpen: (): void => this.openQuickChain('extra_security'),
+        onMethod: (method: string): void => this.openQuickChain('extra_security', method),
+        onCommit: (next: AppSettings): void => this.publish(next) })
+    }
+    if (this.config.quickItems.includes('unblocker')) {
+      HdyChainQuick({ config: this.config, profiles: this.profiles, chainSide: 'unblocker',
+        onOpen: (): void => this.openQuickChain('unblocker'),
+        onMethod: (method: string): void => this.openQuickChain('unblocker', method),
+        onCommit: (next: AppSettings): void => this.publish(next) })
+    }
     if (this.config.quickItems.includes('ipv6')) {
       this.v6()
     }
@@ -783,6 +832,7 @@ export struct SettingsPage {
       switchRow: true, checked: this.config.haptics ?? false,
       onSwitch: (next: boolean): void => this.changeSwitch('haptics', next) })
       .id('hdy-setting-haptics')
+    HdyConfigKey()
     if (!this.quick && this.showOldStores) {
       HdySetting({ label: '删除旧加密库', icon: $r('sys.symbol.trash'), iconTint: KILL_ROSE,
         onOpen: (): void => { this.onRemoveOldStores?.(); } })
@@ -797,18 +847,24 @@ export struct SettingsPage {
         onOpen: (): void => { this.onProfiles?.(); } })
         .id('hdy-setting-profiles')
     } else if (this.section === 'inbound') {
+      HdyServiceMode({ config: this.config, connected: this.connected, onCommit: (next: AppSettings): void => this.publish(next),
+        onOpen: (): void => this.navigate('proxyLocal') })
+      HdyProxyEditor({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next),
+        onOpen: (lan: boolean): void => this.navigate(lan ? 'proxyLan' : 'proxyLocal') })
       this.v6()
     } else if (this.section === 'advanced') {
       HdySetting({ label: '连接测试', icon: $r('sys.symbol.bolt'),
         onOpen: (): void => this.navigate('test') })
         .id('hdy-setting-test')
     }
-    HdyTuning({
-      config: this.config, selfBundle: this.selfBundle, inbound: this.section === 'inbound',
-      subscription: this.section === 'subscription', advanced: this.section === 'advanced',
-      onCommit: (next: AppSettings, identity?: SubscriptionIdentity): void => this.publish(next, true, identity)
-    })
-      .margin({ top: 10 })
+    if (this.section !== 'inbound' || this.config.serviceMode !== 'proxy') {
+      HdyTuning({
+        config: this.config, selfBundle: this.selfBundle, inbound: this.section === 'inbound',
+        subscription: this.section === 'subscription', advanced: this.section === 'advanced',
+        onCommit: (next: AppSettings, identity?: SubscriptionIdentity): void => this.publish(next, true, identity)
+      })
+        .margin({ top: 10 })
+    }
     if (this.section === 'advanced') {
       Divider().color($r('app.color.ui_divider')).margin({ top: 24, bottom: 8 })
       HdySetting({ label: '恢复默认设置', icon: $r('sys.symbol.arrow_counterclockwise'),
@@ -834,6 +890,10 @@ export struct SettingsPage {
       Column() {
         if (this.section === 'general') {
           this.generalRows()
+        } else if (this.section === 'importSettings' || this.section === 'exportSettings') {
+          HdySettingsTransfer({ config: this.config, importing: this.section === 'importSettings',
+            selfBundle: this.selfBundle, connected: this.connected, onSave: this.onSave,
+            onDone: (): void => this.back() })
         } else if (this.section === 'kill') {
           HdyKillSwitch({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next) })
         } else if (this.section === 'customize') {
@@ -841,6 +901,7 @@ export struct SettingsPage {
             HdySetting({ label: QUICK_NAMES[index], icon: $r('sys.symbol.slider_horizontal_2'),
               switchRow: true, checked: this.config.quickItems.includes(item),
               onSwitch: (next: boolean): void => this.customize(item, next) })
+              .id('hdy-customize-' + item)
               .enabled(!!this.config.killSwitchInQuickSettings ||
                 this.config.quickItems.length > 1 || !this.config.quickItems.includes(item))
           }, (item: string): string => item)
@@ -852,6 +913,9 @@ export struct SettingsPage {
             .id('hdy-customize-kill')
         } else if (this.section === 'dns') {
           HdyDnsEditor({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next, true) })
+        } else if (this.section === 'proxyLocal' || this.section === 'proxyLan') {
+          HdyProxyDetails({ config: this.config, lan: this.section === 'proxyLan', connected: this.connected,
+            onCommit: (next: AppSettings): void => this.publish(next) })
         } else if (this.section === 'sets') {
           HdyRuleSetsEditor({ config: this.config, onSave: this.onSave })
         } else if (this.section === 'library') {
@@ -902,6 +966,7 @@ export struct SettingsPage {
           .layoutWeight(1)
       } else if (this.section === 'chain' || this.section === 'chainProfile' || this.section === 'chainNode') {
         HdyChainEditor({ config: this.config, profiles: this.profiles, page: this.section,
+          initialDirection: this.quickDirection, initialMethod: this.quickMethod,
           onOpen: (page: string): void => this.navigate(page), onProfiles: this.onProfiles, onNodes: this.onNodes,
           onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)

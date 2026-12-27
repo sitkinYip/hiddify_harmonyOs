@@ -22,6 +22,9 @@ func editDocument(q request) status {
 		strings.Contains(strings.ToLower(raw), "henc://") || strings.Contains(strings.ToLower(raw), "hiddify-enc:") {
 		return r.withCode(badRequest)
 	}
+	if config.Protected(context.Background(), []byte(raw)) {
+		return r.withCode(badRequest)
+	}
 	if q.ID == "yaml" {
 		var doc map[string]any
 		if yaml.Unmarshal([]byte(raw), &doc) != nil || doc["proxies"] == nil {

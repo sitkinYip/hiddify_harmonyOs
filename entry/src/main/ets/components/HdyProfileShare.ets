@@ -4,6 +4,7 @@ import { copyProfileText, exportProfileFile, profileQr, shareProfileText } from 
 import { HdyChoice } from '../settings/SettingsWidgets';
 import { actionLabel } from './HdyActions';
 import { HdyTvTransfer } from './HdyTvTransfer';
+import { HdyShareOptions } from './HdyShareOptions';
 
 @Component
 export struct HdyProfileShare {
@@ -11,6 +12,9 @@ export struct HdyProfileShare {
   @Prop source: string;
   @Prop content: string;
   @Prop nodeOnly: boolean = false;
+  @Prop sealedOnly: boolean = false;
+  @State private secure: boolean = false;
+  @State private encoded: string = '';
   @State private link: boolean = true;
   @State private television: boolean = false;
   @State private bitmap: image.PixelMap | undefined = undefined;
@@ -35,6 +39,9 @@ export struct HdyProfileShare {
   }
 
   private text(): string {
+    if (this.secure) {
+      return this.encoded;
+    }
     return this.link ? this.source : this.content;
   }
 
@@ -42,6 +49,9 @@ export struct HdyProfileShare {
     const ticket = ++this.generation;
     this.releaseQr();
     this.qrError = '';
+    if (!this.text()) {
+      return;
+    }
     try {
       const result = await profileQr(this.text());
       if (ticket !== this.generation) {
@@ -59,7 +69,7 @@ export struct HdyProfileShare {
   }
 
   private async output(action: string): Promise<void> {
-    if (this.action) {
+    if (this.action || !this.text()) {
       return;
     }
     const ticket = this.generation;
@@ -69,13 +79,13 @@ export struct HdyProfileShare {
       const host = this.getUIContext().getHostContext() as common.UIAbilityContext;
       if (action === 'copy') {
         await copyProfileText(this.text());
-        message = this.link ? '已复制订阅链接' : '已复制配置内容';
+        message = this.secure || this.sealedOnly ? '已复制分享内容' : this.link ? '已复制订阅链接' : '已复制配置内容';
       } else if (action === 'file') {
-        if (await exportProfileFile(host, this.content)) {
+        if (await exportProfileFile(host, this.text())) {
           message = '已保存配置文件';
         }
       } else {
-        await shareProfileText(host, this.text(), this.link);
+        await shareProfileText(host, this.text(), this.link && !this.secure);
       }
     } catch {
       message = action === 'copy' ? '复制失败，请尝试保存文件' :
@@ -115,27 +125,8 @@ export struct HdyProfileShare {
     HdyTvTransfer({ source: this.source, onBack: (): void => { this.television = false; } })
   }
 
-  build() {
-    Scroll() {
-      Column({ space: 18 }) {
-        Text(this.name)
-          .fontSize(23)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.ui_text'))
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .alignSelf(ItemAlign.Start)
-        if (this.source) {
-          HdyChoice({
-            options: ['link', 'content'], labels: ['订阅链接', '配置内容'], choice: this.link ? 'link' : 'content',
-            onPick: (key: string): void => {
-              if (!this.action && this.link !== (key === 'link')) {
-                this.link = key === 'link';
-                this.renderQr();
-              }
-            }
-          }).enabled(!this.action)
-        }
+  @Builder
+  preview() {
         if (this.qrError) {
           Text(this.qrError)
             .id('hdy-share-qr-limit')
@@ -164,7 +155,9 @@ export struct HdyProfileShare {
           .borderRadius(22)
           .backgroundColor(Color.White)
         }
-        Text(this.nodeOnly ? '分享内容包含节点及其依赖，可能含密码和密钥。请只发给信任的人。' :
+        Text(this.sealedOnly ? '只分享原始密文，接收方仍需匹配原公钥。' :
+          this.secure ? '请单独告知接收方所需的密码。' :
+          this.nodeOnly ? '分享内容包含节点及其依赖，可能含密码和密钥。请只发给信任的人。' :
           this.link ? '链接可能包含订阅凭据，请只分享给信任的人。' :
           '配置可能包含节点密码和密钥，请妥善保管。')
           .fontSize(14)
@@ -172,12 +165,12 @@ export struct HdyProfileShare {
           .textAlign(TextAlign.Center)
         if (this.text().length <= 256 * 1024) {
           Row({ space: 12 }) {
-            this.actionButton('copy', this.link ? '复制链接' : '复制配置', false)
+            this.actionButton('copy', this.secure || this.sealedOnly ? '复制' : this.link ? '复制链接' : '复制配置', false)
             this.actionButton('system', '分享', true)
           }
           .width('100%')
         }
-        if (this.link && /^https?:\/\//i.test(this.source)) {
+        if (!this.secure && this.link && /^https?:\/\//i.test(this.source)) {
           Button({ type: ButtonType.Capsule }) {
             actionLabel($r('sys.symbol.tv_and_rectangle_portrait'), '发送到电视', $r('app.color.ui_accent'), false)
           }
@@ -196,7 +189,7 @@ export struct HdyProfileShare {
             dragBar: true,
             backgroundColor: $r('app.color.ui_background')
           })
-        } else if (!this.link) {
+        } else if (!this.link || this.secure) {
           Row() {
             this.actionButton('file', '保存到文件', this.text().length > 256 * 1024)
           }
@@ -204,6 +197,54 @@ export struct HdyProfileShare {
         }
         if (this.action) {
           LoadingProgress().width(24).height(24).color($r('app.color.ui_accent'))
+        }
+  }
+
+  build() {
+    Scroll() {
+      Column({ space: 18 }) {
+        Text(this.name)
+          .fontSize(23)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.ui_text'))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .alignSelf(ItemAlign.Start)
+        if (this.source) {
+          HdyChoice({
+            options: ['link', 'content'], labels: ['订阅链接', '配置内容'], choice: this.link ? 'link' : 'content',
+            onPick: (key: string): void => {
+              if (!this.action && this.link !== (key === 'link')) {
+                this.encoded = '';
+                this.link = key === 'link';
+                this.renderQr();
+              }
+            }
+          }).enabled(!this.action)
+        }
+        HdyChoice({
+          options: ['regular', 'encodify'], labels: [this.sealedOnly ? '原始密文' : '直接分享', '加密与编码'],
+          choice: this.secure ? 'encodify' : 'regular',
+          onPick: (key: string): void => {
+            if (this.action || this.secure === (key === 'encodify')) {
+              return;
+            }
+            this.encoded = '';
+            this.secure = key === 'encodify';
+            this.renderQr();
+          }
+        }).enabled(!this.action)
+        if (this.secure) {
+          HdyShareOptions({ content: this.link ? this.source : this.content, sealedOnly: this.sealedOnly,
+            onResult: (value: string): void => {
+              if (this.secure && this.encoded !== value) {
+                this.encoded = value;
+                this.renderQr();
+              }
+            } }).enabled(!this.action)
+        }
+        if (this.text()) {
+          this.preview()
         }
       }
       .width('100%')

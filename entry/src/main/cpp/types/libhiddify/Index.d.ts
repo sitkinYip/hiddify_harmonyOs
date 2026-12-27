@@ -19,6 +19,7 @@ interface HiddifyNative {
   stats(): Promise<string>;
   hasReply(port: number): Promise<number>;
   connect(fd: number, content: string, node: string, workDir: string): Promise<number>;
+  // -2 is reserved for a proxy-only session with no system VPN descriptor.
   connectWithOptions(fd: number, content: string, selected: string, dir: string, settings: string): Promise<number>;
   /** JSON request and response. Test results are indexed in parse() order. */
   command(json: string): Promise<string>;

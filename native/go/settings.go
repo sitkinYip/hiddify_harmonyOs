@@ -18,6 +18,13 @@ import (
 // App inclusion and exclusion belong to Network Kit. The core only consumes
 // packet routing, DNS, interface and probe options from the same document.
 type settings struct {
+	ServiceMode, LanSharingPassword         string
+	MixedPort, LanSharingPort               uint16
+	EnableMixedPort, AllowConnectionFromLAN bool
+	LocalProxyAuth, LocalProxyInVpn         bool
+	LanSharingAllowedIPs                    []string
+	KillSwitch                              bool
+
 	MTU                                    int
 	IPv6                                   bool
 	IPv6Mode                               string
@@ -55,6 +62,7 @@ type settings struct {
 	ChainGroup                             bool
 	ChainKeepTop                           *keepTopOptions
 	ChainMode, ChainConsent, PsiphonRegion string
+	Provider                               providerConfiguration
 	// Runtime-only. The second profile is read from private storage by ArkTS.
 	MainProfileID, ChainContent                                           string
 	TLSFragment, TLSMixedSNICase, TLSPadding                              bool
@@ -89,6 +97,7 @@ var resolvers = map[string][2]string{
 
 func readSettings(raw string) (settings, bool) {
 	s := settings{MTU: 1500, IPv6: true, Final: "proxy", DNS: "cloudflare",
+		ServiceMode: "tun", MixedPort: 12334, LanSharingPort: 12338, EnableMixedPort: true,
 		TestURL: defaultProbeURL, TimeoutMs: 5000, DirectDNS: "alidns", DNSStrategy: "auto", DirectDNSStrategy: "auto",
 		IntervalSec: 600, ToleranceMs: 50, Concurrency: 4, BestIndex: -1,
 		AutoMode: "lowest", ChainStatus: config.ChainStatusOff, ChainMode: config.ChainModeProfile,
@@ -96,7 +105,7 @@ func readSettings(raw string) (settings, bool) {
 	if raw != "" && (len(raw) > 20<<20 || json.Unmarshal([]byte(raw), &s) != nil) {
 		return settings{}, false
 	}
-	if !s.normalizeAuto() || !s.KeepTop.valid() {
+	if !s.validListeners() || !s.normalizeAuto() || !s.KeepTop.valid() {
 		return settings{}, false
 	}
 	switch s.IPv6Mode {
@@ -282,6 +291,41 @@ func addEndpoints(rule fields, key string, cidrs, specs []string) bool {
 	return true
 }
 
+func (s settings) validListeners() bool {
+	if (s.ServiceMode != "tun" && s.ServiceMode != "proxy") || s.ServiceMode == "proxy" && s.KillSwitch ||
+		s.MixedPort == 0 || s.LanSharingPort == 0 || s.MixedPort == s.LanSharingPort ||
+		(s.LocalProxyAuth || s.AllowConnectionFromLAN) && strings.TrimSpace(s.LanSharingPassword) == "" ||
+		len(s.LanSharingAllowedIPs) > 256 || len(s.LanSharingPassword) > 255 ||
+		strings.IndexFunc(s.LanSharingPassword, unicode.IsControl) >= 0 ||
+		(s.LanSharingPassword != "" && len([]rune(s.LanSharingPassword)) < 4) {
+		return false
+	}
+	for _, ip := range s.LanSharingAllowedIPs {
+		if _, err := netip.ParsePrefix(ip); err != nil {
+			if addr, err := netip.ParseAddr(ip); err != nil || addr.Zone() != "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s settings) mixedListeners() ([]option.Inbound, []option.Rule, error) {
+	h := &config.HiddifyOptions{}
+	h.EnableTun = s.ServiceMode != "proxy"
+	h.MixedPort, h.EnableMixedPort = s.MixedPort, &s.EnableMixedPort
+	h.LocalProxyAuth, h.LocalProxyInVpn = s.LocalProxyAuth, s.LocalProxyInVpn
+	h.AllowConnectionFromLAN, h.LanSharingPort = s.AllowConnectionFromLAN, s.LanSharingPort
+	h.ProxySecret, h.LanSharingAllowedIPs = s.LanSharingPassword, s.LanSharingAllowedIPs
+	if h.AllowConnectionFromLAN && len(h.LanSharingAllowedIPs) == 0 {
+		// A wildcard listener also receives cellular and globally routable IPv6
+		// traffic. Require an explicit allowlist for non-private sources.
+		h.LanSharingAllowedIPs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+			"169.254.0.0/16", "fc00::/7", "fe80::/10"}
+	}
+	return config.HarmonyMixed(h)
+}
+
 func (s settings) platformProfile(ctx context.Context, offline bool, dir string) (*option.Options, int) {
 	servers := []fields{dnsServer(s.DNS, "remote"), {"tag": "bootstrap", "type": "local"}}
 	directResolver := "remote"
@@ -325,8 +369,21 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		rules = append(rules, policy.sniffRules()...)
 		rules = append(rules, policy.routes...)
 	}
-	if s.Final != "proxy" {
-		rules = append(rules, routeAction(fields{"inbound": "vpn"}, s.Final))
+	var mixed []option.Inbound
+	var guards []option.Rule
+	if !offline {
+		var err error
+		mixed, guards, err = s.mixedListeners()
+		if err != nil || s.ServiceMode == "proxy" && len(mixed) == 0 {
+			return nil, badRequest
+		}
+		if s.Final != "proxy" {
+			tags := []string{"vpn"}
+			for _, in := range mixed {
+				tags = append(tags, in.Tag)
+			}
+			rules = append(rules, routeAction(fields{"inbound": tags}, s.Final))
+		}
 	}
 	// v6.2.1 always monitors selected nodes. Empty URLs restore a default
 	// external probe. Reject that URL before any dial and schedule our own
@@ -337,11 +394,11 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		"dns":          dns,
 		"route":        fields{"ipv6_fallback": s.IPv6, "rules": rules, "final": selectedTag},
 	}
-	if !offline {
+	if !offline && s.ServiceMode != "proxy" {
 		profile["inbounds"] = []fields{{"tag": "vpn", "type": "tun", "interface_name": "hdy0",
 			"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/64"},
 			"mtu":     s.MTU, "stack": "gvisor", "auto_route": false, "dns_mode": "hijack", "dns_address": []string{"172.19.0.2"}}}
-	} else {
+	} else if offline {
 		profile["route"] = fields{"final": selectedTag}
 	}
 	encoded, err := json.Marshal(profile)
@@ -366,6 +423,8 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		}
 	}
 	if !offline {
+		cfg.Inbounds = append(cfg.Inbounds, mixed...)
+		cfg.Route.Rules = append(guards, cfg.Route.Rules...)
 		cfg.Route.RuleSet = policy.sets
 		for _, tag := range []string{directTag, fragmentTag} {
 			for _, rule := range rules {

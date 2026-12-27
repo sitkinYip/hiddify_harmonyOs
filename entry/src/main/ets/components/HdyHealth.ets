@@ -3,6 +3,7 @@ import { NodeView } from '../profiles/NodeSession';
 import { AUTO_NODE, bestNode, VpnProfile } from '../profiles/ProfileStore';
 import { eligibleDelays, failedPool, infoError, InfoReply, NodeInfo, statusDelay } from '../profiles/NodeDiagnostics';
 import { AppSettings, autoModeLabel } from '../settings/SettingsStore';
+import { HdyPsiphonRegion } from '../settings/ChainProvider';
 import { nodeLabel } from './NodeRegion';
 import { nodeMaterial } from './Material';
 
@@ -21,6 +22,7 @@ export struct HdyHealth {
   onFast: () => void = (): void => {};
   onNodes: () => void = (): void => {};
   onChain: (open: boolean) => void = (_open: boolean): void => {};
+  onRegion: (region: string) => void = (_region: string): void => {};
   request: (op: string, index: number) => Promise<InfoReply> =
     (_op: string, _index: number): Promise<InfoReply> => Promise.resolve({ code: 19 } as InfoReply);
   @State private hop: NodeInfo | undefined = undefined;
@@ -64,7 +66,7 @@ export struct HdyHealth {
   private async load(op: string): Promise<void> {
     const serial = ++this.serial;
     clearTimeout(this.timer);
-    if (op === 'hopTest') {
+    if (op === 'hopTest' || op === 'providerSearch') {
       this.testing = true;
       this.slow = false;
       this.since = Date.now();
@@ -235,6 +237,18 @@ export struct HdyHealth {
           .enabled(this.online && !this.testing && this.current >= 0)
           .id('hdy-hop-test').onClick((): void => { this.load('hopTest'); })
       }.padding({ left: 44 })
+      if (this.config.chainMode === 'psiphon') {
+        Row({ space: 8 }) {
+          Text('服务器地区').fontSize(15).fontColor($r('app.color.ui_text')).layoutWeight(1)
+          HdyPsiphonRegion(this.config.psiphonRegion ?? '', this.onRegion)
+        }.width('100%').padding({ left: 44 }).enabled(!this.busy && !this.testing)
+      }
+      if (this.online && this.hop?.deepSearch) {
+        Button('深度搜索').fontColor($r('app.color.ui_accent')).height(44)
+          .backgroundColor($r('app.color.ui_container')).systemMaterial(this.surface)
+          .id('hdy-health-deep').enabled(!this.busy && !this.testing)
+          .onClick((): void => { this.load('providerSearch'); })
+      }
     }
   }
 

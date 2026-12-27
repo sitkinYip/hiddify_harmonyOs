@@ -42,9 +42,8 @@ export struct HdyProfileCard {
       if (this.profile.remote) {
         MenuItem({ content: '更新' }).id('hdy-profile-sync').onClick((): void => this.onRefresh())
       }
-      if (!this.profile.protectedConfig) {
-        MenuItem({ content: '分享' }).id('hdy-profile-share').onClick((): void => this.onShare())
-      }
+      MenuItem({ content: this.profile.protectedConfig ? '分享密文' : '分享' })
+        .id('hdy-profile-share').onClick((): void => this.onShare())
       MenuItem({ content: '编辑' }).id('hdy-profile-edit').onClick((): void => this.onEdit())
       if (!this.profile.protectedConfig) {
         MenuItem({ content: '另存副本' }).id('hdy-profile-copy').onClick((): void => this.onCopy())

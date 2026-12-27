@@ -70,6 +70,10 @@ export function normalizeProfileLink(input: string): string {
       fragment = encodeURIComponent(title);
     }
   }
+  // Fragments name a URL, but must not become bytes of a base64 seal.
+  if (/^(?:henc:\/\/|hiddify-enc:|gz:\/\/|zstd:\/\/)[A-Za-z0-9+/_-]+={0,2}$/.test(target)) {
+    return target;
+  }
   if ((!SUBSCRIPTION.test(target) && !NODE_SCHEME.test(target)) || /[\u0000-\u001f\u007f<>]/.test(target)) {
     throw new Error(BAD_LINK);
   }
