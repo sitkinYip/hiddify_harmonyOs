@@ -9,19 +9,32 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 const UPDATE_DELAYS_MS: number[] = [3000, 3000, 3000, 6000, 12000, 24000, 30000];
 const NOTICE_MISSING = 1600007;
 
+// startContinuousTask returns the task ID only. On 26.0.0 the template
+// instead needs the notification ID and the task ID may be absent.
+interface TransferTicket {
+  continuousTaskId?: number;
+  notificationId?: number;
+}
+
+function matchesTask(item: backgroundTaskManager.ContinuousTaskInfo, ticket: TransferTicket): boolean {
+  return item.backgroundModes.includes('dataTransfer') &&
+    (ticket.continuousTaskId === undefined || item.continuousTaskId === ticket.continuousTaskId) &&
+    (ticket.notificationId === undefined || item.notificationId === ticket.notificationId) &&
+    (ticket.continuousTaskId !== undefined || ticket.notificationId !== undefined);
+}
+
 interface TransferRun {
   context: common.UIAbilityContext;
   onCancel: () => void;
   stopAgent?: WantAgent;
   homeAgent?: WantAgent;
   listener?: (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void;
-  ticket?: backgroundTaskManager.ContinuousTaskNotification;
+  ticket?: TransferTicket;
   ready?: Promise<boolean>;
   pending?: Promise<boolean>;
   up: number;
   down: number;
   last?: number;
-  templateOnly?: boolean;
   // Undefined until the first successful update. Startup still requires
   // confirmation that the system can display our progress.
   updateFailures?: number;
@@ -55,7 +68,7 @@ export function noticeTitle(mode: string, tx: number, rx: number, style?: Notice
 export class TransferTask {
   style?: NoticeStyle;
   private current?: TransferRun;
-  private pendingStop?: backgroundTaskManager.ContinuousTaskNotification;
+  private pendingStop?: TransferTicket;
   private closing: Promise<void> = Promise.resolve();
 
   async start(context: common.UIAbilityContext, stopAgent: WantAgent | undefined,
@@ -102,7 +115,7 @@ export class TransferTask {
       if (this.current !== run) {
         return false;
       }
-      // A dismissal can arrive before startBackgroundRunning resolves.
+      // A dismissal can arrive before the OS returns the task ID.
       const early: backgroundTaskManager.ContinuousTaskCancelInfo[] = [];
       const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
         if (this.current !== run) {
@@ -119,21 +132,41 @@ export class TransferTask {
       };
       backgroundTaskManager.on('continuousTaskCancel', listener);
       run.listener = listener;
-      run.ticket = await backgroundTaskManager.startBackgroundRunning(run.context, ['dataTransfer'], run.homeAgent);
+      const managed = deviceInfo.apiAvailable('26.0.1');
+      if (managed) {
+        // A separate default notification can arrive after a short-lived
+        // task has stopped. Supply the speed view in the start request.
+        const request = new backgroundTaskManager.ContinuousTaskRequest();
+        request.backgroundTaskModes = [backgroundTaskManager.BackgroundTaskMode.MODE_DATA_TRANSFER];
+        request.backgroundTaskSubmodes = [backgroundTaskManager.BackgroundTaskSubmode.SUBMODE_LIVE_VIEW_NOTIFICATION];
+        request.wantAgent = run.stopAgent ?? run.homeAgent;
+        request.progressInfo = this.progress(run, 0, 0, 0, 0);
+        const id = await backgroundTaskManager.startContinuousTask(run.context, request);
+        run.ticket = { continuousTaskId: id };
+        run.updateFailures = 0;
+      } else {
+        const ticket = await backgroundTaskManager.startBackgroundRunning(run.context, ['dataTransfer'], run.homeAgent);
+        run.ticket = { notificationId: ticket.notificationId, continuousTaskId: ticket.continuousTaskId };
+      }
       for (const info of early) {
         listener(info);
       }
-      if (this.current !== run || !Number.isInteger(run.ticket.notificationId)) {
+      if (this.current !== run || !run.ticket ||
+        !Number.isInteger(managed ? run.ticket.continuousTaskId : run.ticket.notificationId)) {
         return false;
       }
-      const ok = await this.update(run, run.up, run.down, 0, 0);
+      const ok = managed || await this.update(run, run.up, run.down, 0, 0);
       if (ok && this.current === run) {
         hilog.info(0, 'Hiddify', 'Transfer task started');
         this.checkTask(run);
         return true;
       }
     } catch (err) {
-      hilog.warn(0, 'Hiddify', 'Transfer task start failed code=%{public}d', (err as BusinessError).code ?? 0);
+      const code = (err as BusinessError).code ?? 0;
+      hilog.warn(0, 'Hiddify', 'Transfer task start failed code=%{public}d', code);
+      if (code === 201 || code === 9800006) {
+        this.cancelled(run);
+      }
     }
     return false;
   }
@@ -144,8 +177,8 @@ export class TransferTask {
       if (this.current !== run || !run.ticket) {
         return;
       }
-      const current = tasks.filter((item: backgroundTaskManager.ContinuousTaskInfo): boolean =>
-        item.notificationId === run.ticket?.notificationId && item.backgroundModes.includes('dataTransfer'));
+      const ticket = run.ticket;
+      const current = tasks.filter((item: backgroundTaskManager.ContinuousTaskInfo): boolean => matchesTask(item, ticket));
       hilog.info(0, 'Hiddify', 'Transfer tasks=%{public}d matching=%{public}d', tasks.length, current.length);
     } catch {
       hilog.info(0, 'Hiddify', 'Transfer task check unavailable');
@@ -196,20 +229,26 @@ export class TransferTask {
     return true;
   }
 
+  private progress(run: TransferRun, up: number, down: number, tx: number, rx: number): backgroundTaskManager.ProgressInfo {
+    const title = noticeTitle('VPN', tx, rx, this.style);
+    const detail = this.style?.names || (run.stopAgent ? '↑ ' + size(up) + '   ↓ ' + size(down) :
+      '已上传 ' + size(up) + '    已下载 ' + size(down));
+    return { title: title, fileName: run.stopAgent ? '点按断开  ·  ' + detail : detail };
+  }
+
   private async update(run: TransferRun, up: number, down: number, tx: number, rx: number): Promise<boolean> {
     if (this.current !== run || !run.ticket) {
       return false;
     }
-    const title = noticeTitle('VPN', tx, rx, this.style);
-    const text = this.style?.names || ('已上传 ' + size(up) + '    已下载 ' + size(down));
-    if (!run.templateOnly && run.ticket.continuousTaskId !== undefined && deviceInfo.apiAvailable('26.0.1')) {
+    if (run.ticket.notificationId === undefined) {
+      if (run.ticket.continuousTaskId === undefined || !deviceInfo.apiAvailable('26.0.1')) {
+        return false;
+      }
       try {
-        const detail = this.style?.names || ('↑ ' + size(up) + '   ↓ ' + size(down));
-        const caption = run.stopAgent ? '点按断开  ·  ' + detail : text;
         backgroundTaskManager.updateDataTransferProgress(run.context, {
           continuousTaskId: run.ticket.continuousTaskId,
           wantAgent: run.stopAgent ?? run.homeAgent,
-          progressInfo: { title: title, fileName: caption }
+          progressInfo: this.progress(run, up, down, tx, rx)
         });
         run.updateFailures = 0;
         return true;
@@ -220,14 +259,16 @@ export class TransferTask {
           this.cancelled(run);
           return false;
         }
-        if (run.updateFailures !== undefined && (code === 9800004 || code === 9800007)) {
+        if (code === 9800004 || code === 9800007) {
           // A temporary service or storage failure does not invalidate
           // a previously working progress API.
           return this.retryNextSample(run);
         }
-        run.templateOnly = true;
+        return false;
       }
     }
+    const title = noticeTitle('VPN', tx, rx, this.style);
+    const text = this.style?.names || ('已上传 ' + size(up) + '    已下载 ' + size(down));
     // API 26.0.0 updates the system-owned type 8 live view by notification ID.
     // A VPN has no fixed transfer size, so the template has no percentage.
     const request: notificationManager.NotificationRequest = {
@@ -296,9 +337,7 @@ export class TransferTask {
     }
     try {
       const tasks = await backgroundTaskManager.getAllContinuousTasks(context, true);
-      const old = tasks.find((item: backgroundTaskManager.ContinuousTaskInfo): boolean =>
-        item.notificationId === ticket.notificationId && item.backgroundModes.includes('dataTransfer') &&
-        (ticket.continuousTaskId === undefined || item.continuousTaskId === ticket.continuousTaskId));
+      const old = tasks.find((item: backgroundTaskManager.ContinuousTaskInfo): boolean => matchesTask(item, ticket));
       if (old) {
         const stopped: Promise<void> = backgroundTaskManager.stopBackgroundRunning(context, old.continuousTaskId);
         await stopped;

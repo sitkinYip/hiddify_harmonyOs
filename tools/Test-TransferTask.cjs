@@ -21,8 +21,19 @@ function simulation() {
     watchers: new Set(), logs: [], cancelled: 0, errors: [], progressAttempts: [] };
   const failure = code => { throw Object.assign(new Error('PRIVATE'), { code }); };
   const tasks = {
+    ContinuousTaskRequest: class {},
+    BackgroundTaskMode: { MODE_DATA_TRANSFER:1 },
+    BackgroundTaskSubmode: { SUBMODE_LIVE_VIEW_NOTIFICATION:3 },
+    async startContinuousTask(ctx, request) {
+      const id = s.starts.push({ctx, request});
+      if (s.startGate) await s.startGate.promise;
+      if (s.progressError) failure(s.progressError);
+      s.progress.push({continuousTaskId:id, progressInfo:request.progressInfo, wantAgent:request.wantAgent});
+      s.progressAttempts.push(id);
+      return id;
+    },
     async getAllContinuousTasks() {
-      return [{notificationId:901, continuousTaskId:1, backgroundModes:['dataTransfer']}];
+      return s.list ?? [{notificationId:901, continuousTaskId:1, backgroundModes:['dataTransfer']}];
     },
     updateDataTransferProgress(ctx, progress) {
       s.progressAttempts.push(progress.continuousTaskId);
@@ -115,6 +126,9 @@ function simulation() {
     const s = simulation();
     s.progress = [];
     assert.equal(await s.start(), true);
+    assert.deepEqual(s.starts[0].request.backgroundTaskModes, [1]);
+    assert.deepEqual(s.starts[0].request.backgroundTaskSubmodes, [3]);
+    assert.equal(s.starts[0].request.progressInfo.title, 'VPN · ↑ 0 B/s   ↓ 0 B/s');
     assert.equal(s.progress[0].continuousTaskId, 1);
     assert.equal(s.progress[0].wantAgent.kind, 'stop');
     assert.match(s.progress[0].progressInfo.fileName, /^点按断开/);
@@ -366,6 +380,44 @@ function simulation() {
     assert.equal(s.stops.length, 0);
     s.check();
   }
+  {
+    const s = simulation();
+    s.progress = [];
+    s.startGate = gate();
+    const first = s.start();
+    await flush();
+    const stale = [...s.watchers][0];
+    const closing = s.task.close();
+    const second = s.start();
+    s.startGate.release();
+    assert.equal(await first, false);
+    await closing;
+    assert.equal(await second, true);
+    stale({id:1});
+    assert.equal(s.cancelled, 0);
+    assert.deepEqual(s.stops, [1]);
+    assert.equal(s.starts.length, 2);
+    assert.ok(s.starts.every(x => x.request.progressInfo && x.request.wantAgent.kind === 'stop'));
+    assert.equal(s.publications.length, 0);
+    await s.task.close();
+    assert.deepEqual(s.stops, [1,2]);
+    s.check();
+  }
+  for (const sameTask of [false, true]) {
+    const s = simulation();
+    s.progress = [];
+    assert.ok(await s.start());
+    s.stopError = true;
+    s.list = [{notificationId:901, continuousTaskId:sameTask ? 1 : 7, backgroundModes:['dataTransfer']}];
+    await s.task.close();
+    assert.deepEqual(s.stops, sameTask ? [1,1] : [1]);
+    s.stopError = false;
+    assert.ok(await s.start());
+    await s.task.close();
+    assert.deepEqual(s.stops, sameTask ? [1,1,1,2] : [1,2]);
+    s.check();
+  }
+  console.log('PASS progress in first request, rapid reconnect, stale task cancellation and targeted retry');
   for (const phase of ['startGate', 'updateGate']) {
     const s = simulation();
     s[phase] = gate();
