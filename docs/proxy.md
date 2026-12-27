@@ -426,7 +426,7 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 
 长按菜单的[静态快捷方式](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/application-startup-process)会打开 Hiddify 首页，执行「连接」「断开连接」或「切换连接」后停留在应用内。想留在桌面时，点服务卡片上的电源按钮。通过系统提供的[启动原因](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-abilityconstant/)或[桌面调用方](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/faqs-ability-99/)确认来源。公开订阅链接不能携带 VPN 命令。
 
-开启「VPN 状态通知」后，VPN 扩展建立隧道时，UIAbility 按[华为 VPN 保活指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/network-kit-faq-0015)申请 `dataTransfer`，让后台连接有机会完成双栈 HTTPS 验证。系统创建一条长时任务通知。API 26.0.1 起使用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress)更新速率与累计流量，省略百分比。显示「点按断开」时，点通知直接断开。API 26.0.0 使用系统返回的通知 ID 更新下载模板，按钮呈现由系统决定。
+开启「VPN 状态通知」后，UIAbility 按[华为 VPN 保活指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/network-kit-faq-0015)申请 `dataTransfer` 长时任务。从桌面卡片连接时，应用在启动 VPN 扩展前申请任务，减少快速重连时主进程被冻结的风险。从应用内连接时，应用在隧道建立后、双栈 HTTPS 验证前申请任务。两种方式都只使用一条长时任务通知。API 26.0.1 起使用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress)更新速率与累计流量，省略百分比。显示「点按断开」时，点通知直接断开。API 26.0.0 使用系统返回的通知 ID 更新下载模板，按钮呈现由系统决定。
 
 本地代理模式以及长时任务未获准时使用普通速率通知。手动删除通知后不补发，系统可能一并取消长时任务。系统还会依据资源和更新情况决定是否继续运行，长时任务无法保证永不掉线。测试时要分别检查长时任务、通知条数、VPN 扩展、虚拟网卡、双栈 HTTPS 回包和断开后的资源回收。
 

@@ -273,7 +273,7 @@ async function coldStart() {
   assert.deepEqual(f.calls, ['connect']);
   assert.equal(f.last().state, 'starting');
   assert.equal(f.visibility, false);
-  assert.equal(f.fromCard, true);
+  assert.deepEqual(f.fromCard, {notify:false,killSwitch:false,hold:false});
   await s.call('refresh');
   await tick();
   assert.equal(f.last().state, 'starting');
@@ -302,6 +302,19 @@ async function coldStart() {
   assert.deepEqual(f.calls, ['connect','disconnect']);
   s.destroy();
   assert.equal(f.detaches, 1);
+}
+
+async function cardStartupPolicy() {
+  for (const [notify,killSwitch,killSwitchHold,hold] of [
+    [true,true,undefined,true], [true,true,false,false], [false,false,true,false], [true,false,true,false]
+  ]) {
+    const f = fixture();
+    f.session.init(f.context);
+    Object.assign(f.config, {notify,killSwitch,killSwitchHold});
+    await f.session.call('connect');
+    assert.deepEqual(f.fromCard, {notify,killSwitch,hold});
+    f.session.destroy();
+  }
 }
 
 async function staleSpinner() {
@@ -948,7 +961,7 @@ async function exitGroupCard() {
 }
 
 (async () => {
-  for (const run of [desktopRegistration, independentCardViews, cardDisclosure, cardLabels, cardLanguage, exitGroupCard, commands, backgroundCall, coldStart, staleSpinner, restrictions, publishing, traffic, shortcutStaysForeground,
+  for (const run of [desktopRegistration, independentCardViews, cardDisclosure, cardLabels, cardLanguage, exitGroupCard, commands, backgroundCall, coldStart, cardStartupPolicy, staleSpinner, restrictions, publishing, traffic, shortcutStaysForeground,
     cancellation, resetRates, replaceSession, replaceAttachment, failedLookup, staleLookup, foregroundNode,
     terminalDelivery, disclosureDelivery, deliveryBudget]) {
     try {

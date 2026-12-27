@@ -91,6 +91,12 @@ function simulation(options = {}) {
         rejectLeak(data);
         assert.equal(data.bundleName, app.applicationInfo.name);
         const channel = load('./VpnChannel');
+        if (event === channel.STATUS && ((options.freezeAtReady && data.code === channel.Signal.Ready) ||
+          (api.freezeAtAuto && data.code === channel.Signal.AutoReady) ||
+          (options.freezeAtGuard && data.code === channel.Signal.Guarding))) {
+          options.freezeAtReady = api.freezeAtAuto = options.freezeAtGuard = false;
+          api.dropStatus = true;
+        }
         if (api.losePhase && channel.Signal[data.code] === api.losePhase) {
           api.losePhase = '';
           return;
@@ -148,6 +154,7 @@ function simulation(options = {}) {
     }),
     startVpnExtensionAbility: async want => {
       rejectLeak(want);
+      api.noticeAtDispatch = !!api.notifying;
       if (options.deny) return observer(false);
       extension = new Ability();
       extension.context = app;
@@ -326,7 +333,8 @@ function simulation(options = {}) {
       getRunningProcessInformation: async () => api.alive ? [{ pid: 123 }] : [{ pid: 456 }]
     } },
     '@kit.ArkTS': { util: { generateRandomUUID: () => crypto.randomUUID() }, process: { pid: 123 } },
-    '@kit.BasicServicesKit': { commonEventManager: events },
+    '@kit.BasicServicesKit': { commonEventManager: events,
+      systemDateTime:{TimeType:{STARTUP:0}, getUptime:() => now + (api.sleepMs || 0)} },
     '@kit.NetworkKit': { VpnExtensionAbility: class {}, vpnExtension: system, socket, http, connection },
     '@kit.CoreFileKit': { fileIo: { accessSync: () => false } },
     '@kit.PerformanceAnalysisKit': { hilog: { info: log, warn: log, error: log } },
@@ -338,6 +346,8 @@ function simulation(options = {}) {
         api.notifying = enabled;
         api.noticeStop = stop;
         api.noticeHold = hold;
+        api.noticeOpens = (api.noticeOpens ?? 0) + 1;
+        if (options.gateNotice) return new Promise(resolve => { api.releaseNotice = resolve; });
       }
       sample() { if (api.notifying) api.notices++; }
       async close() { if (api.notifying) api.notifying = false; api.noticeClosed++; }
@@ -407,6 +417,11 @@ function simulation(options = {}) {
   };
   api.expect = state => assert.equal(states.at(-1), state, states.join(' > '));
   api.node = async (op, index = -1, detail = '') => JSON.parse(await api.ui.nodeCommand(op, index, detail));
+  api.staleStatus = phase => {
+    const channel = load('./VpnChannel');
+    deliver(channel.STATUS, { bundleName:app.applicationInfo.name, code:channel.Signal[phase],
+      data:api.requested.session, parameters:{detail:'dual::::notify'} });
+  };
   api.staleSample = () => {
     const channel = load('./VpnChannel');
     deliver(channel.STATUS, { bundleName:app.applicationInfo.name, code:channel.Signal.Stats,
@@ -433,7 +448,8 @@ async function check(name, options, test) {
   await app.attach();
   app.losePhase = options.losePhase;
   if (options.card) app.background();
-  await app.ui.connect(!!options.card);
+  await app.ui.connect(options.card ? {notify:!!app.settings.notify,killSwitch:!!app.settings.killSwitch,
+    hold:!!app.settings.killSwitch && app.settings.killSwitchHold !== false} : undefined);
   await app.advance(0);
   await test(app);
   if (['Connected', 'Blocked'].includes(app.states.at(-1)) && app.destroyed < app.sockets) {
@@ -598,6 +614,147 @@ async function main() {
     app.expect('Failed');
   });
   await check('authorization denied', { deny: true }, app => app.expect('Failed'));
+  for (const action of ['ready', 'cancel', 'slow']) {
+    pendingTest = 'card transfer preparation before VPN dispatch: ' + action;
+    const app = simulation({gateNotice:true, settings:{notify:true}});
+    await app.attach();
+    app.background();
+    const start = app.ui.connect({notify:true, killSwitch:false, hold:false});
+    await app.advance(0);
+    app.expect('Starting');
+    assert.equal(app.requested, undefined);
+    assert.equal(app.noticeOpens, 1);
+    if (action === 'cancel') app.noticeStop();
+    if (action === 'slow') await app.advance(1600);
+    if (action === 'slow') app.expect('Connected');
+    app.releaseNotice();
+    await start;
+    await app.advance(0);
+    if (action === 'cancel') {
+      app.expect('Idle');
+      assert.equal(app.requested, undefined);
+      assert.equal(app.extensionStops, undefined);
+    } else {
+      app.expect('Connected');
+      assert.equal(app.noticeAtDispatch, true);
+      assert.equal(app.noticeOpens, 1);
+      await app.ui.disconnect();
+      await app.advance(0);
+    }
+    await app.advance(35000);
+    app.expect('Idle');
+    assert.equal(app.noticeClosed, 1);
+    assert.equal(app.destroyed, app.sockets);
+    app.ui.detach();
+    console.log('PASS', pendingTest);
+    pendingTest = '';
+  }
+  await check('card: authorization denial releases the early task', {
+    card:true, deny:true, settings:{notify:true,killSwitch:true}
+  }, async app => {
+    app.expect('Failed');
+    assert.equal(app.noticeAtDispatch, true);
+    assert.equal(app.noticeHold, true);
+    assert.equal(app.noticeClosed, 1);
+    assert.equal(app.sockets, 0);
+  });
+  await check('card: disabled notifications stay disabled', {card:true, settings:{notify:false}}, async app => {
+    app.expect('Connected');
+    assert.equal(app.noticeAtDispatch, false);
+    assert.equal(app.noticeOpens, undefined);
+  });
+  await check('late startup events cannot restart a disconnected card', {card:true, settings:{notify:true}}, async app => {
+    app.expect('Connected');
+    await app.ui.disconnect();
+    await app.advance(0);
+    app.expect('Idle');
+    const probes = app.probes;
+    for (const phase of ['Starting','Ready','Verified','Guarding','Blocked','Reloading']) app.staleStatus(phase);
+    await app.advance(35000);
+    app.expect('Idle');
+    assert.equal(app.probes, probes);
+    assert.equal(app.noticeOpens, 1);
+  });
+  await check('rapid automatic reconnect rejects the old stop and recovers after suspension',
+    {card:true,auto:true,settings:{notify:true}}, async app => {
+      app.expect('Connected');
+      const oldStop = app.noticeStop;
+      await app.ui.disconnect();
+      await app.advance(2800);
+      app.expect('Idle');
+      app.freezeAtAuto = true;
+      await app.ui.connect({notify:true,killSwitch:false,hold:false});
+      await app.advance(0);
+      oldStop();
+      await app.advance(29900);
+      app.expect('Starting');
+      app.sleepMs = 53000;
+      app.dropStatus = false;
+      await app.advance(500);
+      app.expect('Connected');
+      assert.equal(app.noticeOpens, 2);
+      assert.equal(app.sockets, 2);
+      assert.equal(app.destroyed, 1);
+    });
+  await check('card: a lost guard report cannot turn a timeout into an explicit disconnect',
+    {card:true,freezeAtGuard:true,settings:{killSwitch:true,killSwitchHold:false,notify:true}}, async app => {
+      app.expect('Starting');
+      await app.advance(29900);
+      app.sleepMs = 53000;
+      await app.advance(19000);
+      app.expect('Unconfirmed');
+      assert.ok(app.signals.includes('Fault'));
+      assert.ok(!app.signals.includes('Stop'));
+      assert.equal(app.destroyed, 0);
+      app.dropStatus = false;
+      app.foreground();
+      await app.advance(1000);
+      app.expect('Blocked');
+    });
+  await check('a second overdue timeout cannot keep an unverified card alive indefinitely',
+    {card:true,freezeAtReady:true,settings:{notify:false}}, async app => {
+      await app.advance(29900);
+      app.sleepMs = 53000;
+      app.dropStatus = false;
+      app.holdProbe = true;
+      await app.advance(200);
+      app.expect('Starting');
+      const queries = app.signals.filter(item => item === 'Query').length;
+      app.sleepMs += 40000;
+      await app.advance(35000);
+      app.expect('Failed');
+      assert.equal(app.signals.filter(item => item === 'Query').length, queries);
+      app.resumeProbe();
+      await app.advance(1000);
+      app.expect('Failed');
+    });
+  for (const mode of ['ready', 'probe', 'unresponsive']) {
+    await check('card: overdue deadline after process thaw during ' + mode, {
+      card:true, freezeAtReady:mode !== 'probe', holdFirst:mode === 'probe', settings:{notify:true}
+    }, async app => {
+      app.expect('Starting');
+      await app.advance(29900);
+      app.expect('Starting');
+      app.sleepMs = 53000;
+      app.dropStatus = mode === 'unresponsive';
+      await app.advance(200);
+      if (mode === 'unresponsive') {
+        app.expect('Starting');
+        await app.advance(7000);
+        app.expect('Failed');
+        assert.equal(app.noticeClosed, 1);
+        return;
+      }
+      app.expect('Connected');
+      assert.equal(app.noticeOpens, 1);
+      assert.equal(app.sockets, 1);
+      assert.equal(app.stopped, 0);
+      assert.ok(app.probes >= 2);
+      if (mode === 'probe') app.resumeProbe();
+      await app.advance(5000);
+      app.expect('Connected');
+    });
+  }
   for (const losePhase of ['Awaiting', 'Activate', 'AutoReady', 'Ready']) {
     await check('card recovers a dropped ' + losePhase + ' without duplicating the tunnel',
       { card:true, auto:losePhase === 'AutoReady', losePhase }, async app => {
@@ -651,7 +808,7 @@ async function main() {
     const late = app.lostPeer;
     await app.ui.disconnect();
     await app.advance(0);
-    await app.ui.connect(true);
+    await app.ui.connect({notify:false, killSwitch:false, hold:false});
     await app.advance(0);
     app.dropStatus = true;
     late();
@@ -1843,6 +2000,33 @@ async function reloadTests() {
     expectBlock(app);
     assert.equal(app.probes, 4);
   });
+  for (const lost of ['Query', 'Reloading']) {
+    await check('a lost discovery ' + lost + ' during reload still requires new tunnel proof', {
+      delayReload:true, settings:{killSwitch:true}
+    }, async app => {
+      app.ui.reload();
+      await app.advance(0);
+      app.ui.detach();
+      app.losePhase = lost;
+      await app.attach();
+      assert.equal(app.losePhase, '');
+      app.offline = true;
+      app.resumeReload();
+      await app.advance(2500);
+      expectBlock(app);
+      assert.equal(app.probes, 4);
+      assert.equal(app.sockets, 1);
+    });
+  }
+  for (const detach of [false, true]) {
+    const app = simulation({});
+    await app.attach();
+    if (detach) app.ui.detach();
+    await app.advance(60000);
+    assert.equal(app.signals.filter(item => item === 'Query').length, detach ? 1 : 3);
+    if (!detach) app.ui.detach();
+    console.log('PASS', detach ? 'detach cancels discovery retries' : 'idle discovery retries are bounded');
+  }
   for (const reattach of [false, true]) {
     await check('a timeout cannot release protection during ' + (reattach ? 'reattachment' : 'activation'), {
       delayReload: true, settings: { killSwitch: reattach }

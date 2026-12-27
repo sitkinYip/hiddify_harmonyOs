@@ -58,7 +58,7 @@ export class TunnelNotice {
   private taskActive: boolean = false;
 
   enable(bundle: string, enabled: boolean, proxy: boolean = false, session: string = '',
-    owner?: common.UIAbilityContext, onStop?: () => void, hold: boolean = false): void {
+    owner?: common.UIAbilityContext, onStop?: () => void, hold: boolean = false): Promise<void> {
     this.onStop = onStop;
     this.hold = hold;
     this.owner = proxy ? undefined : owner;
@@ -71,6 +71,7 @@ export class TunnelNotice {
     this.last = 0;
     this.next = 0;
     this.sample(0, 0);
+    return this.pending ?? Promise.resolve();
   }
 
   private removed(event: string): void {

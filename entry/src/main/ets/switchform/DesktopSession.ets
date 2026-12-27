@@ -280,7 +280,11 @@ class DesktopSession {
       const exit = config.chainGroup && config.chainStatus === 'extra_security' ?
         profiles.find((item: VpnProfile): boolean => item.id === config.chainProfileId && item.id !== profile.id) : undefined;
       this.setProfile(profile, config.serviceMode === 'proxy' && !config.killSwitch, '', cardExtras(config, profile, exit));
-      await this.controller.connect(true);
+      await this.controller.connect({
+        notify: config.notify === true,
+        killSwitch: !!config.killSwitch,
+        hold: !!config.killSwitch && config.killSwitchHold !== false
+      });
     } catch {
       if (epoch === this.epoch) {
         hilog.warn(0, 'Hiddify', 'Card operation unavailable');

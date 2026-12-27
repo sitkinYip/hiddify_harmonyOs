@@ -276,11 +276,11 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       const marker = message.parameters?.['marker'] as string;
-      if (marker && validVpnId(marker)) {
+      if (message.data && marker && validVpnId(marker)) {
         notify(this.bundle, STATUS, this.session, Signal.PeerAck, marker);
       }
       this.visible = message.parameters?.['detail'] !== 'hidden';
-      this.report();
+      this.report('', !message.data && marker && validVpnId(marker) ? marker : '');
       this.reportNetwork();
       return;
     }
@@ -816,17 +816,17 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
   }
 
-  private reportGuard(): void {
+  private reportGuard(discovery: string = ''): void {
     if (this.created && this.guard) {
-      notify(this.bundle, STATUS, this.session, Signal.Guarding);
+      notify(this.bundle, STATUS, this.session, Signal.Guarding, '', discovery);
     }
   }
 
-  private report(detail: string = ''): void {
+  private report(detail: string = '', discovery: string = ''): void {
     if (this.blocking && this.phase === Signal.Blocked) {
       // A native operation can still hold the borrowed fd. Acknowledge the
       // heartbeat without advertising a fully installed guard until it ends.
-      this.reportGuard();
+      this.reportGuard(discovery);
       return;
     }
     let value = detail;
@@ -853,7 +853,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         status = Signal.AutoReady;
       }
     }
-    notify(this.bundle, STATUS, this.session, status, value, this.reloadMarker);
+    notify(this.bundle, STATUS, this.session, status, value, discovery || this.reloadMarker);
     if (this.phase === Signal.Starting) {
       // A recreated UI missed acquire(). It must request a fault, not a
       // disconnect, if the in-flight operation exceeds its deadline.
