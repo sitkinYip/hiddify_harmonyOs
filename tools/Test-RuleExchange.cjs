@@ -152,7 +152,7 @@ async function checkFormats() {
 
 async function checkRoundTrip() {
   const config = exchange.applyRoutes(base, await preview(file(row)), [], true);
-  assert.ok(!config.bypassLan && !config.cnDirect && !config.splitDns);
+  assert.ok(config.bypassLan && config.cnDirect && config.splitDns);
   assert.deepEqual(config.ruleOrder.slice(1), settings.routingKeys(base));
   config.ruleSets = [
     { file: 'custom-local.srs', name: 'local', enabled: true, outbound: 'block' },
@@ -241,8 +241,63 @@ async function checkActions(config) {
   assert.deepEqual(page.config.ruleChoices, []);
   assert.ok(!page.config.ruleOrder.includes(key));
   page.openItem('builtin:bypassLan');
-  assert.ok(prompt.message.includes('192.168.0.0/16') && !page.config.bypassLan);
+  assert.ok(prompt.message.includes('192.168.0.0/16') && page.config.bypassLan);
   console.log('PASS live row copy, move, confirmed delete, last-filter cleanup and read-only built-ins');
+}
+
+async function checkRegions() {
+  assert.equal(settings.BUILTIN_FILES.length, model.FILE_LABELS.length);
+  assert.deepEqual(settings.routingKeys(base), settings.BUILTIN_ROUTES);
+  assert.equal(settings.routingKeys({...base, ruleOrder: undefined})[0], 'builtin:blockAds');
+  assert.ok(settings.validateSettings({...base, routeRegion:'../untrusted'}, self));
+  const custom = file({3:'dynamic', 2:true, 4:1, 5:['https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/country/geosite-{region}.srs']});
+  await assert.rejects(exchange.previewRoutes({...base,routeRegion:'other'},custom),/直连地区/);
+  const ru = await exchange.previewRoutes({...base,routeRegion:'ru'},custom);
+  assert.deepEqual(ru.items[0].rule.ruleSets,['geosite-ru.srs']);
+  const br = await exchange.previewRoutes({...base,routeRegion:'br'},custom);
+  assert.deepEqual(br.items[0].rule.ruleSets,[]);
+  assert.deepEqual(br.items[0].rule.domainSuffixes,['br']);
+  assert.deepEqual(br.downloads,[]);
+  const page = component('settings/SettingsPage',['changeRegion'],{});
+  Object.assign(page,{config:base,publish(next){valid(next);this.config=next;}});
+  for (const region of settings.ROUTE_REGIONS) {
+    page.changeRegion(region);
+    const state = page.config;
+    assert.equal(state.routeRegion,region);
+    const rows = model.routeItems(state);
+    const target = rows.find(row => row.key === 'builtin:bypassRegion');
+    if (region === 'other') {
+      assert.equal(target,undefined);
+      assert.ok(!settings.libraryUsed('cn',state));
+      continue;
+    }
+    const copy = model.editableRule(target);
+    assert.equal(settings.validateRule(copy),'');
+    assert.deepEqual(copy.ruleSets,settings.libraryFiles(region));
+    assert.ok(copy.ruleSets.includes('geoip-'+region+'.srs'));
+    if (['af','br','id','tr'].includes(region)) {
+      assert.deepEqual(copy.domainSuffixes,[region]);
+      assert.equal(copy.ruleSets.length,1);
+    }
+    const text = exchange.exportRoutes(state,false);
+    assert.doesNotMatch(text,/undefined|\[null/);
+    const plan = await exchange.previewRoutes(state,text);
+    assert.deepEqual(plan.downloads,[]);
+    const again = exchange.applyRoutes(state,plan,[],false);
+    valid(again);
+    assert.equal(again.routeRegion,region);
+    assert.deepEqual(model.editableRule(rows.find(row => row.key === 'builtin:blockAds')).ruleSets,
+      settings.libraryFiles('ads'));
+    assert.deepEqual(model.editableRule(rows.find(row => row.key === 'builtin:systemDirect')).ruleSets,
+      ['geosite-huawei.srs']);
+  }
+  page.changeRegion('cn');
+  assert.equal(page.config.routeRegion,'cn');
+  assert.ok(page.config.cnDirect);
+  const policy = {...base,routeRegion:'ru',killSwitch:true,killSwitchCustomRouting:false};
+  assert.ok(!settings.libraryUsed('ru',settings.effectiveSettings(policy)));
+  assert.equal(policy.cnDirect,true);
+  console.log('PASS regional order, Other, copied rule coverage, duplicate placeholder exclusions and kill switch');
 }
 
 async function checkStaging() {
@@ -312,6 +367,7 @@ async function checkInvalid() {
   await checkWant();
   await checkFormats();
   await checkActions(await checkRoundTrip());
+  await checkRegions();
   await checkStaging();
   await checkInvalid();
 })().catch(error => { console.error(error); process.exitCode = 1; });

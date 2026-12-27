@@ -1,4 +1,4 @@
-import { AppSettings, effectiveSettings, RuleSet } from '../settings/SettingsStore';
+import { AppSettings, effectiveSettings, RuleSet, regionLabel } from '../settings/SettingsStore';
 
 export interface CheckAddress {
   source?: string;
@@ -126,8 +126,8 @@ export function directRoutes(config: AppSettings): string[] {
   if (active.final === 'direct') {
     routes.push('默认直连');
   }
-  if (active.cnDirect) {
-    routes.push('国内直连');
+  if (active.cnDirect && active.routeRegion !== 'other') {
+    routes.push(active.routeRegion && active.routeRegion !== 'cn' ? regionLabel(active.routeRegion) + '直连' : '国内直连');
   }
   if (active.systemDirect) {
     routes.push('系统服务直连');

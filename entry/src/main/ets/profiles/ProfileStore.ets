@@ -37,8 +37,10 @@ interface CachedMeasurements {
 // Keep presentation-only preferences out of the route identity. Never persist
 // node names, test URLs or routing rules alongside numeric measurements.
 const PROBE_FIELDS: string[] = [
-  'dnsStrategy', 'directDnsStrategy', 'fakeDns', 'cnRevision', 'adsRevision',
+  'chainGroup',
+  'dnsStrategy', 'directDnsStrategy', 'fakeDns', 'ipv6Mode', 'resolveDestination', 'dnsFallback', 'cnRevision', 'adsRevision',
   'chainMode', 'chainConsent', 'psiphonRegion', 'directDns', 'cnDirect', 'splitDns', 'blockAds',
+  'routeRegion',
   'chainStatus', 'chainProfileId', 'chainNode', 'dns', 'ipv6', 'mtu', 'bypassLan', 'appMode', 'apps', 'final',
   'tlsFragment', 'tlsFragmentPackets', 'tlsFragmentSize', 'tlsFragmentSleep', 'tlsMixedSniCase',
   'tlsPadding', 'tlsPaddingSize', 'testUrl', 'timeoutMs', 'intervalSec', 'toleranceMs', 'concurrency',
@@ -227,6 +229,8 @@ function selectedNode(parsed: ParsedNodes, previous: string, keep?: KeepTop): st
 }
 
 export interface SessionProfile {
+  chainCount?: number;
+  chainRevision?: number;
   updatedAt?: number;
   hints?: ProfileHints;
   hasVpnLogin?: boolean;
@@ -257,9 +261,11 @@ interface ParsedNodes extends KeepKinds {
 }
 
 interface RuntimeOptions extends AppSettings {
+  chainKeepTop?: KeepRuntime;
   keepTop?: KeepRuntime;
   cnRevision?: string;
   adsRevision?: string;
+  libraryRevisions?: Record<string, string>;
   mainProfileId?: string;
   chainContent?: string;
 }
@@ -270,6 +276,7 @@ function runtimeOptions(config: AppSettings, refs: RuleVersions): RuntimeOptions
   options.intervalCustom = undefined;
   options.cnRevision = refs.cnRevision;
   options.adsRevision = refs.adsRevision;
+  options.libraryRevisions = refs.libraryRevisions;
   options.ruleSets = config.ruleSets?.map((rule: RuleSet): RuleSet => {
     return { enabled: rule.enabled, outbound: rule.outbound, file: rule.file };
   }) ?? [];
@@ -281,9 +288,11 @@ function runtimeOptions(config: AppSettings, refs: RuleVersions): RuntimeOptions
 // subscription or reuse a grant for another service.
 function prepareChain(options: RuntimeOptions): void {
   options.chainContent = undefined;
+  options.chainKeepTop = undefined;
   options.mainProfileId = undefined;
   options.chainMode = options.chainMode ?? 'profile';
   if (options.chainStatus === undefined || options.chainStatus === 'off') {
+    options.chainGroup = undefined;
     options.chainStatus = 'off';
     options.chainMode = 'profile';
     options.chainConsent = '';
@@ -301,6 +310,7 @@ function prepareChain(options: RuntimeOptions): void {
     return;
   }
   const provider = chainProvider(options.chainMode);
+  options.chainGroup = undefined;
   const region = options.psiphonRegion ?? '';
   if (!provider || typeof region !== 'string' || (region !== '' && !/^[A-Z]{2}$/.test(region))) {
     throw new Error(INVALID_CHAIN);
@@ -559,19 +569,35 @@ export class ProfileStore {
     }
     const extra = options.chainProfileId;
     const name = options.chainNode;
-    if (extra && name && name !== AUTO_NODE) {
+    if (extra && name && (name !== AUTO_NODE || options.chainGroup)) {
       options.mainProfileId = profile.id;
       if (extra === profile.id) {
-        if (profile.nodes.includes(name)) {
+        if (!options.chainGroup && profile.nodes.includes(name)) {
           return JSON.stringify(options);
         }
       } else {
         try {
           const db = await this.database();
-          const rows = await db.queryByStep('SELECT body, nodes, usage FROM profiles WHERE id=?', [extra]);
+          const rows = await db.queryByStep('SELECT body, nodes, usage, updated FROM profiles WHERE id=?', [extra]);
           try {
-            if (rows.goToNextRow() && (JSON.parse(rows.getString(1)) as string[]).includes(name)) {
+            if (rows.goToNextRow()) {
+              const nodes = JSON.parse(rows.getString(1)) as string[];
+              if (!nodes.length || (name !== AUTO_NODE && !nodes.includes(name))) {
+                throw new Error(STALE_CHAIN);
+              }
               const usage = JSON.parse(rows.getString(2)) as StoredUsage;
+              if (options.chainGroup) {
+                profile.chainCount = nodes.length;
+                profile.chainRevision = rows.getLong(3);
+                const group = keepSettings(usage.keepTop, usage.keepHeader);
+                if (group.countries.length) {
+                  group.regions = nodes.map((tag: string): string => nodeRegion(tag).toUpperCase());
+                }
+                options.chainKeepTop = group;
+              }
+              if (usage.protectedConfig || protectedContent(rows.getString(0))) {
+                profile.protectedConfig = true;
+              }
               if (usage.hasVpnLogin) {
                 profile.hasVpnLogin = true;
               }
@@ -581,7 +607,10 @@ export class ProfileStore {
           } finally {
             rows.close();
           }
-        } catch {
+        } catch (error) {
+          if ((error as Error).message === STALE_CHAIN) {
+            throw new Error(STALE_CHAIN);
+          }
           throw new Error(READ_CHAIN);
         }
       }
@@ -650,7 +679,7 @@ export class ProfileStore {
         }
       }
       const payload = JSON.stringify(options, PROBE_FIELDS) + JSON.stringify(config.rules) +
-        JSON.stringify(options.ruleSets) + JSON.stringify(options.ruleOrder) +
+        JSON.stringify(options.ruleSets) + JSON.stringify(options.ruleOrder) + JSON.stringify(options.libraryRevisions ?? {}) +
         JSON.stringify(options.ruleChoices) + String(config.systemDirect) + '#' + revision;
       return await core.digest(payload);
     } catch {

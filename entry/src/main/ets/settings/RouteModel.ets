@@ -1,9 +1,11 @@
 import core from 'libhiddify.so';
-import { AppSettings, BUILTIN_FILES, RuleChoice, RouteRule, RuleSet, routingKeys, newRule,
-  SYSTEM_SUFFIXES, BUILTIN_ROUTES, copySettings } from './SettingsStore';
+import { AppSettings, RuleChoice, RouteRule, RuleSet, routingKeys, newRule,
+  SYSTEM_SUFFIXES, BUILTIN_ROUTES, copySettings, libraryFiles, regionLabel, SUFFIX_REGIONS } from './SettingsStore';
 
 export const GROUP_MODES: string[] = ['all', 'contains', 'exact', 'regex'];
-export const FILE_LABELS: string[] = ['国内域名', '国内 IP', '国内域名补充', '广告域名', '广告域名补充'];
+export const FILE_LABELS: string[] = ['中国域名', '中国 IP', '中国域名补充', '广告域名', '广告域名补充',
+  '恶意软件域名', '钓鱼域名', '挖矿域名', '恶意软件 IP', '钓鱼 IP', '华为服务域名',
+  '伊朗域名', '伊朗 IP', '俄罗斯域名', '俄罗斯 IP', '阿富汗 IP', '印度尼西亚 IP', '土耳其 IP', '巴西 IP'];
 export const BUILTIN_LABELS: string[] = ['绕过局域网', '系统服务直连', '拦截广告', '国内直连'];
 export const LAN_RANGES: string[] = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8',
   '169.254.0.0/16', '224.0.0.0/4', '0.0.0.0/32', 'fc00::/7', 'fe80::/10', '::1/128', 'ff00::/8', '::/128'];
@@ -11,6 +13,7 @@ export const RULE_ACTIONS: string[] = ['proxy', 'direct', 'direct_with_fragment'
 export const RULE_ACTION_NAMES: string[] = ['代理', '直连', '分片直连', '拦截'];
 
 export interface RouteItem {
+  region?: string;
   key: string;
   name: string;
   enabled: boolean;
@@ -37,7 +40,11 @@ export function routeItems(config: AppSettings): RouteItem[] {
         case 'builtin:bypassLan': model.name = BUILTIN_LABELS[0]; model.enabled = config.bypassLan; break;
         case 'builtin:systemDirect': model.name = BUILTIN_LABELS[1]; model.enabled = !!config.systemDirect; break;
         case 'builtin:blockAds': model.name = BUILTIN_LABELS[2]; model.enabled = !!config.blockAds; break;
-        case 'builtin:bypassRegion': model.name = BUILTIN_LABELS[3]; model.enabled = !!config.cnDirect; break;
+        case 'builtin:bypassRegion':
+          model.region = config.routeRegion ?? 'cn';
+          model.name = model.region === 'cn' ? BUILTIN_LABELS[3] : regionLabel(model.region) + '直连';
+          model.enabled = !!config.cnDirect;
+          break;
       }
     }
     return model;
@@ -78,13 +85,18 @@ export function editableRule(item: RouteItem): RouteRule {
     rule.ruleSets = [item.set.file];
   } else if (item.key === 'builtin:blockAds') {
     rule.outbound = 'block';
-    rule.ruleSets = BUILTIN_FILES.slice(3);
+    rule.ruleSets = libraryFiles('ads');
   } else if (item.key === 'builtin:bypassRegion') {
-    rule.ruleSets = BUILTIN_FILES.slice(0, 3);
+    const region = item.region ?? 'cn';
+    rule.ruleSets = libraryFiles(region);
+    if (SUFFIX_REGIONS.includes(region)) {
+      rule.domainSuffixes = [region];
+    }
   } else if (item.key === 'builtin:bypassLan') {
     rule.ipCidrs = LAN_RANGES.slice();
   } else if (item.key === 'builtin:systemDirect') {
     rule.domainSuffixes = SYSTEM_SUFFIXES.slice();
+    rule.ruleSets = libraryFiles('system');
   }
   return rule;
 }

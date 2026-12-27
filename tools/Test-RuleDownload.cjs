@@ -1,4 +1,4 @@
-// Run Use-DevEco.ps1 first. Mock NetworkKit and the N-API boundary. Read only the five
+// Run Use-DevEco.ps1 first. Mock NetworkKit and the N-API boundary. Read only the
 // public SRS fixtures exercised by native/test/routing_windows.go, never the network.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -6,6 +6,11 @@ const path = require('node:path');
 const ts = require(path.join(process.env.DEVECO_SDK_HOME,
   'default/openharmony/ets/build-tools/ets-loader/node_modules/typescript'));
 const main = path.join(__dirname, '../entry/src/main');
+const settings = {};
+new Function('exports', 'require', ts.transpileModule(fs.readFileSync(path.join(main,
+  'ets/settings/SettingsStore.ets'), 'utf8'), {
+  compilerOptions: {target:ts.ScriptTarget.ES2021,module:ts.ModuleKind.CommonJS}
+}).outputText)(settings, () => ({}));
 const js = ts.transpileModule(fs.readFileSync(path.join(main, 'ets/settings/RuleDownload.ets'), 'utf8'), {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText;
@@ -22,7 +27,12 @@ const fixtures = [
   ['cn', 0, 'country/geoip-cn.srs', 'geoip-cn.srs'],
   ['cn', 1, 'geosite-cn.srs', 'geosite-cn-extra.srs'],
   ['ads', 0, 'block/geosite-category-ads-all.srs', 'geosite-ads.srs'],
-  ['ads', 1, 'geosite-category-ads-all.srs', 'geosite-ads-extra.srs']
+  ['ads', 1, 'geosite-category-ads-all.srs', 'geosite-ads-extra.srs'],
+  ...['geosite-malware','geosite-phishing','geosite-cryptominers','geoip-malware','geoip-phishing']
+    .map(name => ['ads', 0, 'block/'+name+'.srs', name+'.srs']),
+  ...['ir','ru','af','br','id','tr'].flatMap(key => (['ir','ru'].includes(key) ? ['geosite','geoip'] : ['geoip'])
+    .map(prefix => [key, 0, 'country/'+prefix+'-'+key+'.srs', prefix+'-'+key+'.srs'])),
+  ['system', 1, 'geosite-huawei.srs', 'geosite-huawei.srs']
 ].map(([group, repo, suffix, name]) => ({
   group, repo, suffix, name, bytes: fs.readFileSync(path.join(main, 'resources/rawfile/hdy-rules', name))
 }));
@@ -65,6 +75,7 @@ function fixture() {
     return 1;
   } };
   const kits = {
+    './SettingsStore': settings,
     '@kit.ArkTS': { util: { TextDecoder: { create: encoding => ({
       decodeToString: bytes => new TextDecoder(encoding).decode(bytes)
     }) } } },
@@ -125,7 +136,20 @@ async function versions() {
   assert.equal(t.requested.length, 0);
   await t.download('cn', 'https://untrusted.invalid/' + secret);
   t.verify();
-  console.log('PASS per-group snapshots, unchanged heads, either repo changed, 5 exact paths and byte payloads');
+  for (const group of ['system', 'ir','ru','af','br','id','tr']) {
+    const t = fixture();
+    const index = group === 'system' ? 1 : 0;
+    const expected = fixtures.filter(file => file.group === group);
+    const download = await t.download(group,'');
+    assert.equal(download.revision, t.heads[index]);
+    assert.deepEqual(t.requested.map(r => r.url),[meta(repos[index]),
+      ...expected.map(f => rawUrl(repos[index],t.heads[index],f.suffix))]);
+    assert.deepEqual(download.files.map(f => f.name), expected.map(f => f.name));
+    assert.equal(t.checked.length,expected.length);
+    t.verify();
+  }
+  assert.deepEqual([...settings.BUILTIN_FILES].sort(),fixtures.map(f => f.name).sort());
+  console.log('PASS per-group snapshots, unchanged heads, either repo changed, 19 exact paths and byte payloads');
 }
 
 async function failed(opts, message, count) {

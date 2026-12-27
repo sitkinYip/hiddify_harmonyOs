@@ -28,14 +28,34 @@ func validStrategy(value string) bool {
 	return valid
 }
 
+// The proxy endpoint may be reachable only on the other address family.
+// Prefer the direct DNS strategy without filtering endpoint addresses.
+func (s settings) bootstrapStrategy() option.DomainStrategy {
+	key := s.DirectDNSStrategy
+	if key == "" || key == "auto" {
+		key = s.IPv6Mode
+	}
+	switch key {
+	case "ipv6_only", "prefer_ipv6":
+		return option.DomainStrategy(C.DomainStrategyPreferIPv6)
+	case "ipv4_only", "prefer_ipv4":
+		return option.DomainStrategy(C.DomainStrategyPreferIPv4)
+	}
+	return option.DomainStrategy(C.DomainStrategyAsIS)
+}
+
 func (s settings) clientStrategy(server string) option.DomainStrategy {
 	if !s.IPv6 {
 		return option.DomainStrategy(C.DomainStrategyIPv4Only)
 	}
+	key := s.DNSStrategy
 	if server == "domestic" {
-		return option.DomainStrategy(strategies[s.DirectDNSStrategy])
+		key = s.DirectDNSStrategy
 	}
-	return option.DomainStrategy(strategies[s.DNSStrategy])
+	if key == "" || key == "auto" {
+		key = s.IPv6Mode
+	}
+	return option.DomainStrategy(strategies[key])
 }
 
 func (s settings) useFakeDNS() bool {

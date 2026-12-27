@@ -9,6 +9,7 @@ import { HdyKillSwitch, KILL_ROSE } from './KillSwitchEditor';
 import { HdyRuleSetsEditor } from './RuleSetsEditor';
 import { HdyRuleLibraryEditor } from './RuleLibraryEditor';
 import { HdyDnsEditor } from './DnsEditor';
+import { routeFamily, ROUTE_FAMILIES } from './SettingsStore';
 import { APP_MODES, APP_NAMES, EGRESS, EGRESS_NAMES, HdyChoice, HdySetting, RESOLVERS, RESOLVER_NAMES } from './SettingsWidgets';
 import { HdyRuleEditor } from './RuleEditor';
 import { HdyTuning } from './SettingsEditors';
@@ -16,8 +17,11 @@ import { HdyAppsEditor } from './AppsEditor';
 import { HdyChainEditor } from './ChainEditor';
 import { HdyAutoEditor, HdyTlsEditor } from './NetworkEditors';
 import { VpnProfile } from '../profiles/ProfileStore';
+import { BUILTIN_FILES, regionLabel, ROUTE_NAMES, ROUTE_REGIONS, setRegionalDns } from './SettingsStore';
+import { uiMaterial } from '@kit.ArkUI';
+import { nodeMaterial } from '../components/Material';
 
-const QUICK_NAMES: string[] = ['IPv6', '分应用路由', '绕过局域网', '默认出站', '远程 DNS', '路由规则'];
+const QUICK_NAMES: string[] = ['IPv6 路由', '分应用路由', '绕过局域网', '默认出站', '远程 DNS', '路由规则'];
 const THEME_MODES: string[] = ['system', 'light', 'dark'];
 const THEME_NAMES: string[] = ['跟随系统', '浅色模式', '深色模式'];
 
@@ -58,6 +62,7 @@ export struct SettingsPage {
   @State private errorText: string = '';
   @State private pending: boolean = false;
   private selfBundle: string = '';
+  private readonly regionSurface: uiMaterial.Material | undefined = nodeMaterial();
 
   aboutToAppear(): void {
     this.selfBundle = this.getUIContext().getHostContext()?.applicationInfo.name ?? 'com.sitkinyip.hiddify';
@@ -132,8 +137,8 @@ export struct SettingsPage {
       next.notify = enabled;
     } else if (key === 'haptics') {
       next.haptics = enabled;
-    } else {
-      next.ipv6 = enabled;
+    } else if (key === 'resolve') {
+      next.resolveDestination = enabled;
     }
     this.publish(next);
   }
@@ -239,7 +244,7 @@ export struct SettingsPage {
       case 'chain': return '链式代理';
       case 'kill': return '断网保护';
       case 'chainProfile': return '选择配置文件';
-      case 'chainNode': return '选择固定节点';
+      case 'chainNode': return '选择节点';
       case 'tls': return 'TLS 技巧';
       case 'advanced': return '高级';
       case 'auto': return '自动选择';
@@ -409,11 +414,33 @@ export struct SettingsPage {
       .id('hdy-setting-lan')
   }
 
+  private changeFamily(mode: string): void {
+    if (mode === routeFamily(this.config) || !ROUTE_FAMILIES.includes(mode)) {
+      return;
+    }
+    const apply = (): void => {
+      const next = copySettings(this.config);
+      next.ipv6Mode = mode;
+      next.ipv6 = mode !== 'ipv4_only';
+      this.publish(next);
+    };
+    if (!this.config.ipv6 && mode !== 'ipv4_only') {
+      this.getUIContext().showAlertDialog({
+        title: '启用 IPv6 路由？',
+        message: '部分节点没有 IPv6 出口，可能导致网站打不开。遇到问题时可切回「仅 IPv4」。',
+        primaryButton: { value: '取消', action: (): void => {} },
+        secondaryButton: { value: '启用', action: apply }
+      });
+    } else {
+      apply();
+    }
+  }
+
   @Builder
   v6() {
-    HdySetting({ label: 'IPv6', icon: $r('sys.symbol.network_acceleration'),
-      switchRow: true, checked: this.config.ipv6,
-      onSwitch: (next: boolean): void => this.changeSwitch('ipv6', next) })
+    this.caption('IPv6 路由')
+    HdyChoice({ options: ROUTE_FAMILIES, labels: ['仅 IPv4', '优先 IPv4', '优先 IPv6'],
+      choice: routeFamily(this.config), onPick: (mode: string): void => this.changeFamily(mode) })
       .id('hdy-setting-ipv6')
   }
 
@@ -480,11 +507,9 @@ export struct SettingsPage {
     } else {
       const source = editableRule(item);
       const matches = source.ipCidrs.concat(source.domainSuffixes);
-      if (item.key === 'builtin:blockAds') {
-        matches.push(...FILE_LABELS.slice(3));
-      } else if (item.key === 'builtin:bypassRegion') {
-        matches.push(...FILE_LABELS.slice(0, 3));
-      }
+      source.ruleSets?.forEach((file: string): void => {
+        matches.push(FILE_LABELS[BUILTIN_FILES.indexOf(file)] ?? file);
+      });
       this.getUIContext().showAlertDialog({
         title: item.name,
         message: RULE_ACTION_NAMES[RULE_ACTIONS.indexOf(source.outbound)] + ' · 内置规则\n' + matches.join('\n'),
@@ -516,8 +541,8 @@ export struct SettingsPage {
         case 'builtin:bypassLan': return '本地网络直连';
         case 'builtin:systemDirect': return '华为账号、推送和系统更新';
         case 'builtin:bypassRegion': return this.config.killSwitch && !this.config.killSwitchCustomRouting ?
-          '断网保护已暂停国内直连' : '大陆域名和 IP · 开启时启用 DNS 分流';
-        default: return '拒绝广告域名';
+          '断网保护已暂停地区直连' : '域名和 IP · 开启时启用 DNS 分流';
+        default: return '含恶意软件、钓鱼和挖矿规则';
       }
     }
     const rule = item.rule;
@@ -595,15 +620,64 @@ export struct SettingsPage {
     .padding({ top: 8, bottom: 8, left: 4 })
   }
 
+  private changeRegion(region: string): void {
+    if (this.pending || region === (this.config.routeRegion ?? 'cn') || !ROUTE_REGIONS.includes(region)) {
+      return;
+    }
+    const next = copySettings(this.config);
+    next.routeRegion = region;
+    setRegionalDns(next, region);
+    this.publish(next);
+  }
+
+  @Builder
+  regionMenu() {
+    Menu() {
+      ForEach(ROUTE_REGIONS, (key: string, index: number) => {
+        MenuItem({ content: ROUTE_NAMES[index] + (key === 'other' ? '' : ' (' + key + ')') })
+          .selected((this.config.routeRegion ?? 'cn') === key)
+          .selectIcon(true)
+          .id('hdy-route-region-' + key)
+          .onClick((): void => this.changeRegion(key))
+      }, (key: string): string => key)
+    }
+  }
+
+  @Builder
+  regionPicker() {
+    Row({ space: 12 }) {
+      Text('直连地区').fontSize(17).fontColor($r('app.color.ui_text')).layoutWeight(1)
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: 8 }) {
+          Text(regionLabel(this.config.routeRegion ?? 'cn')).maxLines(1).fontSize(15)
+            .fontColor($r('app.color.ui_accent')).textOverflow({ overflow: TextOverflow.Ellipsis })
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('13vp').fontColor([$r('app.color.ui_accent')])
+        }
+      }
+      .constraintSize({ minHeight: 44, maxWidth: '65%' })
+      .padding({ left: 16, right: 16 })
+      .backgroundColor($r('app.color.ui_container')).systemMaterial(this.regionSurface)
+      .animation({ duration: 180, curve: Curve.EaseOut })
+      .id('hdy-route-region').bindMenu(this.regionMenu)
+    }.width('100%').padding({ left: 4, right: 4 }).constraintSize({ minHeight: 60 })
+  }
+
   @Builder
   routingRows() {
     List() {
       ListItem() {
         Column() {
           this.appRoute()
+          HdySetting({ label: '路由前解析目标', icon: $r('sys.symbol.externaldrive'),
+            summary: this.config.fakeDns && this.config.final === 'proxy' ?
+              '使用 Fake DNS 时暂停解析' : '在匹配首条目标 IP 规则前解析域名',
+            switchRow: true, checked: this.config.resolveDestination ?? false,
+            onSwitch: (active: boolean): void => this.changeSwitch('resolve', active) }).id('hdy-setting-resolve')
+          this.v6()
           HdySetting({ label: '阻止代理流量使用 QUIC', icon: $r('sys.symbol.network_acceleration'),
             switchRow: true, checked: this.config.blockQuic ?? false,
             onSwitch: (active: boolean): void => this.changeSwitch('quic', active) }).id('hdy-setting-quic')
+          this.regionPicker()
           HdySetting({ label: '内置规则库', icon: $r('sys.symbol.arrow_clockwise'),
             summary: !this.config.ruleUpdateHours ? '手动更新' :
               (this.config.ruleUpdateHours === 24 ? '每天更新' : '每 ' + this.config.ruleUpdateHours / 24 + ' 天更新'),

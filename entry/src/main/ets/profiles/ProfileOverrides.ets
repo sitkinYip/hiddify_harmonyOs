@@ -120,6 +120,7 @@ export function applyProfileHints(config: ProfileRuntime, hints?: ProfileHints):
   if (hints.chain && hints.enabled.includes('chain') && (!config.chainStatus || config.chainStatus === 'off') &&
     chainProvider(hints.chain)) {
     config.chainMode = hints.chain;
+    config.chainGroup = undefined;
     config.chainStatus = 'extra_security';
     config.chainConsent = chainProvider(hints.chain);
     config.chainProfileId = '';

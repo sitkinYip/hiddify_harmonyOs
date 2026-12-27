@@ -2,6 +2,7 @@ import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import core from 'libhiddify.so';
+import { libraryFiles } from './SettingsStore';
 
 export interface RuleBytes {
   name: string;
@@ -124,15 +125,16 @@ async function rule(base: string, path: string, name: string): Promise<RuleBytes
   throw new Error(BAD_RULES);
 }
 
-// Resolve both heads once per group. Never use a moving ref or a URL
+// Resolve each needed head once per group. Never use a moving ref or a URL
 // supplied by a server or by the saved settings to retrieve the binaries.
 export async function downloadRules(group: string, previous: string): Promise<RuleDownload> {
-  if (group !== 'cn' && group !== 'ads') {
+  const members = libraryFiles(group);
+  if (members.length === 0) {
     throw new Error('不支持此规则库');
   }
-  const primary = await head(HIDDIFY);
-  const extra = await head(SAGER);
-  const revision = primary + '+' + extra;
+  const primary = group !== 'system' ? await head(HIDDIFY) : '';
+  const extra = ['cn', 'ads', 'system'].includes(group) ? await head(SAGER) : '';
+  const revision = [primary, extra].filter((sha: string): boolean => !!sha).join('+');
   const files: RuleBytes[] = [];
   if (previous === revision) {
     return { revision: revision, files: files };
@@ -143,9 +145,18 @@ export async function downloadRules(group: string, previous: string): Promise<Ru
     files.push(await rule(base, 'country/geosite-cn.srs', 'geosite-cn.srs'));
     files.push(await rule(base, 'country/geoip-cn.srs', 'geoip-cn.srs'));
     files.push(await rule(supplemental, 'geosite-cn.srs', 'geosite-cn-extra.srs'));
-  } else {
+  } else if (group === 'ads') {
     files.push(await rule(base, 'block/geosite-category-ads-all.srs', 'geosite-ads.srs'));
     files.push(await rule(supplemental, 'geosite-category-ads-all.srs', 'geosite-ads-extra.srs'));
+    for (const name of members.slice(2)) {
+      files.push(await rule(base, 'block/' + name, name));
+    }
+  } else if (group === 'system') {
+    files.push(await rule(supplemental, 'geosite-huawei.srs', 'geosite-huawei.srs'));
+  } else {
+    for (const name of members) {
+      files.push(await rule(base, 'country/' + name, name));
+    }
   }
   return { revision: revision, files: files };
 }

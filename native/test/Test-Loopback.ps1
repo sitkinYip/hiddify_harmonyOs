@@ -31,6 +31,8 @@ Copy-Item -LiteralPath "$PSScriptRoot\bandwidth_windows.go" -Destination "$dest\
 Copy-Item -LiteralPath "$PSScriptRoot\chain_windows.go" -Destination "$dest\chain_fixture.go" -Force
 Copy-Item -LiteralPath "$PSScriptRoot\provider_windows.go" -Destination "$dest\provider_fixture.go" -Force
 $files = @("$dest\loopback.go", "$dest\control.go", "$dest\bandwidth.go", "$dest\chain_fixture.go", "$dest\provider_fixture.go")
+Copy-Item -LiteralPath "$native\chain_group.go" -Destination $dest -Force
+$files += "$dest\chain_group.go"
 Copy-Item -LiteralPath "$native\journal.go","$PSScriptRoot\journal_windows.go" -Destination $dest -Force
 $files += "$dest\journal.go", "$dest\journal_windows.go"
 foreach ($name in 'routing','coverage','management','fake_dns','policy','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers') {

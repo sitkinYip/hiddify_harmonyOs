@@ -40,7 +40,8 @@ function compile(file, source = read(file)) {
     return result;
   };
 }
-const library = compile('ets/settings/BuiltinRules.ets')({});
+const settings = compile('ets/settings/SettingsStore.ets')({});
+const library = compile('ets/settings/BuiltinRules.ets')({'./SettingsStore':settings});
 const schedule = compile('ets/settings/RuleSchedule.ets');
 const worker = compile(declared.srcEntry);
 
@@ -79,7 +80,7 @@ function fixture() {
   const state = {
     context, clock, config: { ...enabled }, operations: [], reads: [], loads: 0,
     downloads: [], completed: [], calls: [], failure: new Set(), updates: 0, events: [],
-    status: { cn: library.emptyStatus(), ads: library.emptyStatus() }
+    status: Object.fromEntries(settings.LIBRARY_GROUPS.map(group => [group,library.emptyStatus()]))
   };
   async function inspect() {
     if (state.holdRead) await state.holdRead;
@@ -119,6 +120,7 @@ function fixture() {
       notify: (...args) => state.events.push(args)
     },
     './SettingsStore': {
+      ...settings,
       async loadSettings(ctx) {
         state.loads++;
         if (ctx !== context || state.failure.has('settings')) throw Error('settings unavailable');
@@ -409,6 +411,18 @@ async function extension() {
 }
 
 async function mainTest() {
+  const regional = fixture();
+  regional.configure({...enabled, blockAds:false, routeRegion:'other'});
+  await regional.clock.advance(3000);
+  assert.deepEqual(regional.downloads,[]);
+  regional.configure({...enabled, blockAds:false, routeRegion:'ir',systemDirect:true});
+  await regional.clock.advance(3000);
+  assert.deepEqual(regional.downloads,['system','ir']);
+  regional.configure({...enabled, blockAds:false, routeRegion:'id',systemDirect:true,
+    rules:[{enabled:true,ruleSets:['geoip-br.srs']}]});
+  await regional.clock.advance(3000);
+  assert.deepEqual(regional.downloads,['system','ir','id','br']);
+  regional.scheduler.stop();
   await registration();
   await registrationFailures();
   await foreground();

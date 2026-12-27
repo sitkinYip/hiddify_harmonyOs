@@ -88,6 +88,9 @@ func (s *session) close() error {
 	if s.nodes != nil {
 		s.nodes.shutdown()
 	}
+	if s.proxies != nil && s.proxies.chain != nil {
+		s.proxies.chain.shutdown()
+	}
 	if s.running != nil {
 		// Stop the service and then its observer goroutines.
 		defer s.cancel()

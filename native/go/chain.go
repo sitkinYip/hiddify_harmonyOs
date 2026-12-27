@@ -25,6 +25,7 @@ type chainPlan struct {
 	preferred int
 	blocked   []bool
 	hop       option.Outbound
+	group     *chainGroup
 }
 
 // Keep the profile and original endpoint key across private tag rewrites,
@@ -40,6 +41,9 @@ func (p chainPlan) bindLogin(tag, profile string, vertex *profileVertex) {
 func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, int) {
 	plan := chainPlan{initial: selected, preferred: -1, blocked: make([]bool, len(nodes))}
 	plan.logins = make(map[string]vpnHint)
+	if s.ChainGroup && (s.ChainStatus == config.ChainStatusOff || s.ChainMode != config.ChainModeProfile || !s.ChainKeepTop.valid()) {
+		return plan, badChain
+	}
 	switch s.ChainStatus {
 	case config.ChainStatusOff:
 	case config.ChainStatusExtraSecurity, config.ChainStatusUnblocker:
@@ -57,7 +61,7 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 			}
 			break
 		}
-		if s.ChainProfileID == "" || s.MainProfileID == "" || s.ChainNode == "" || s.ChainNode == autoTag {
+		if s.ChainProfileID == "" || s.MainProfileID == "" || s.ChainNode == "" || (!s.ChainGroup && s.ChainNode == autoTag) {
 			return plan, badChain
 		}
 		source := nodes
@@ -67,6 +71,12 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 			if code != ok {
 				return plan, badChain
 			}
+		}
+		if s.ChainGroup {
+			if code := plan.planGroup(s, nodes, source, selected); code != ok {
+				return plan, code
+			}
+			break
 		}
 		for _, node := range source {
 			if node.Tag == s.ChainNode {
@@ -152,6 +162,12 @@ func (p chainPlan) normalize(ctx context.Context, nodes *option.Options, s setti
 		hop.Warp.Endpoint = config.WarpEndpointProfile
 		hop.Psiphon.Region = s.PsiphonRegion
 		hop.Psiphon.Scanner = &config.ChainPsiphonScannerOptions{Enabled: new(bool)}
+	} else if p.group != nil {
+		content, err := p.group.content(ctx, s)
+		if err != nil {
+			return nil, badChain
+		}
+		hop.Profile.Content = content
 	} else if p.hop.Options != nil {
 		// Pass only the explicitly pinned member to Hiddify's profile-hop builder.
 		// Never send a profile path, a subscription URL, or user routing rules.
@@ -263,6 +279,15 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 		if !s.fixedProvider() {
 			expected, detour = s.providerTag(), s.providerTag()
 		}
+	} else if p.group != nil {
+		second, code := p.buildGroup(s, cfg, normalized, &result[0])
+		if code != ok {
+			return nil, code
+		}
+		result = append(result, second...)
+		if s.ChainStatus == config.ChainStatusUnblocker {
+			expected, detour = config.ChainHopTag(s.ChainStatus, config.ChainModeProfile), chainSelectorTag
+		}
 	} else if p.hop.Options != nil {
 		group := config.ChainHopTag(s.ChainStatus, config.ChainModeProfile)
 		tag := config.ChainProfileMemberTag(group, pinnedTag)
@@ -349,7 +374,7 @@ func (s settings) prepare(out *option.Outbound, expected, detour, tag string) bo
 	d.NetworkStrategy = nil
 	d.NetworkType = nil
 	d.FallbackNetworkType = nil
-	d.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+	d.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap", Strategy: s.bootstrapStrategy()}
 	d.Detour = detour
 	if detour != "" && s.ChainStatus == config.ChainStatusExtraSecurity {
 		// In this order the upstream hop passes the exit's hostname to

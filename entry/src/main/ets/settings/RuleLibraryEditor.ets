@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { AppSettings, copySettings, RULE_UPDATE_INTERVALS } from './SettingsStore';
+import { AppSettings, copySettings, RULE_UPDATE_INTERVALS, LIBRARY_GROUPS, libraryUsed, regionLabel } from './SettingsStore';
 import { emptyStatus, isUpdating, libraryStatus, LIBRARY_UPDATED, RuleStatus, updateLibrary } from './BuiltinRules';
 import { autoLibraries, registeredWork } from './RuleSchedule';
 
@@ -18,8 +18,7 @@ export struct HdyRuleLibraryEditor {
   @Prop config: AppSettings;
   onSave: (data: AppSettings) => Promise<boolean> = async (): Promise<boolean> => false;
   onRulesUpdated?: () => void;
-  @State private china: RuleStatus = emptyStatus();
-  @State private ads: RuleStatus = emptyStatus();
+  @State private statuses: Record<string, RuleStatus> = {};
   @State private current: string = '';
   @State private saving: boolean = false;
   @State private issue: string = '';
@@ -40,6 +39,28 @@ export struct HdyRuleLibraryEditor {
     return this.getUIContext().getHostContext() as common.Context;
   }
 
+  private groups(): string[] {
+    // Show the selected region and any additional regional files referenced
+    // explicitly by custom rules. Never download all countries on activation.
+    const selected = this.config.routeRegion ?? 'cn';
+    return LIBRARY_GROUPS.filter(group => group === selected || group === 'ads' || group === 'system' ||
+      libraryUsed(group, this.config));
+  }
+
+  private title(group: string): string {
+    if (group === 'ads') {
+      return '广告与威胁拦截';
+    }
+    if (group === 'system') {
+      return '系统服务直连';
+    }
+    return group === 'cn' ? '国内直连' : regionLabel(group) + '直连';
+  }
+
+  private pendingAny(): boolean {
+    return this.groups().some(group => this.pending(group));
+  }
+
   private async read(): Promise<void> {
     if (this.closed) {
       return;
@@ -47,12 +68,13 @@ export struct HdyRuleLibraryEditor {
     clearTimeout(this.refreshTimer);
     try {
       const ctx = this.context();
-      const cn = await libraryStatus(ctx, 'cn');
-      const ads = await libraryStatus(ctx, 'ads');
+      const statuses: Record<string, RuleStatus> = {};
+      for (const group of this.groups()) {
+        statuses[group] = await libraryStatus(ctx, group);
+      }
       const scheduled = !autoLibraries(this.config) || !!await registeredWork();
       if (!this.closed) {
-        this.china = cn;
-        this.ads = ads;
+        this.statuses = statuses;
         this.scheduled = scheduled;
       }
     } catch {
@@ -60,7 +82,7 @@ export struct HdyRuleLibraryEditor {
     }
     if (!this.closed && !this.current) {
       // A timed update may run while this page is open, in a different process.
-      const busy = isUpdating(this.china, Date.now()) || isUpdating(this.ads, Date.now());
+      const busy = this.pendingAny();
       clearTimeout(this.refreshTimer);
       this.refreshTimer = setTimeout((): void => { this.read(); }, busy ? 1500 : 12000);
     }
@@ -86,7 +108,7 @@ export struct HdyRuleLibraryEditor {
   }
 
   private status(group: string): RuleStatus {
-    return group === 'cn' ? this.china : this.ads;
+    return this.statuses[group] ?? emptyStatus();
   }
 
   private pending(group: string): boolean {
@@ -117,10 +139,10 @@ export struct HdyRuleLibraryEditor {
     const messages: string[] = [];
     let changed = false;
     try {
-      for (const key of group === 'all' ? ['cn', 'ads'] : [group]) {
+      for (const key of group === 'all' ? this.groups() : [group]) {
         const result = await this.updateOne(ctx, key);
         changed = changed || result === LIBRARY_UPDATED;
-        messages.push((key === 'cn' ? '国内直连' : '广告拦截') + result);
+        messages.push(this.title(key) + result);
       }
     } finally {
       this.current = '';
@@ -174,8 +196,9 @@ export struct HdyRuleLibraryEditor {
 
   build() {
     Column() {
-      this.library('cn', '国内直连')
-      this.library('ads', '广告拦截')
+      ForEach(this.groups(), (group: string) => {
+        this.library(group, this.title(group))
+      }, (group: string): string => group)
       Divider().color($r('app.color.ui_divider')).margin({ top: 10, bottom: 10 })
       Row({ space: 10 }) {
         Text('自动更新').fontColor($r('app.color.ui_text')).fontSize(17).layoutWeight(1)
@@ -193,12 +216,12 @@ export struct HdyRuleLibraryEditor {
           '系统暂未安排后台任务，将在应用回到前台时检查更新。')
           .fontSize(13).fontColor($r('app.color.ui_secondary')).margin({ left: 4, right: 4, top: 2 })
       }
-      if (this.issue && this.issue !== this.china.failure && this.issue !== this.ads.failure) {
+      if (this.issue && !this.groups().some(group => this.status(group).failure === this.issue)) {
         Text(this.issue).fontSize(14).fontColor($r('app.color.ui_error')).margin({ top: 12, left: 4 })
       }
       Button(this.current ? '正在更新…' : '全部更新').height(48).width('100%').id('hdy-library-all')
         .fontColor($r('app.color.ui_control')).backgroundColor($r('app.color.ui_accent'))
-        .enabled(!this.saving && !this.pending('cn') && !this.pending('ads'))
+        .enabled(!this.saving && !this.pendingAny())
         .margin({ top: 24 }).onClick((): void => { this.update('all'); })
     }
     .width('100%').alignItems(HorizontalAlign.Start)

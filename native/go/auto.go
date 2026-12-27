@@ -143,7 +143,7 @@ func registerAuto(ctx context.Context) bool {
 		return false
 	}
 	outbound.Register(registry, C.TypeBalancer, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, opts option.BalancerOutboundOptions) (adapter.Outbound, error) {
-		if tag != balanceTag && !strings.HasPrefix(tag, ruleTagPrefix) {
+		if tag != balanceTag && tag != chainBalanceTag && !strings.HasPrefix(tag, ruleTagPrefix) {
 			return balancer.NewLoadBalance(ctx, router, logger, tag, opts)
 		}
 		connections := service.FromContext[adapter.ConnectionManager](ctx)

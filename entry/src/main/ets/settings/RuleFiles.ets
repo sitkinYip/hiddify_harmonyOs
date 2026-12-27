@@ -3,7 +3,7 @@ import { util } from '@kit.ArkTS';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import core from 'libhiddify.so';
-import { AppSettings, RuleSet, validTarget } from './SettingsStore';
+import { AppSettings, RuleSet, validTarget, LIBRARY_GROUPS, libraryUsed, libraryFiles } from './SettingsStore';
 
 const LIMIT = 12 * 1024 * 1024;
 const INVALID = '请选择有效的 sing-box 域名或 IP 规则集（JSON 或 SRS，最大 12 MB）';
@@ -52,11 +52,10 @@ export async function writeAtomic(path: string, data: ArrayBuffer): Promise<void
 // only complete files, including during simultaneous cold starts.
 export async function ensureRules(context: common.Context, config: AppSettings): Promise<void> {
   const names: string[] = [];
-  if (config.cnDirect || config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => file.includes('-cn')))) {
-    names.push('geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs');
-  }
-  if (config.blockAds || config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => file.includes('-ads')))) {
-    names.push('geosite-ads.srs', 'geosite-ads-extra.srs');
+  for (const group of LIBRARY_GROUPS) {
+    if (libraryUsed(group, config)) {
+      names.push(...libraryFiles(group));
+    }
   }
   if (names.length === 0) {
     return;
@@ -65,7 +64,7 @@ export async function ensureRules(context: common.Context, config: AppSettings):
     const dir = await ruleFolder(context);
     for (const name of names) {
       const path = dir + '/' + name;
-      const marker = path + (name.endsWith('-extra.srs') ? '.e3b748b8' : '.567707f1');
+      const marker = path + (name.endsWith('-extra.srs') || name === 'geosite-huawei.srs' ? '.e3b748b8' : '.567707f1');
       if (!await fileIo.access(marker) || !await fileIo.access(path) || (await fileIo.stat(path)).size <= 0) {
         const bytes = await context.resourceManager.getRawFileContent('hdy-rules/' + name);
         await writeAtomic(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));

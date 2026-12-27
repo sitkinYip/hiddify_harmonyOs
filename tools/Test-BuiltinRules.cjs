@@ -17,8 +17,9 @@ function compile(name) {
 }
 const build = compile('BuiltinRules');
 const buildFiles = compile('RuleFiles');
-const names = { cn: ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs'],
-  ads: ['geosite-ads.srs', 'geosite-ads-extra.srs'] };
+const settings = {};
+compile('SettingsStore')(settings, () => ({}), Date);
+const names = Object.fromEntries(settings.LIBRARY_GROUPS.map(group => [group, settings.libraryFiles(group)]));
 const hour = 3600000;
 const minute = 60000;
 const automatic = { cnDirect: true, blockAds: true, ruleUpdateHours: 24 };
@@ -115,7 +116,7 @@ function fixture() {
   }
   const ruleFiles = {};
   const kits = {
-    './SettingsStore': {databaseName: async (ctx, name) => name},
+    './SettingsStore': {...settings, databaseName: async (ctx, name) => name},
     '@kit.ArkData': { relationalStore }, '@kit.ArkTS': { util: { generateRandomUUID: randomUUID } },
     '@kit.CoreFileKit': { fileIo }, './RuleFiles': ruleFiles, './RuleDownload': { downloadRules }
   };
@@ -181,7 +182,7 @@ async function scheduling() {
   assert.equal(t.writes, 3);
   assert.equal(await t.update('ads', automatic), '已更新');
   const ads = await t.status('ads');
-  assert.deepEqual(ads.sizes, [5, 6]);
+  assert.deepEqual(ads.sizes, [5, 6, 7, 8, 9, 10, 11]);
   assert.deepEqual(await t.instance().ruleVersions(ctx, automatic),
     { cnRevision: cn.generation, adsRevision: ads.generation });
   assert.deepEqual(await api.ruleVersions(ctx, { blockAds: true }), { cnRevision: '', adsRevision: ads.generation });
@@ -318,13 +319,36 @@ async function cancellation() {
   assert.equal(paused.checked, old.checked);
   assert.equal(paused.generation, old.generation);
   assert.ok(t.api.isLibraryDue('ads', automatic, paused, t.now));
-  assert.equal(t.writes, 2);
+  assert.equal(t.writes, names.ads.length);
   t.wait = undefined;
   assert.equal(await t.update('ads', automatic), '已更新');
   assert.equal(t.requests.length, 3);
   assert.equal((await t.status('ads')).revision, t.revision);
   t.done();
   console.log('PASS cancellation releases the lock, preserves the last attempt and permits immediate automatic retry');
+}
+
+async function regionalLibraries() {
+  const t = fixture();
+  await t.update('ads');
+  const ads = await t.status('ads');
+  t.replace('ads', {...ads, sizes: ads.sizes.slice(0,2)});
+  assert.equal((await t.status('ads')).generation,'');
+  assert.equal((await t.api.ruleVersions(ctx, automatic)).adsRevision,'');
+  assert.equal(await t.update('ads',automatic),'已更新');
+  assert.equal(t.requests.at(-1).previous,'');
+  assert.equal((await t.status('ads')).sizes.length,7);
+  const live = {...automatic,blockAds:false,routeRegion:'ru',systemDirect:true,
+    rules:[{enabled:true,ruleSets:['geoip-br.srs']}]};
+  assert.equal(await t.update('cn', live),'');
+  const versions = {};
+  for (const key of ['ru','system','br']) {
+    assert.equal(await t.update(key, live),'已更新');
+    versions[key] = (await t.status(key)).generation;
+  }
+  assert.deepEqual(await t.api.ruleVersions(ctx, live), {cnRevision:'',adsRevision:'',libraryRevisions:versions});
+  t.done();
+  console.log('PASS old ad cache fallback, custom built-in references and independent regional revisions');
 }
 
 async function recovery() {
@@ -386,5 +410,6 @@ async function recovery() {
   await rollback();
   await race();
   await cancellation();
+  await regionalLibraries();
   await recovery();
 })().catch(error => { console.error(error); process.exitCode = 1; });

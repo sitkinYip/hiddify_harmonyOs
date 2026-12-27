@@ -677,6 +677,31 @@ async function main() {
     assert.doesNotMatch(JSON.stringify(app.db.prepare('SELECT * FROM profiles').all()), /FAKE_TEST_HWID/);
   });
 
+  await check('independent hop uses its own revision, Keep Top and selected index, and never writes the main choice', async app => {
+    const extra = await app.ui.importProfile('PRIVATE_ORIGINAL', 'hop');
+    const main = await app.ui.importProfile('PRIVATE_LOCAL','main');
+    const config = {chainStatus:'extra_security',chainGroup:true,chainProfileId:extra.id,chainMode:'profile',chainNode:'#hdy-auto#'};
+    const active = await app.extension.active();
+    const runtime = JSON.parse(await app.extension.nativeSettings(active,config));
+    assert.equal(runtime.chainContent,'PRIVATE_ORIGINAL');
+    assert.equal(active.chainCount,names.length);
+    assert.equal(active.chainRevision,extra.updatedAt);
+    assert.equal(runtime.chainGroup,true);
+    assert.equal(runtime.chainKeepTop.follow,true);
+    assert.equal(runtime.chainNode,'#hdy-auto#');
+    assert.equal(config.chainContent,undefined);
+    assert.equal(config.chainKeepTop,undefined);
+    const pinned = {...config,chainNode:names[1]};
+    assert.equal(JSON.parse(await app.extension.nativeSettings(active,pinned)).chainNode,names[1]);
+    assert.notEqual(await app.ui.measurementKey(config),await app.ui.measurementKey(pinned));
+    assert.equal((await app.ui.active()).id,main.id);
+    assert.equal((await app.ui.active()).selected,'Local');
+    await fails(app.extension.nativeSettings(active,{...config,chainProfileId:main.id}), /已失效/);
+    await fails(app.extension.nativeSettings(active,{...pinned,chainNode:'missing'}), /已失效/);
+    await app.ui.remove(extra.id);
+    await fails(app.extension.nativeSettings(active,config), /已失效/);
+  });
+
   await check('chain bodies are resolved only at runtime and stale nodes do not fall back', async app => {
     const extra = await app.ui.importProfile('PRIVATE_LOCAL', '');
     const main = await app.ui.importProfile('PRIVATE_ORIGINAL', '');

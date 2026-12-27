@@ -84,6 +84,8 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 }
 
 type proxySet struct {
+	chain       *controller
+	secondary   bool
 	rulePools   map[string]*rulePool
 	keep        *keepPlan
 	connections connectionBook
@@ -164,7 +166,7 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 
 func launchProxy(ctx context.Context, s *session, cfg *option.Options, options settings, plan chainPlan) (*session, int) {
 	initial := plan.initial
-	if (options.usesBalancer() || len(options.pools) > 0) && !registerAuto(ctx) {
+	if (options.usesBalancer() || len(options.pools) > 0 || plan.group != nil) && !registerAuto(ctx) {
 		return nil, buildFailed
 	}
 	// Use the upstream daemon lifecycle directly. The higher-level StartService
@@ -186,7 +188,16 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 	if options.fixedProvider() {
 		target = options.providerTag()
 	}
-	selector, valid := manager.Default().(*group.Selector)
+	main := manager.Default()
+	if plan.group != nil && options.ChainStatus == config.ChainStatusExtraSecurity {
+		// In this direction the terminal route is the second selector. Its
+		// members all dial through the private main selector, never direct.
+		if main == nil || main.Tag() != selectedTag {
+			return nil, badChain
+		}
+		main, _ = manager.Outbound(chainMainTag)
+	}
+	selector, valid := main.(*group.Selector)
 	if !valid || !selector.SelectOutbound(target) || selector.Selected("tcp").Tag() != target {
 		return nil, selectorFailed
 	}
@@ -237,6 +248,12 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 			return nil, selectorFailed
 		}
 		pool.live = g
+	}
+	if plan.group != nil {
+		if !plan.group.attach(manager, p, options) {
+			return nil, badChain
+		}
+		p.chain.run()
 	}
 	s.proxies = p
 	return s, ok

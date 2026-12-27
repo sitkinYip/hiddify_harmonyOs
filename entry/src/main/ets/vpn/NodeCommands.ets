@@ -58,8 +58,13 @@ function validIndex(index: number): boolean {
   return Number.isInteger(index) && index >= -1 && index < LIMIT;
 }
 
+function chainCommand(op: string): boolean {
+  return ['chainSelect', 'chainStatus', 'chainTest', 'chainCancel', 'chainRollback'].includes(op);
+}
+
 function allowed(op: string, index: number): boolean {
-  return ['test', 'speed', 'clearSpeed', 'cancel', 'status', 'select', 'wake'].includes(op) && validIndex(index);
+  return (chainCommand(op) || ['test', 'speed', 'clearSpeed', 'cancel', 'status', 'select', 'wake'].includes(op)) &&
+    validIndex(index);
 }
 
 function numbers(values: number[]): number[] {
@@ -106,11 +111,12 @@ export class NodeClient {
     }
     const id = util.generateRandomUUID();
     const request: Request = { id: id, op: op, index: index };
-    if (info || op === 'speed') {
+    if (info || op === 'speed' || chainCommand(op)) {
       request.detail = detail;
     }
     return new Promise<string>((resolve) => {
-      const timeout = info && /"op"\s*:\s*"routeTest"/.test(detail) ? 18000 : (op === 'select' ? 15000 : 6000);
+      const timeout = info && /"op"\s*:\s*"routeTest"/.test(detail) ? 18000 :
+        (op === 'select' || op === 'chainSelect' ? 15000 : 6000);
       const timer = setTimeout(() => this.finish(id, failure(24)), timeout);
       this.pending.set(id, { op: op, timer: timer, parts: new Map<number, string>(), count: 0, resolve: resolve });
       notify(bundle, COMMAND, session, Signal.NodeRequest, JSON.stringify(request));
@@ -187,6 +193,8 @@ export class SessionNodes {
   private readonly store: ProfileStore;
   private readonly profileId: string;
   private readonly nodes: string[];
+  private readonly chainCount: number;
+  private readonly chainRevision: string;
   private readonly failed: () => void;
   private closed: boolean = false;
   private switching: boolean = false;
@@ -196,6 +204,8 @@ export class SessionNodes {
     this.hidden = !!profile.protectedConfig;
     this.profileId = profile.id;
     this.nodes = profile.nodes;
+    this.chainCount = profile.chainCount ?? 0;
+    this.chainRevision = String(profile.chainRevision ?? 0);
     this.failed = failed;
   }
 
@@ -244,11 +254,23 @@ export class SessionNodes {
   }
 
   private async dispatch(op: string, index: number, detail: string = ''): Promise<Result> {
-    if (this.closed || !allowed(op, index) || index >= this.nodes.length) {
+    const chain = chainCommand(op);
+    if (this.closed || !allowed(op, index) || index >= (chain ? this.chainCount : this.nodes.length)) {
       return failure(20);
+    }
+    if (chain && (!this.chainCount || detail !== this.chainRevision)) {
+      return failure(26);
     }
     if (this.switching && op !== 'cancel') {
       return failure(23);
+    }
+    if (op === 'chainSelect' || op === 'chainRollback') {
+      this.switching = true;
+      try {
+        return await invoke(op, index);
+      } finally {
+        this.switching = false;
+      }
     }
     if (op !== 'select') {
       return invoke(op, index, detail);

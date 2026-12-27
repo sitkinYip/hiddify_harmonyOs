@@ -2,12 +2,12 @@ import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
-import { AppSettings, databaseName } from './SettingsStore';
+import { AppSettings, databaseName, libraryFiles, LIBRARY_GROUPS, libraryUsed } from './SettingsStore';
 import { downloadRules, RuleDownload } from './RuleDownload';
 import { ruleFolder, writeAtomic } from './RuleFiles';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const REVISIONS = /^[0-9a-f]{40}\+[0-9a-f]{40}$/;
+const REVISIONS = /^[0-9a-f]{40}(\+[0-9a-f]{40})?$/;
 const LOCK_MS = 5 * 60 * 1000;
 const RETRY_MS = 30 * 60 * 1000;
 const STORAGE_ERROR = '无法读写规则库，请检查设备存储';
@@ -29,6 +29,7 @@ export interface RuleStatus {
 export interface RuleVersions {
   cnRevision: string;
   adsRevision: string;
+  libraryRevisions?: Record<string, string>;
 }
 
 interface SavedState {
@@ -42,11 +43,9 @@ export function emptyStatus(): RuleStatus {
 }
 
 function members(group: string): string[] {
-  if (group === 'cn') {
-    return ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs'];
-  }
-  if (group === 'ads') {
-    return ['geosite-ads.srs', 'geosite-ads-extra.srs'];
+  const files = libraryFiles(group);
+  if (files.length) {
+    return files;
   }
   throw new Error('没有此规则库');
 }
@@ -57,7 +56,7 @@ export function isUpdating(status: RuleStatus, now: number): boolean {
 
 export function isLibraryDue(group: string, config: AppSettings, status: RuleStatus, now: number): boolean {
   const hours = config.ruleUpdateHours ?? 120;
-  if (!hours || !(group === 'cn' ? config.cnDirect : config.blockAds) || isUpdating(status, now)) {
+  if (!hours || !libraryUsed(group, config) || isUpdating(status, now)) {
     return false;
   }
   if (status.attempted > status.checked && now >= status.attempted && now - status.attempted < RETRY_MS) {
@@ -74,7 +73,7 @@ async function open(context: common.Context): Promise<relationalStore.RdbStore> 
       name: await databaseName(context, 'rule-library.db'), securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
     });
     await store.executeSql('CREATE TABLE IF NOT EXISTS libraries (kind TEXT PRIMARY KEY, payload TEXT NOT NULL)');
-    for (const group of ['cn', 'ads']) {
+    for (const group of LIBRARY_GROUPS) {
       await store.executeSql('INSERT OR IGNORE INTO libraries (kind, payload) VALUES (?, ?)',
         [group, JSON.stringify(emptyStatus())]);
     }
@@ -107,7 +106,8 @@ async function load(context: common.Context, group: string): Promise<SavedState>
       const status = JSON.parse(raw) as RuleStatus;
       if (!status || !Array.isArray(status.sizes) ||
         (status.generation && (!UUID.test(status.generation) || !REVISIONS.test(status.revision) ||
-        status.sizes.length !== files.length)) || (status.previous && !UUID.test(status.previous))) {
+        (status.sizes.length !== files.length && !(group === 'ads' && status.sizes.length === 2)))) ||
+        (status.previous && !UUID.test(status.previous))) {
         throw new Error(STORAGE_ERROR);
       }
       return { raw: raw, status: status };
@@ -145,7 +145,9 @@ function filename(root: string, token: string, name: string): string {
 }
 
 async function present(context: common.Context, group: string, status: RuleStatus): Promise<boolean> {
-  if (!status.generation) {
+  // A pre-upgrade ad generation contains two files and cannot supply all
+  // threat categories. Use the bundled group until the next full download.
+  if (!status.generation || status.sizes.length !== members(group).length) {
     return false;
   }
   try {
@@ -189,20 +191,25 @@ export async function libraryStatus(context: common.Context, group: string): Pro
 
 export async function ruleVersions(context: common.Context, config: AppSettings): Promise<RuleVersions> {
   const result: RuleVersions = { cnRevision: '', adsRevision: '' };
-  for (const group of ['cn', 'ads']) {
-    if ((group === 'cn' ? config.cnDirect : config.blockAds) ||
-      config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => file.includes('-' + group)))) {
+  const versions: Record<string, string> = {};
+  for (const group of LIBRARY_GROUPS) {
+    if (libraryUsed(group, config)) {
       try {
         const current = await libraryStatus(context, group);
         if (group === 'cn') {
           result.cnRevision = current.generation;
-        } else {
+        } else if (group === 'ads') {
           result.adsRevision = current.generation;
+        } else if (current.generation) {
+          versions[group] = current.generation;
         }
       } catch {
         // The bundled set is independent of update storage.
       }
     }
+  }
+  if (Object.keys(versions).length > 0) {
+    result.libraryRevisions = versions;
   }
   return result;
 }

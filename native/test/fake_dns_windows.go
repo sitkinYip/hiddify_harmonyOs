@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 )
 
@@ -48,13 +49,13 @@ func testRevisions(dir string) error {
 	if err := os.MkdirAll(dest, 0700); err != nil {
 		return err
 	}
-	for _, name := range []string{"geosite-cn.srs", "geoip-cn.srs", "geosite-cn-extra.srs", "geosite-ads.srs", "geosite-ads-extra.srs"} {
+	for _, name := range append(append([]string{}, bundledRules["cn"]...), bundledRules["ads"]...) {
 		data, err := os.ReadFile(filepath.Join(os.Getenv("HIDDIFY_TEST_RULES"), name))
 		if err != nil {
 			return err
 		}
 		rev := testCN
-		if strings.Contains(name, "-ads") {
+		if !strings.Contains(name, "-cn") {
 			rev = testAds
 		}
 		if err = os.WriteFile(filepath.Join(dest, "builtin-"+rev+"-"+name), data, 0600); err != nil {
@@ -347,6 +348,117 @@ func (f *dnsFixture) checkFakeFamilies(ipv6 bool, strategy string, allowA, allow
 	return nil
 }
 
+func (f *dnsFixture) checkResolverModes() error {
+	for _, invalid := range []string{"udp://", "udp://1.2.3.400", "tcp://user@server", "1.1.1.1:0",
+		"udp://1.2.3.4/q", "tcp://example.invalid:65536", "127.1", "tls://[fe80::1%25system]"} {
+		if dnsServer(invalid, "remote") != nil {
+			return fmt.Errorf("invalid resolver accepted %q", invalid)
+		}
+	}
+	for _, known := range []string{"1.1.1.1", "[::1]:5053", "2001:db8::1", "tls://dns.invalid",
+		"quic://[2001:db8::1]", "udp://1.1.1.1:53", "tcp://name.invalid:54"} {
+		remote, direct := dnsServer(known, "remote"), dnsServer(known, "domestic")
+		if remote == nil || remote["detour"] != selectedTag || direct == nil || direct["detour"] != nil {
+			return fmt.Errorf("resolver routing mismatch %s", known)
+		}
+	}
+	if _, ok := readSettings(`{"ipv6Mode":"invalid"}`); ok {
+		return errors.New("invalid family mode accepted")
+	}
+	for _, mode := range []string{"ipv4_only", "prefer_ipv4", "prefer_ipv6"} {
+		s, ok := readSettings(`{"ipv6Mode":"` + mode + `"}`)
+		if !ok || s.IPv6 != (mode != "ipv4_only") || s.clientStrategy("remote") != option.DomainStrategy(strategies[mode]) ||
+			s.clientStrategy("domestic") != option.DomainStrategy(strategies[mode]) {
+			return fmt.Errorf("global address priority mismatch %s", mode)
+		}
+	}
+	// Verify group construction and routing without querying public DNS.
+	defaults := `{"ipv6Mode":"ipv4_only","resolveDestination":true,"dns":"tcp://8.8.8.8","splitDns":true,"directDns":"alidns","dnsFallback":true,"bypassLAN":true}`
+	s, code := openWithSettings(1, f.profile, "local", f.dir, defaults)
+	if code != ok {
+		return fmt.Errorf("default resolver group startup %d", code)
+	}
+	resolve := 0
+	for _, rule := range s.proxies.router.Rules() {
+		if rule.Action().Type() == "resolve" {
+			resolve++
+		}
+	}
+	s.close()
+	if resolve != 1 {
+		return fmt.Errorf("LAN entry should trigger a single resolve rule, got %d", resolve)
+	}
+	p := routingPolicy{routes: []fields{{"domain": []string{"early.invalid"}}, {"source_ip_cidr": []string{"192.0.2.0/24"}}}}
+	p.resolveBeforeIP(settings{})
+	if len(p.routes) != 2 {
+		return errors.New("source-only rules should not trigger resolution")
+	}
+	p.loaded = map[string]policyTags{"mixed": {route: []string{"domains", "ips"}, dns: "domains"}}
+	p.routes = append(p.routes, fields{"rule_set": []string{"domains"}}, fields{"rule_set": []string{"ips"}}, fields{"ip_is_private": true})
+	p.resolveBeforeIP(settings{IPv6: true, IPv6Mode: "prefer_ipv6"})
+	if len(p.routes) != 6 || p.routes[3]["action"] != "resolve" ||
+		p.routes[3]["strategy"] != option.DomainStrategy(strategies["prefer_ipv6"]) {
+		return errors.New("lookup must precede the first IP rule-set, not the domain-only rules")
+	}
+	// The production local transport is replaced by a scoped adapter in the fixture.
+	s, code = openWithSettings(1, f.profile, "local", f.dir, `{"dns":"local","dnsFallback":true,"ipv6Mode":"ipv4_only"}`)
+	if code != ok {
+		return fmt.Errorf("local resolver startup %d", code)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	answers, err := s.proxies.dns.Lookup(ctx, "loop.invalid", adapter.DNSQueryOptions{})
+	s.close()
+	if err != nil || len(answers) != 1 || answers[0].String() != "127.0.0.1" {
+		return fmt.Errorf("physical DNS adapter failed %v %v", answers, err)
+	}
+	// A real TCP request through the selected HTTP proxy and UDP on the
+	// independent direct transport. All listeners are loopback-only.
+	tcp, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer tcp.Close()
+	udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer udp.Close()
+	for _, server := range []*mdns.Server{{Listener: tcp}, {PacketConn: udp}} {
+		server.Handler = mdns.HandlerFunc(func(w mdns.ResponseWriter, q *mdns.Msg) {
+			address := "192.0.2.77"
+			if w.LocalAddr().Network() == "udp" {
+				address = "192.0.2.78"
+			}
+			_ = w.WriteMsg(dns.FixedResponse(q.Id, q.Question[0], []netip.Addr{netip.MustParseAddr(address)}, 30))
+		})
+		go server.ActivateAndServe()
+		defer server.Shutdown()
+	}
+	proxy, err := localProxy(tcp.Addr().String(), 'D', 0)
+	if err != nil {
+		return err
+	}
+	defer proxy.Close()
+	profile := fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"local","server":"127.0.0.1","server_port":%d}]}`, proxy.Addr().(*net.TCPAddr).Port)
+	raw, _ := json.Marshal(fields{"dns": "tcp://" + tcp.Addr().String(), "directDns": udp.LocalAddr().String(),
+		"splitDns": true, "dnsFallback": true, "ipv6Mode": "ipv4_only", "resolveDestination": true,
+		"rules": []fields{{"enabled": true, "outbound": "direct", "domains": []string{"udp.invalid"}}}})
+	s, code = openWithSettings(1, profile, "local", f.dir, string(raw))
+	if code != ok {
+		return fmt.Errorf("custom DNS startup %d", code)
+	}
+	defer s.close()
+	for name, want := range map[string]string{"tcp.invalid": "192.0.2.77", "udp.invalid": "192.0.2.78"} {
+		answers, err := s.proxies.dns.Lookup(ctx, name, adapter.DNSQueryOptions{})
+		if err != nil || len(answers) != 1 || answers[0].String() != want {
+			return fmt.Errorf("transport selection %s: %v %v", name, answers, err)
+		}
+	}
+	fmt.Fprintln(output, "Local DNS adapter, proxied TCP DNS, direct UDP DNS, preset groups, global priority and deferred resolution passed")
+	return nil
+}
+
 func testDNSVariants(root string) error {
 	f := dnsFixture{dir: filepath.Join(root, "revision-fixture")}
 	if err := testRevisions(f.dir); err != nil {
@@ -361,6 +473,9 @@ func testDNSVariants(root string) error {
 	defer proxy.Close()
 	f.url = server.URL
 	f.profile = fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"local","server":"127.0.0.1","server_port":%d}]}`, proxy.Addr().(*net.TCPAddr).Port)
+	if err = f.checkResolverModes(); err != nil {
+		return err
+	}
 	if err = f.checkStrategies(true, "prefer_ipv6", "prefer_ipv4", []string{"2001:db8::101", "192.0.2.101"}, []string{"192.0.2.102", "2001:db8::102"}); err != nil {
 		return err
 	}

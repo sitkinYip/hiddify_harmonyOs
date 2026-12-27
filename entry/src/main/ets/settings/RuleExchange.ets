@@ -1,7 +1,7 @@
 import { url, util } from '@kit.ArkTS';
 import core from 'libhiddify.so';
 import { AppSettings, BUILTIN_FILES, BUILTIN_ROUTES, RouteRule, RuleSet, copyRule, copySettings, newRule, removeStaleChoices,
-  routingKeys, validTarget, validateRule } from './SettingsStore';
+  routingKeys, validTarget, validateRule, SUFFIX_REGIONS } from './SettingsStore';
 import { editableRule, routeItems, RouteItem, RULE_ACTIONS, ruleMatches, setRouteEnabled } from './RouteModel';
 
 // v6.2.1 uses Dart protobuf's writeToJson, i.e. field numbers, not the
@@ -11,7 +11,12 @@ const LIMIT = 4 * 1024 * 1024;
 const GEO = 'https://raw.githubusercontent.com/hiddify/hiddify-geo/rule-set/';
 const EXTRA = 'https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/';
 const URLS = [GEO + 'country/geosite-cn.srs', GEO + 'country/geoip-cn.srs', EXTRA + 'geosite-cn.srs',
-  GEO + 'block/geosite-category-ads-all.srs', EXTRA + 'geosite-category-ads-all.srs'];
+  GEO + 'block/geosite-category-ads-all.srs', EXTRA + 'geosite-category-ads-all.srs',
+  GEO + 'block/geosite-malware.srs', GEO + 'block/geosite-phishing.srs', GEO + 'block/geosite-cryptominers.srs',
+  GEO + 'block/geoip-malware.srs', GEO + 'block/geoip-phishing.srs', EXTRA + 'geosite-huawei.srs',
+  GEO + 'country/geosite-ir.srs', GEO + 'country/geoip-ir.srs', GEO + 'country/geosite-ru.srs',
+  GEO + 'country/geoip-ru.srs', GEO + 'country/geoip-af.srs', GEO + 'country/geoip-id.srs',
+  GEO + 'country/geoip-tr.srs', GEO + 'country/geoip-br.srs'];
 const NETWORK = ['all', 'tcp', 'udp'];
 const PROTOCOL = ['tls', 'http', 'quic', 'stun', 'dns', 'bittorrent'];
 const INVALID = '路由规则格式有误';
@@ -184,8 +189,7 @@ function enumName(value: Object, values: string[]): string {
   throw new Error(INVALID);
 }
 
-function resolve(ref: string, config: AppSettings, needed: Set<string>): string {
-  const value = ref.replace(/\{region\}/g, 'cn');
+function resolve(value: string, config: AppSettings, needed: Set<string>): string {
   const index = URLS.indexOf(value);
   if (index >= 0) {
     return BUILTIN_FILES[index];
@@ -224,7 +228,24 @@ function decodeItem(raw: Record<string, Object>, config: AppSettings, needed: Se
   rule.enabled = enabled;
   rule.outbound = enumName(row['4'] ?? 0, RULE_ACTIONS);
   rule.network = enumName(row['9'] ?? 0, NETWORK);
-  rule.ruleSets = strings(row, 5).map(ref => resolve(ref, config, needed));
+  const region = config.routeRegion ?? 'cn';
+  const suffixes = strings(row, 16);
+  const files: string[] = [];
+  for (const ref of strings(row, 5)) {
+    if (ref.includes('{region}') && region === 'other') {
+      throw new Error('此规则需要指定直连地区');
+    }
+    const address = ref.replace(/\{region\}/g, region);
+    const code = SUFFIX_REGIONS.find(code => address === GEO + 'country/geosite-' + code + '.srs');
+    if (code) {
+      if (!suffixes.includes(code)) {
+        suffixes.push(code);
+      }
+    } else {
+      files.push(resolve(address, config, needed));
+    }
+  }
+  rule.ruleSets = files;
   rule.ports = strings(row, 10);
   rule.sourcePorts = strings(row, 11);
   const protocols = row['12'] ?? [];
@@ -235,7 +256,7 @@ function decodeItem(raw: Record<string, Object>, config: AppSettings, needed: Se
   rule.ipCidrs = strings(row, 13);
   rule.sourceIPCidrs = strings(row, 14);
   rule.domains = strings(row, 15);
-  rule.domainSuffixes = strings(row, 16);
+  rule.domainSuffixes = suffixes;
   rule.domainKeywords = strings(row, 17);
   rule.domainRegexes = strings(row, 18);
   const filter = row['19'] ?? '';

@@ -32,7 +32,8 @@ const remote = 'https://rules.invalid/test.srs';
 const json = Buffer.from('{"version":3,"rules":[{"domain":["example.invalid"]}]}');
 const binary = Buffer.from([83, 82, 83, 3, 32, 65, 0, 9]);
 const raw = input => Uint8Array.from(input).buffer;
-const names = ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-ads.srs', 'geosite-cn-extra.srs', 'geosite-ads-extra.srs'];
+const names = ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-ads.srs', 'geosite-cn-extra.srs', 'geosite-ads-extra.srs',
+  'geosite-malware.srs', 'geosite-phishing.srs', 'geosite-cryptominers.srs', 'geoip-malware.srs', 'geoip-phishing.srs'];
 const builtIn = name => Buffer.from('SRS-' + name);
 const options = { cnDirect: true, blockAds: true };
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -111,7 +112,7 @@ function fixture() {
     async getRawFileContent(file) {
       fail('resource');
       const name = file.slice('hdy-rules/'.length);
-      assert.ok(file.startsWith('hdy-rules/') && names.includes(name));
+      assert.ok(file.startsWith('hdy-rules/') && settings.BUILTIN_FILES.includes(name));
       state.resources.push(name);
       // Simulate a view with nonzero offset and bytes outside the resource.
       const buffer = Uint8Array.from(Buffer.concat([Buffer.from('_'), builtIn(name), Buffer.from('_')]));
@@ -265,8 +266,15 @@ async function cachedRules() {
   const t = fixture();
   await t.api.ensureRules(t.ctx, {});
   assert.ok(!t.dir);
+  const regional = fixture();
+  await regional.api.ensureRules(regional.ctx, {cnDirect:true, routeRegion:'other'});
+  assert.ok(!regional.dir);
+  await regional.api.ensureRules(regional.ctx, {cnDirect:true, routeRegion:'ru',systemDirect:true,
+    rules:[{enabled:true,ruleSets:['geoip-br.srs']}]});
+  assert.deepEqual(regional.resources,['geosite-huawei.srs','geosite-ru.srs','geoip-ru.srs','geoip-br.srs']);
+  regional.clean();
   await t.api.ensureRules(t.ctx, { blockAds: true });
-  assert.deepEqual(t.resources, [names[2], names[4]]);
+  assert.deepEqual(t.resources, [names[2], ...names.slice(4)]);
   await t.api.ensureRules(t.ctx, options);
   for (const name of names) assert.deepEqual(t.files.get(folder + name), builtIn(name));
   assert.equal(t.resources.length, names.length);

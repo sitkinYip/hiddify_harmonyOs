@@ -8,7 +8,7 @@
 | --- | ---: | --- |
 | P0 | 0 | 原 3 组已实现并完成[关键路径真机复测](proxy.md#断网保护连接中应用设置与导入结果)，保留平台边界说明 |
 | P1 | 0 | 04–13 已接入。分应用、规则组、端点和诊断包的[验收记录](proxy.md#分应用名单规则组端点和诊断包)区分真机、受控对端和脚本测试 |
-| P2 | 8 | 14–16 已接入，见[测速、订阅与编辑器实测](proxy.md#测速订阅与编辑器实测)。下一组从 17 内置规则开始 |
+| P2 | 5 | 14–19 已接入，见[测速与编辑器](proxy.md#测速订阅与编辑器实测)和[地区规则、DNS 与第二订阅](proxy.md#地区规则dns-与第二订阅实测)。下一组从 20 开始 |
 | P3 | 7 | 高级网络能力、其他协议、外观与系统集成 |
 
 ## P0　已实现的连接保护、配置生效和导入反馈
@@ -48,9 +48,9 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 | 14 | [手动测速与节点列表](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/proxies-and-stats.md) | **已接入**。手测支持上传、下载、双向和每向 1／5／10／50 MB，可选单节点、搜索结果、最快前 5／10／20／50 个或全部。支持排队、停止、清除结果、流量与最近使用排序、清除历史、信号样式及无效配置筛选 |
 | 15 | [订阅下载与批量维护](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/profile/data/profile_parser.dart) | **已接入**。区分 HTTP(S) 代理和订阅，显示来源，逐文件认证和解锁，逐项清理长期失败的订阅，增加核心备用下载、BMP／GIF／WebP 识别与订阅级参数。为保护凭据，备用下载不把订阅地址交给第三方镜像，外部测速、IP 服务和落地代理要单独确认 |
 | 16 | [配置编辑器](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/profile/config_editor) | **已接入**。扫码和粘贴追加、分类清理、撤销、带依赖分享、另存本地并继续编辑。支持 14 类 JSON、11 类链接和 10 类 Clash 节点表单。可识别的 YAML 和 Xray 仅读取时预转换，编辑节点后保存为 JSON。超过 1 MiB 或无法转换的配置仍用原文编辑 |
-| 17 | [内置规则](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/route_rules/notifier/rules_notifier.dart#L25-L164) | **部分**。国内和广告库已可用。缺其他地区、系统服务直连及恶意软件、钓鱼、挖矿域名和恶意／钓鱼 IP 分类。Android 新规则列表默认启用局域网和地区绕过，鸿蒙默认关闭。系统服务名单需按鸿蒙重做 |
-| 18 | [DNS 与全局路由](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/routing_options_page.dart#L555-L624) | **部分**。远程与直连 DNS 各有五档解析策略，当前只接受 DoH 上游。代理流量可阻断 QUIC。待补本地解析、TCP、UDP 和裸 IP、路由前解析目标。全局路由仍是 IPv6 开关，缺「仅 IPv4／优先 IPv4／优先 IPv6」三档 |
-| 19 | [第二订阅自动选优](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/settings.md#chain-hop-from-another-subscription) | **部分**。当前可从同一或另一订阅指定固定一跳。补把整份订阅作为前置或落地的独立节点组，在组内自动选优或手选，组失效时明确报错 |
+| 17 | [内置规则](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/route_rules/notifier/rules_notifier.dart#L25-L164) | **已接入**。七个地区和「其他」、鸿蒙系统服务直连、广告与恶意软件／钓鱼／挖矿域名和恶意／钓鱼 IP 拦截。随包 19 份规则，支持更新。四个地区用本国域名后缀配合 IP 库，见[来源和差异](advanced-routing.md) |
+| 18 | [DNS 与全局路由](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/routing_options_page.dart#L555-L624) | **已接入**。系统 DNS、TCP、UDP、裸 IP、TLS、QUIC、HTTPS、预设回退、路由前解析和全局仅 IPv4／优先 IPv4／优先 IPv6。保留两侧独立解析策略、Fake DNS 和旧配置。自定义及系统 DNS 不自动回退到公共服务 |
+| 19 | [第二订阅自动选优](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/settings.md#chain-hop-from-another-subscription) | **已接入**。选择另一份订阅作为前置或落地，节点页切换主组、第二订阅和规则组。支持独立自动选优、手选、Keep Top 和延迟检测。失效时拒绝请求，不降为单跳。仍保留同一份订阅固定一跳 |
 | 20 | [WARP 和 Psiphon](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/chain_options_page.dart) | **部分，联网待验证**。已有授权、模式及部分地区选项。补 WARP 许可、端点与扫描、MTU、噪声和协议参数，Psiphon 保持服务器、协议、配对和 OSL 选项，以及链路详情切区、失败后深度搜索 |
 | 21 | [本地代理和局域网共享](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/inbound_options_page.dart) | **缺失**。补纯代理模式、HTTP / SOCKS 混合端口、VPN 并开本地端口、认证、独立共享端口、来源 IP 白名单和分享码。「绕过局域网」只影响路由。Clash API 端口设置单独评估 |
 | 22 | [设置迁移](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/settings_page.dart)和[快速设置](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/core/router/bottom_sheets/widgets/quick_settings_modal.dart) | **部分**。已有重置、快速设置自定义和断网保护快捷项。补 JSON 文件／剪贴板导入、匿名和完整导出，提示敏感字段。按已实现能力增加服务模式、局域网分享和链式代理快捷项 |
@@ -81,8 +81,8 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 - [x] **自动选择与首页**　覆盖[官方七种目标](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/singbox/model/singbox_config_enum.dart#L150-L184)，另保留固定首个，可选自动池、固定池、轮询、一致性哈希、会话保持和最低延迟。[首页](../entry/src/main/ets/pages/Index.ets)显示实际节点名和旗帜，均衡时标注「最近分配」。上下行数字是本次累计流量，速率变化用于按钮光效。
 - [x] **连接诊断**　[健康面板、出口、服务可用性和活动连接](proxy.md#连接健康和活动连接)，包括 IP 类型及风险分。[路由试算、泄漏检查和断开时网络检查](proxy.md#路由试算与泄漏检查)按需启动。见 04–08。
 - [x] **大订阅**　[Keep Top](proxy.md#keep-top)按订阅保存，支持自动筛选、手选、固定、休眠和唤醒。见 09。
-- [x] **分流与 DNS**　[按应用范围](proxy.md#应用清单)、默认出站、绕过局域网、域名／正则、协议、源和目标地址及端口、JSON / SRS 规则集。国内和广告库支持手动与定时更新。[双 DoH、Fake DNS、两侧独立解析策略](advanced-routing.md)已接入。见 10、11、17、18。
-- [x] **链路与 TLS**　固定节点前置或落地，支持分片、SNI 大小写和填充。见 19、20、25。
+- [x] **分流与 DNS**　[按应用范围](proxy.md#应用清单)、默认出站、绕过局域网、域名／正则、协议、源和目标地址及端口、JSON / SRS 规则集。地区、系统和威胁库支持手动与定时更新。[多种 DNS 上游、Fake DNS、两侧独立解析策略](advanced-routing.md)已接入。见 10、11、17、18。
+- [x] **链路与 TLS**　固定节点或另一份订阅前置或落地，支持分片、SNI 大小写和填充。见 19、20、25。
 
 ## 验证范围与保留差异
 

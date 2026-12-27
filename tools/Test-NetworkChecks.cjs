@@ -33,7 +33,10 @@ const leakedV6 = address('2001:db8:2::1', 64512, 'CN');
 const publicDns = address('198.51.100.1', 13335, 'US');
 const chosen = address('198.51.100.2', 64514, 'US');
 const baseline = {done:true, v4:ipv4, v6:ipv6, dns:[publicDns], rtc:[ipv6]};
-const empty = settings.defaultSettings();
+const empty = {...settings.defaultSettings(),cnDirect:false,splitDns:false,ipv6:true,ipv6Mode:'prefer_ipv4'};
+assert.deepEqual(api.directRoutes(settings.defaultSettings()), ['国内直连']);
+assert.deepEqual(api.directRoutes({...settings.defaultSettings(),routeRegion:'ru'}), ['俄罗斯直连']);
+assert.deepEqual(api.directRoutes({...settings.defaultSettings(),routeRegion:'other'}), []);
 function cards(patch = {}, local = real, config = empty, peers = []) {
   const rows = api.leakCards({...baseline, ...patch}, local, config, 'CN', peers, undefined, leakedV6);
   return Object.fromEntries(rows.map(row => [row.id, row]));

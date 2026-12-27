@@ -104,10 +104,25 @@ func command(raw string) (response status) {
 		return emptyStatus(0).withCode(guarded(func() int { return reloadPolicy(q.Settings) }))
 	}
 	var live *controller
+	chainOp := false
+	switch q.Op {
+	case "chainStatus", "chainSelect", "chainTest", "chainCancel", "chainRollback":
+		chainOp = true
+		q.Op = map[string]string{"chainStatus": "status", "chainSelect": "select", "chainTest": "test", "chainCancel": "cancel", "chainRollback": "rollback"}[q.Op]
+	}
 	// Never keep the lifecycle lock during a probe or selection.
 	func() {
 		lifecycle.Lock()
 		defer lifecycle.Unlock()
+		if chainOp {
+			if active != nil && active.proxies != nil {
+				live = active.proxies.chain
+			}
+			if live == nil {
+				response = emptyStatus(0).withCode(notConnected)
+			}
+			return
+		}
 		if active != nil {
 			live = active.nodes
 		}

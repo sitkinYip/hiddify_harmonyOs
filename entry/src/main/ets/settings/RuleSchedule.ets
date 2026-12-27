@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { workScheduler } from '@kit.BackgroundTasksKit';
-import { AppSettings, loadSettings } from './SettingsStore';
+import { AppSettings, loadSettings, libraryUsed, LIBRARY_GROUPS } from './SettingsStore';
 import { LIBRARY_UPDATED, updateLibrary } from './BuiltinRules';
 
 export const RULE_WORK_ID = 8261;
@@ -8,22 +8,32 @@ const WORK_INTERVAL = 6 * 3600000;
 const CHECK_INTERVAL = 15 * 60000;
 
 export function autoLibraries(config: AppSettings): boolean {
-  return (config.ruleUpdateHours ?? 120) > 0 && (!!config.cnDirect || !!config.blockAds);
+  return (config.ruleUpdateHours ?? 120) > 0 && LIBRARY_GROUPS.some(group => libraryUsed(group, config));
 }
 
 export async function checkLibraries(context: common.Context,
   stopped: () => boolean = (): boolean => false): Promise<boolean> {
   let changed = false;
-  for (const group of ['cn', 'ads']) {
+  if (stopped()) {
+    return false;
+  }
+  let initial: AppSettings;
+  try {
+    initial = await loadSettings(context);
+  } catch {
+    return false;
+  }
+  const groups = LIBRARY_GROUPS.filter(group => libraryUsed(group, initial));
+  for (const group of groups) {
     if (stopped()) {
       break;
     }
     try {
-      const settings = await loadSettings(context);
+      const settings = group === groups[0] ? initial : await loadSettings(context);
       if (!autoLibraries(settings)) {
         break;
       }
-      if (group === 'cn' ? settings.cnDirect : settings.blockAds) {
+      if (libraryUsed(group, settings)) {
         if (await updateLibrary(context, group, settings, stopped) === LIBRARY_UPDATED) {
           changed = true;
         }
@@ -97,7 +107,7 @@ export class RuleSchedule {
         }
       });
     }
-    const targets = String(config.cnDirect) + String(config.blockAds) + String(config.ruleUpdateHours);
+    const targets = LIBRARY_GROUPS.filter(group => libraryUsed(group, config)).join(',') + String(config.ruleUpdateHours);
     if (!enabled || !visible) {
       this.stop();
     } else if (this.stopped || this.targets !== targets) {

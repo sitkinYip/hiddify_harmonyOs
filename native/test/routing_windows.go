@@ -44,8 +44,58 @@ func routeDecision(router adapter.Router, meta adapter.InboundContext) string {
 	return ""
 }
 
+func verifyRegionalRoutes(root string) error {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, code := range []string{"ir", "ru", "af", "tr", "br", "id", "other"} {
+		var policy routingPolicy
+		s := settings{CNDirect: true, RouteRegion: code}
+		if !policy.compile(ctx, s, filepath.Dir(root), "domestic") || len(policy.loaded) != len(bundledRules[code]) {
+			return fmt.Errorf("wrong geography for %s", code)
+		}
+		for _, file := range bundledRules[code] {
+			if len(policy.loaded[file].route) == 0 {
+				return fmt.Errorf("missing route for %s", file)
+			}
+		}
+		if code == "other" {
+			if len(policy.dns) != 1 {
+				return errors.New("Other still has regional DNS")
+			}
+		} else if len(policy.dns) < 2 || policy.dns[1]["server"] != "domestic" {
+			return fmt.Errorf("missing regional resolver for %s", code)
+		}
+	}
+	for _, bad := range []settings{{RouteRegion: "../cn"}, {RouteRegion: "ads"},
+		{LibraryRevisions: map[string]string{"ir": "../unsafe"}},
+		{LibraryRevisions: map[string]string{"invalid": "5b5b3fc8-9ca5-405d-b01a-2ac67daf58ac"}}} {
+		if bad.validRuleSets() {
+			return errors.New("untrusted revision or region accepted")
+		}
+	}
+	for _, group := range []string{"system", "ads"} {
+		var policy routingPolicy
+		s := settings{SystemDirect: group == "system", BlockAds: group == "ads"}
+		if !policy.compile(ctx, s, filepath.Dir(root), "domestic") || len(policy.loaded) != len(bundledRules[group]) {
+			return fmt.Errorf("missing rules for %s", group)
+		}
+		for _, file := range bundledRules[group] {
+			tags := policy.loaded[file]
+			if len(tags.route) == 0 || (tags.dns != "") != strings.HasPrefix(file, "geosite-") {
+				return fmt.Errorf("incorrect IP vs domain routing for %s", file)
+			}
+		}
+	}
+	fmt.Fprintln(output, "Builtins: seven regions, Other, HarmonyOS and seven ad/threat lists verified")
+	return nil
+}
+
 func routingFixtures(root string) error {
-	for _, name := range []string{"geosite-ads.srs", "geosite-ads-extra.srs", "geosite-cn.srs", "geoip-cn.srs", "geosite-cn-extra.srs"} {
+	var names []string
+	for _, files := range bundledRules {
+		names = append(names, files...)
+	}
+	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(os.Getenv("HIDDIFY_TEST_RULES"), name))
 		if err != nil {
 			return err
@@ -57,6 +107,9 @@ func routingFixtures(root string) error {
 		if err := os.WriteFile(filepath.Join(root, name), data, 0600); err != nil {
 			return err
 		}
+	}
+	if err := verifyRegionalRoutes(root); err != nil {
+		return err
 	}
 	if !validateRuleSource([]byte(sampleSet), false) {
 		return errors.New("valid JSON rules rejected")
@@ -99,13 +152,13 @@ func routingFixtures(root string) error {
 		}
 	}
 	for _, value := range []string{"http://host/path", "https://user:pw@host", "https://host:65536/path", "https://host?x", "https://host#x", "https://bad..name", "missing"} {
-		if dohServer(value, "remote") != nil {
+		if dnsServer(value, "remote") != nil {
 			return errors.New("invalid resolver accepted")
 		}
 	}
-	if dohServer("https://doh.invalid/custom", "domestic")["domain_resolver"] != "bootstrap" ||
-		dohServer("https://doh.invalid/custom", "remote")["detour"] != selectedTag ||
-		dohServer("https://[2001:db8::1]:8443/dns-query", "domestic") == nil {
+	if dnsServer("https://doh.invalid/custom", "domestic")["domain_resolver"] != "bootstrap" ||
+		dnsServer("https://doh.invalid/custom", "remote")["detour"] != selectedTag ||
+		dnsServer("https://[2001:db8::1]:8443/dns-query", "domestic") == nil {
 		return errors.New("DoH hostname or IPv6 configuration rejected")
 	}
 	for _, name := range []string{"../rules/foo.json", "x/y.srs", "file.bin", "..srs", "foo.JSON"} {

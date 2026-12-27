@@ -276,7 +276,38 @@ function testKillSwitch(store) {
 
 function testDnsEditor(store) {
   const { defaultSettings, validateSettings, copySettings, DNS_STRATEGIES, RULE_UPDATE_INTERVALS } = store;
-  const plain = defaultSettings();
+  const provided = defaultSettings();
+  assert.equal(provided.ipv6Mode, 'ipv4_only');
+  assert.equal(provided.ipv6, false);
+  assert.equal(provided.resolveDestination, true);
+  assert.equal(provided.dnsFallback, true);
+  assert.equal(provided.dns, 'tcp://8.8.8.8');
+  const plain = { ...provided, ipv6: true, ipv6Mode:'prefer_ipv4', splitDns:false, regionalDns:false, dns:'cloudflare' };
+  for (const address of [...store.REMOTE_DNS, ...store.DIRECT_DNS, '127.0.0.1:53', '[2001:db8::1]:853', '2001:db8::2',
+      'tls://example.invalid', 'quic://example.invalid:8853', 'udp://[2001:db8::23]:53', 'tcp://dns.invalid']) {
+    assert.ok(store.validDns(address), address);
+  }
+  for (const address of ['127.1', '1.2.3.256', 'udp://127.0.0.1:0','tcp://[::1]:65536','tls://user@resolver.invalid',
+      'tcp://dns.test/', 'udp://', 'http://dns.test', 'localhost', '8.8.8.8#x', 'https://dns.test/%00', '', null]) {
+    assert.ok(!store.validDns(address), address);
+  }
+  assert.equal(store.routeFamily({ ipv6:true }), 'prefer_ipv4');
+  assert.equal(store.routeFamily({ ipv6:true, ipv6Mode:'ipv6_only' }), 'prefer_ipv6');
+  assert.equal(store.routeFamily({ ipv6:false }), 'ipv4_only');
+  const legacy = { ...plain };
+  for (const field of ['dnsFallback', 'regionalDns', 'ipv6Mode', 'resolveDestination']) delete legacy[field];
+  assert.deepEqual(copySettings(legacy), legacy);
+  const regional = copySettings(provided);
+  store.setRegionalDns(regional, 'ir');
+  assert.equal(regional.directDns, '1.1.1.1');
+  store.setRegionalDns(regional, 'cn');
+  assert.equal(regional.directDns, 'alidns');
+  regional.regionalDns = false;
+  store.setRegionalDns(regional, 'other');
+  assert.equal(regional.directDns, 'alidns');
+  for (const change of [{ ipv6Mode:'ipv4' }, { resolveDestination:1 }, { regionalDns:null }, { dnsFallback:'false' }]) {
+    assert.ok(validateSettings({ ...provided, ...change }, self));
+  }
   const valid = patch => validateSettings({ ...plain, ...patch }, self);
   assert.deepEqual(DNS_STRATEGIES, ['auto', 'prefer_ipv6', 'prefer_ipv4', 'ipv4_only', 'ipv6_only']);
   assert.deepEqual(RULE_UPDATE_INTERVALS, [0, 24, 120, 168, 720]);
@@ -313,14 +344,36 @@ function testDnsEditor(store) {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText;
   const mod = {};
-  new Function('exports', 'require', js)(mod, name => name === './SettingsStore' ? store : {});
+  new Function('exports', 'require', 'Curve', js)(mod, name => name === './SettingsStore' ? store : {}, {EaseOut: 1});
   const open = config => {
     const form = new mod.HdyDnsEditor();
     form.config = config;
+    form.getUIContext = () => ({ animateTo(_animation, update) { update(); } });
     form.onCommit = value => { form.saved = value; };
     form.aboutToAppear();
     return form;
   };
+  const presets = open(provided);
+  assert.equal(presets.selected(false), store.REMOTE_DNS.indexOf('tcp://8.8.8.8'));
+  assert.equal(presets.selected(true), 0);
+  presets.pick(false, 0);
+  assert.equal(presets.address(false), 'local');
+  presets.pick(true, store.DIRECT_DNS.indexOf('udp://1.1.1.1') + 1);
+  assert.equal(presets.address(true), 'udp://1.1.1.1');
+  assert.equal(presets.regional, false);
+  presets.pick(true, 0);
+  assert.equal(presets.regional, true);
+  assert.equal(presets.address(true), 'alidns');
+  presets.pick(false, store.REMOTE_DNS.length + store.DNS_KEYS.length);
+  assert.ok(presets.custom(false));
+  presets.update(false, 'tcp://[2001:db8::1]:5335');
+  presets.fallback = false;
+  presets.commit();
+  assert.equal(presets.saved.dns, 'tcp://[2001:db8::1]:5335');
+  assert.equal(presets.saved.dnsFallback, false);
+  const old = open(legacy);
+  old.commit();
+  assert.deepEqual(old.saved, legacy);
   const form = open(plain);
   assert.equal(form.fake, false);
   form.selectStrategy(false, 1);
@@ -343,15 +396,16 @@ function testDnsEditor(store) {
   form.commit();
   assert.deepEqual(form.saved, { ...plain, splitDns: true, fakeDns: true, dnsStrategy: 'prefer_ipv6',
     directDnsStrategy: 'ipv4_only', directDns: 'https://dns.invalid/query' });
-  assert.deepEqual(plain, defaultSettings());
-  const disabled = open({ ...form.saved, ipv6: false, final: 'direct' });
+  assert.deepEqual(plain, { ...defaultSettings(), ipv6: true, ipv6Mode:'prefer_ipv4', splitDns:false,
+    regionalDns:false, dns:'cloudflare' });
+  const disabled = open({ ...form.saved, ipv6: false, ipv6Mode: 'ipv4_only', final: 'direct' });
   assert.match(disabled.fakeHint(), /默认出站为代理/);
   disabled.selectStrategy(false, 0);
   disabled.selectStrategy(true, 1);
   disabled.split = false;
   disabled.commit();
-  assert.deepEqual(disabled.saved, { ...form.saved, ipv6: false, final: 'direct', splitDns: false });
-  const restored = open({ ...disabled.saved, ipv6: true, splitDns: true });
+  assert.deepEqual(disabled.saved, { ...form.saved, ipv6: false, ipv6Mode: 'ipv4_only', final: 'direct', splitDns: false });
+  const restored = open({ ...disabled.saved, ipv6: true, ipv6Mode:'prefer_ipv4', splitDns: true });
   restored.fake = false;
   restored.commit();
   assert.deepEqual(restored.saved, { ...form.saved, final: 'direct', fakeDns: false });
@@ -537,6 +591,14 @@ function testNetworkOptions(store) {
   assert.equal(needsTransferConsent(both, both), false);
   for (const chainStatus of ['unblocker', 'extra_security']) {
     const same = { ...plain, chainStatus, chainProfileId: 'one', chainNode: 'b' };
+    const group = { ...same, chainNode: '#hdy-auto#', chainGroup: true };
+    assert.equal(validate(group), '');
+    assert.equal(validateChainSelection(group, 'two', '#hdy-auto#', ['a', 'b']), '');
+    assert.ok(validateChainSelection(group, 'one', '#hdy-auto#', ['a', 'b']));
+    assert.ok(validateChainSelection(group, 'two', 'a', []));
+    assert.ok(validateChainSelection({...group,chainNode:'gone'}, 'two', 'a', ['a','b']));
+    assert.ok(validate({...group,chainGroup:'true'}));
+    assert.ok(validate({...group,chainStatus:'off'}));
     assert.equal(validate(same), '');
     assert.equal(validateChainSelection(same, 'one', 'a', ['a', 'b']), '');
     assert.equal(validateChainSelection(same, 'one', '#hdy-auto#', ['a', 'b']), '');
@@ -704,6 +766,13 @@ async function testStorage(state) {
   await assert.rejects(ui.saveSettings(context, first), { message: '设置未保存，请重试' });
   state.rejectWrites = false;
   assert.deepEqual(await extension.loadSettings(context), updated);
+  const beforeRegions = {...updated, cnDirect: false, blockAds: false, splitDns: false, bypassLan: false};
+  for (const key of ['routeRegion','ruleOrder','systemDirect']) delete beforeRegions[key];
+  state.db.prepare('UPDATE settings SET payload=?').run(JSON.stringify(beforeRegions));
+  const afterRegions = await extension.loadSettings(context);
+  assert.deepEqual(afterRegions, {...beforeRegions, routeRegion:'cn'});
+  assert.deepEqual(extension.routingKeys(afterRegions).slice(-4),
+    ['builtin:blockAds','builtin:bypassRegion','builtin:systemDirect','builtin:bypassLan']);
   const legacy = { ...updated };
   delete legacy.haptics;
   delete legacy.userAgent;

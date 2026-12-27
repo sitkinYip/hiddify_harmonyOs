@@ -81,10 +81,64 @@ type connectionSample struct {
 type connectionBook struct {
 	manager  *trafficcontrol.Manager
 	usage    *nodeCounters
+	ingress  *chainIngress
 	previous map[uuid.UUID]connectionSample
 	labels   map[string]string
 	before   string
 	after    string
+}
+
+// For an extra-security group the traffic manager sees the exit as the
+// terminal outbound. Snapshot the entry when the flow opens. Do not assign
+// past bytes to whichever main selector happens to be active at poll time.
+type chainIngress struct {
+	mu      sync.Mutex
+	entries map[uuid.UUID]string
+	ring    [4096]uuid.UUID
+	next    int
+}
+
+func (p *proxySet) rememberIngress(row *trafficcontrol.TrackerMetadata) {
+	b := p.connections.ingress
+	if b == nil || !isChainOutbound(row.Outbound) {
+		return
+	}
+	main := p.selector.Selected(row.Metadata.Network)
+	if main == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.entries, b.ring[b.next])
+	b.entries[row.ID] = main.Tag()
+	b.ring[b.next] = row.ID
+	b.next = (b.next + 1) % len(b.ring)
+}
+
+func isChainOutbound(tag string) bool {
+	return tag == chainBalanceTag || strings.HasPrefix(tag, chainMemberPrefix)
+}
+
+func (p *proxySet) ingressTag(id uuid.UUID) string {
+	if id == uuid.Nil && p.selector != nil {
+		// The route preview has no flow ID. It reports the current selector.
+		if current := p.selector.Selected("tcp"); current != nil {
+			return current.Tag()
+		}
+	}
+	if b := p.connections.ingress; b != nil {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.entries[id]
+	}
+	return ""
+}
+
+func (p *proxySet) flowIndex(row *trafficcontrol.TrackerMetadata) int {
+	if isChainOutbound(row.Outbound) {
+		return p.usageIndex(p.ingressTag(row.ID))
+	}
+	return p.usageIndex(row.Outbound)
 }
 
 // The traffic manager only retains the latest 1,000 closed connections.
@@ -155,8 +209,12 @@ func (p *proxySet) observeUsage(manager *trafficcontrol.Manager) {
 			case <-done:
 				return
 			case event := <-events:
-				if row := event.Metadata; event.Type == trafficcontrol.ConnectionEventClosed && row != nil {
-					c.add(row, p.usageIndex(row.Outbound))
+				if row := event.Metadata; row != nil {
+					if event.Type == trafficcontrol.ConnectionEventClosed {
+						c.add(row, p.flowIndex(row))
+					} else if event.Type == trafficcontrol.ConnectionEventNew {
+						p.rememberIngress(row)
+					}
 				}
 			}
 		}
@@ -172,7 +230,7 @@ func (p *proxySet) nodeUsage() []int64 {
 		return nil
 	}
 	for _, row := range b.manager.ClosedConnections() {
-		b.usage.add(row, p.usageIndex(row.Outbound))
+		b.usage.add(row, p.flowIndex(row))
 	}
 	totals := b.usage.snapshot()
 	groups := make(map[string]*autoOutbound)
@@ -194,6 +252,9 @@ func (p *proxySet) nodeUsage() []int64 {
 	}
 	for _, row := range b.manager.Connections() {
 		tag := row.Outbound
+		if isChainOutbound(tag) {
+			tag = p.ingressTag(row.ID)
+		}
 		if group := groups[tag]; group != nil {
 			if chosen, found := group.assigned.Load(row.ID); found {
 				tag = chosen.(string)
@@ -230,6 +291,9 @@ func newConnectionBook(nodes []option.Outbound, options settings) connectionBook
 		b.before = hop
 	case config.ChainStatusExtraSecurity:
 		b.after = hop
+		if options.ChainGroup {
+			b.ingress = &chainIngress{entries: make(map[uuid.UUID]string)}
+		}
 	}
 	return b
 }
@@ -268,7 +332,17 @@ func (p *proxySet) flowChain(t *trafficcontrol.TrackerMetadata) []string {
 				}
 			}
 		default:
-			if strings.HasPrefix(tag, ruleTagPrefix) {
+			if isChainOutbound(tag) && p.connections.after != "" {
+				main := p.ingressTag(t.ID)
+				if strings.HasPrefix(main, proxyPrefix) {
+					appendNode(main)
+				} else {
+					if main == balanceTag {
+						result = append(result, "auto")
+					}
+					result = append(result, p.connections.after)
+				}
+			} else if strings.HasPrefix(tag, ruleTagPrefix) {
 				result = append(result, "auto")
 				for _, pool := range p.rulePools {
 					if pool.live != nil && pool.target == tag {

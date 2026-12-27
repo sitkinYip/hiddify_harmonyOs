@@ -276,6 +276,12 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 			mainTag = "hdy-entry-" + strconv.Itoa(index)
 		}
 	}
+	if p.chain != nil {
+		mainTag = nodeTag(index)
+		p.chain.mu.Lock()
+		hopTag = chainMemberTag(p.chain.state.Active)
+		p.chain.mu.Unlock()
+	}
 	var row option.Outbound
 	var hopType string
 	for _, candidate := range p.managed {
@@ -291,6 +297,11 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 		ipInfoURL: options.IPInfoURL,
 		timeout:   time.Duration(options.TimeoutMs) * time.Millisecond}
 	manager := s.running.Instance().Box().Outbound()
+	if p.chain != nil && options.ChainStatus == config.ChainStatusExtraSecurity && target.outbound != nil {
+		// Egress and service checks must use the live exit selector. The
+		// main member alone is an entry, not a complete outbound path.
+		target.outbound = p.chain.engine.selector
+	}
 	if hopTag != "" {
 		// An extra-security exit is reachable only through the selected
 		// member. Test that complete path and never bypass the final hop.

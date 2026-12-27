@@ -1,10 +1,33 @@
-import { AppSettings, copySettings, DNS_KEYS, DNS_STRATEGIES, normalizeDnsStrategy, validDns } from './SettingsStore';
+import { AppSettings, copySettings, DNS_KEYS, DNS_STRATEGIES, normalizeDnsStrategy, validDns,
+  DIRECT_DNS, REMOTE_DNS, setRegionalDns } from './SettingsStore';
 import { HdyField, HdySetting } from './SettingsWidgets';
 
-const OPTIONS: SelectOption[] = [
-  { value: 'Cloudflare' }, { value: 'Google' }, { value: 'Quad9' },
-  { value: '阿里 DNS' }, { value: 'DNSPod' }, { value: '自定义' }
-];
+const LABELS: string[] = ['Cloudflare', 'Google', 'Quad9', '阿里 DNS', 'DNSPod'];
+const REMOTE_KEYS: string[] = REMOTE_DNS.concat(DNS_KEYS);
+const DIRECT_KEYS: string[] = ['region'].concat(DIRECT_DNS).concat(DNS_KEYS);
+
+function dnsOptions(keys: string[]): SelectOption[] {
+  return keys.concat('custom').map((key: string): SelectOption => {
+    const alias = DNS_KEYS.indexOf(key);
+    if (alias >= 0) {
+      return { value: LABELS[alias] };
+    }
+    if (key === 'region') {
+      return { value: '跟随地区' };
+    }
+    if (key === 'local') {
+      return { value: '系统 DNS' };
+    }
+    if (key === 'custom') {
+      return { value: '自定义' };
+    }
+    return { value: key.replace('https://', 'HTTPS ').replace('/dns-query', '')
+      .replace('udp://', 'UDP ').replace('tcp://', 'TCP ') };
+  });
+}
+
+const REMOTE_OPTIONS: SelectOption[] = dnsOptions(REMOTE_KEYS);
+const DIRECT_OPTIONS: SelectOption[] = dnsOptions(DIRECT_KEYS);
 
 const STRATEGY_LABELS: Record<string, string> = {
   'auto': '自动', 'prefer_ipv6': '优先 IPv6', 'prefer_ipv4': '优先 IPv4',
@@ -13,11 +36,6 @@ const STRATEGY_LABELS: Record<string, string> = {
 const STRATEGIES: SelectOption[] = DNS_STRATEGIES.map((key: string): SelectOption => {
   return { value: STRATEGY_LABELS[key] };
 });
-
-function indexOfDns(value: string): number {
-  const index = DNS_KEYS.indexOf(value);
-  return index < 0 ? DNS_KEYS.length : index;
-}
 
 @Component
 export struct HdyDnsEditor {
@@ -29,6 +47,10 @@ export struct HdyDnsEditor {
   @State private directStrategy: string = 'auto';
   @State private fake: boolean = false;
   @State private split: boolean = false;
+  @State private regional: boolean = false;
+  @State private fallback: boolean = false;
+  @State private customRemote: boolean = false;
+  @State private customDirect: boolean = false;
   @State private error: string = '';
 
   aboutToAppear(): void {
@@ -38,6 +60,10 @@ export struct HdyDnsEditor {
     this.directStrategy = normalizeDnsStrategy(this.config.directDnsStrategy);
     this.fake = this.config.fakeDns ?? false;
     this.split = this.config.splitDns ?? false;
+    this.fallback = this.config.dnsFallback ?? false;
+    this.regional = this.config.regionalDns ?? false;
+    this.customRemote = !REMOTE_KEYS.includes(this.remote);
+    this.customDirect = !DIRECT_KEYS.includes(this.direct);
   }
 
   private selectStrategy(domestic: boolean, index: number): void {
@@ -55,6 +81,7 @@ export struct HdyDnsEditor {
     this.error = '';
     if (domestic) {
       this.direct = text;
+      this.regional = false;
     } else {
       this.remote = text;
     }
@@ -62,6 +89,39 @@ export struct HdyDnsEditor {
 
   private address(domestic: boolean): string {
     return domestic ? this.direct : this.remote;
+  }
+
+  private custom(domestic: boolean): boolean {
+    return domestic ? this.customDirect : this.customRemote;
+  }
+
+  private selected(domestic: boolean): number {
+    const keys = domestic ? DIRECT_KEYS : REMOTE_KEYS;
+    if (domestic && this.regional) {
+      return 0;
+    }
+    return this.custom(domestic) ? keys.length : keys.indexOf(this.address(domestic));
+  }
+
+  private pick(domestic: boolean, index: number): void {
+    const value = (domestic ? DIRECT_KEYS : REMOTE_KEYS)[index] ?? '';
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, (): void => {
+      if (domestic) {
+        this.customDirect = !value;
+      } else {
+        this.customRemote = !value;
+      }
+      if (value === 'region') {
+        const next = copySettings(this.config);
+        next.regionalDns = true;
+        setRegionalDns(next, next.routeRegion ?? 'cn');
+        this.direct = next.directDns ?? 'alidns';
+        this.regional = true;
+        this.error = '';
+      } else {
+        this.update(domestic, value);
+      }
+    });
   }
 
   private strategy(domestic: boolean): string {
@@ -82,11 +142,17 @@ export struct HdyDnsEditor {
     next.directDnsStrategy = this.directStrategy;
     next.fakeDns = this.fake;
     next.splitDns = this.split;
+    if (this.fallback || this.config.dnsFallback !== undefined) {
+      next.dnsFallback = this.fallback;
+    }
     if (this.split) {
       next.directDns = this.direct.trim();
+      if (this.regional || this.config.regionalDns !== undefined) {
+        next.regionalDns = this.regional;
+      }
     }
     if (!validDns(next.dns) || !validDns(next.directDns ?? 'alidns')) {
-      this.error = '请输入完整的 HTTPS 地址，不能包含凭证、查询或片段';
+      this.error = '请输入有效的 IP、UDP、TCP、TLS、QUIC 或 HTTPS 地址';
       return;
     }
     this.onCommit(next);
@@ -96,18 +162,28 @@ export struct HdyDnsEditor {
   resolver(domestic: boolean) {
     Row({ space: 12 }) {
       Text(domestic ? '直连 DNS' : '远程 DNS').fontColor($r('app.color.ui_text')).fontSize(17).layoutWeight(1)
-      Select(OPTIONS)
+      Select(domestic ? DIRECT_OPTIONS : REMOTE_OPTIONS)
         .id(domestic ? 'hdy-dns-direct' : 'hdy-dns-remote')
-        .selected(indexOfDns(this.address(domestic))).value(OPTIONS[indexOfDns(this.address(domestic))].value)
+        .selected(this.selected(domestic))
+        .value((domestic ? DIRECT_OPTIONS : REMOTE_OPTIONS)[this.selected(domestic)].value)
         .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_surface'))
-        .constraintSize({ minHeight: 44, maxWidth: '52%' })
+        .constraintSize({ minHeight: 44, maxWidth: '68%' })
         .accessibilityDescription(domestic ? '直连 DNS' : '远程 DNS')
-        .onSelect((i: number): void => this.update(domestic, DNS_KEYS[i] ?? ''))
+        .onSelect((i: number): void => this.pick(domestic, i))
     }
     .width('100%').constraintSize({ minHeight: 60 }).padding({ left: 4, right: 4 })
-    if (!DNS_KEYS.includes(this.address(domestic))) {
-      HdyField({ label: 'DNS over HTTPS', textValue: this.address(domestic), hint: 'https://dns.example.com/dns-query',
+    if (this.custom(domestic)) {
+      HdyField({ label: 'IP、UDP、TCP、TLS、QUIC 或 HTTPS', textValue: this.address(domestic), hint: 'tcp://1.1.1.1:53',
         onEdit: (text: string): void => this.update(domestic, text) })
+        .id(domestic ? 'hdy-dns-direct-input' : 'hdy-dns-remote-input')
+        .transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ y: 8 })))
+    } else if (domestic && this.regional) {
+      Text(this.direct === 'alidns' ? '阿里 DNS · 223.5.5.5' : this.direct)
+        .fontSize(14).fontColor($r('app.color.ui_secondary')).padding({ left: 4, right: 4 })
+    }
+    if (this.address(domestic) === 'local') {
+      Text('系统 DNS 使用当前网络解析，查询不经过代理。')
+        .fontSize(14).fontColor($r('app.color.ui_secondary')).padding({ left: 4, right: 4 })
     }
     Row({ space: 12 }) {
       Text(domestic ? '直连解析优先级' : '远程解析优先级')
@@ -139,16 +215,20 @@ export struct HdyDnsEditor {
         onSwitch: (next: boolean): void => { this.fake = next; } }).id('hdy-dns-fake')
       Divider().color($r('app.color.ui_divider'))
       HdySetting({ label: '按分流规则解析', icon: $r('sys.symbol.arrow_left_arrow_right'),
-        switchRow: true, checked: this.split, summary: '直连域名使用直连 DNS，其余通过代理解析',
+        switchRow: true, checked: this.split, summary: '直连域名使用直连 DNS，其余使用远程 DNS',
         onSwitch: (next: boolean): void => {
           this.error = '';
-          this.split = next;
+          this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, (): void => { this.split = next; });
         } }).id('hdy-dns-split')
       if (this.split) {
         Column({ space: 6 }) {
           this.resolver(true)
         }.width('100%').transition(TransitionEffect.OPACITY)
       }
+      HdySetting({ label: '预设 DNS 自动回退', icon: $r('sys.symbol.arrow_clockwise'),
+        switchRow: true, checked: this.fallback,
+        summary: '使用公共备用解析器，可能切换到明文 DNS。系统和自定义地址除外。',
+        onSwitch: (next: boolean): void => { this.fallback = next; } }).id('hdy-dns-fallback')
       if (this.error) {
         Text(this.error).fontSize(14).fontColor($r('app.color.ui_error'))
       }

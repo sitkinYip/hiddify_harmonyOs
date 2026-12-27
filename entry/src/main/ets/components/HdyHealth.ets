@@ -8,6 +8,7 @@ import { nodeMaterial } from './Material';
 
 @Component
 export struct HdyHealth {
+  @Prop groupLabel: string = '';
   @Prop profile: VpnProfile;
   @Prop view: NodeView;
   @Prop @Watch('start') online: boolean;
@@ -163,7 +164,7 @@ export struct HdyHealth {
     if (this.slow && (this.testing || this.hop?.hop === 'pending')) {
       return '连接较慢';
     }
-    const name = this.config.chainNode ? nodeLabel(this.config.chainNode) :
+    const name = this.groupLabel ? nodeLabel(this.groupLabel) : this.config.chainNode ? nodeLabel(this.config.chainNode) :
       (this.hop?.hopType || this.config.chainMode || '').toUpperCase();
     let state: string = '正在连接';
     switch (this.hop?.hop) {

@@ -277,8 +277,17 @@ func (c *controller) networkLocked() {
 	}
 	// Router.ResetNetwork closes the DNS transports, not the cached answers.
 	// Calling NetworkManager.ResetNetwork here would also tear down all flows.
-	c.engine.router.ResetNetwork()
-	c.engine.dns.ClearCache()
+	if !c.engine.secondary {
+		c.engine.router.ResetNetwork()
+		c.engine.dns.ClearCache()
+	}
+	if child := c.engine.chain; child != nil {
+		child.mu.Lock()
+		if !child.closed {
+			child.networkLocked()
+		}
+		child.mu.Unlock()
+	}
 	if service, ok := c.engine.provider.(adapter.InterfaceUpdateListener); ok {
 		service.InterfaceUpdated(context.Background())
 	}
@@ -452,6 +461,13 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 			c.engine.balance != nil && (!b.manual || b.applied) {
 			group := c.engine.balance
 			history := c.settings.scoreHistory(c.visibleDelaysLocked(), c.jitters, samples)
+			if c.engine.secondary {
+				for i, out := range c.engine.out {
+					if out != nil {
+						history[out.Tag()] = history[nodeTag(i)]
+					}
+				}
+			}
 			winner, err := group.update(c.engine.out, history)
 			if err != nil || (winner >= 0 && !c.routeLocked(winner, true)) {
 				c.state.Code = selectorFailed
@@ -514,6 +530,13 @@ func (c *controller) routeLocked(i int, balanced bool) bool {
 	if balanced {
 		target = balanceTag
 	}
+	if c.engine.secondary {
+		if balanced {
+			target = chainBalanceTag
+		} else {
+			target = chainMemberTag(i)
+		}
+	}
 	if distributed && !c.state.Distributed {
 		c.engine.balance.forgetRecent(-1)
 	}
@@ -563,7 +586,8 @@ func (c *controller) record(b *batch, i int, r result) {
 		if r.delay <= 0 {
 			return
 		}
-		old := selection{state.Selected, state.Active, c.engine.selector.Selected("tcp").Tag() == balanceTag, time.Now().Add(30 * time.Second)}
+		before := c.engine.selector.Selected("tcp").Tag()
+		old := selection{state.Selected, state.Active, before == balanceTag || before == chainBalanceTag, time.Now().Add(30 * time.Second)}
 		if !c.chooseLocked(i) {
 			return
 		}

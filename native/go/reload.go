@@ -26,7 +26,9 @@ func coldOptions(s settings) settings {
 	}
 	s.BypassLAN, s.BlockAds, s.CNDirect, s.SplitDNS = false, false, false, false
 	s.DNS, s.DirectDNS, s.DNSStrategy, s.DirectDNSStrategy = "", "", "", ""
+	s.DNSFallback, s.ResolveDestination = false, false
 	s.AdsRevision, s.CNRevision, s.Final = "", "", ""
+	s.RouteRegion, s.LibraryRevisions = "", nil
 	s.Rules, s.RuleSets, s.BestIndex, s.preferred = nil, nil, -1, ""
 	s.RuleOrder, s.SystemDirect, s.pools = nil, false, nil
 	s.BlockQuic = false
@@ -47,6 +49,7 @@ func reloadPolicy(raw string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if next.usesProvider() || next.ChainContent != "" || next.useFakeDNS() != c.settings.useFakeDNS() ||
+		next.bootstrapStrategy() != c.settings.bootstrapStrategy() ||
 		!reflect.DeepEqual(next.ruleFilters(), c.settings.ruleFilters()) ||
 		!reflect.DeepEqual(coldOptions(next), coldOptions(c.settings)) {
 		return rebuildRequired

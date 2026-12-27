@@ -20,6 +20,8 @@ import (
 type settings struct {
 	MTU                                    int
 	IPv6                                   bool
+	IPv6Mode                               string
+	ResolveDestination, DNSFallback        bool
 	BypassLAN                              bool
 	Final                                  string
 	Rules                                  []routeRule
@@ -33,6 +35,8 @@ type settings struct {
 	DirectDNS, RuleDir                     string
 	DNSStrategy, DirectDNSStrategy         string
 	CNRevision, AdsRevision                string
+	RouteRegion                            string
+	LibraryRevisions                       map[string]string
 	FakeDNS                                bool
 	SplitDNS, CNDirect, BlockAds           bool
 	RuleSets                               []policySet
@@ -48,6 +52,8 @@ type settings struct {
 	TransferCheck                          bool
 	UploadBytes, DownloadBytes             int
 	ChainStatus, ChainProfileID, ChainNode string
+	ChainGroup                             bool
+	ChainKeepTop                           *keepTopOptions
 	ChainMode, ChainConsent, PsiphonRegion string
 	// Runtime-only. The second profile is read from private storage by ArkTS.
 	MainProfileID, ChainContent                                           string
@@ -93,6 +99,17 @@ func readSettings(raw string) (settings, bool) {
 	if !s.normalizeAuto() || !s.KeepTop.valid() {
 		return settings{}, false
 	}
+	switch s.IPv6Mode {
+	case "": // Before the three-way control: keep the original IPv6 flag.
+	case "ipv4_only":
+		s.IPv6 = false
+	case "ipv6_only", "prefer_ipv6":
+		s.IPv6Mode, s.IPv6 = "prefer_ipv6", true
+	case "prefer_ipv4":
+		s.IPv6 = true
+	default:
+		return settings{}, false
+	}
 	u, err := url.Parse(s.TestURL)
 	if s.IPInfoURL != "" {
 		ip, e := url.Parse(s.IPInfoURL)
@@ -108,7 +125,7 @@ func readSettings(raw string) (settings, bool) {
 		!transferSize(s.UploadBytes) || !transferSize(s.DownloadBytes) ||
 		len(s.ChainContent) > 8<<20 || !s.validTLS() ||
 		!validAction(s.Final) || !s.validRuleSets() || !validStrategy(s.DNSStrategy) || !validStrategy(s.DirectDNSStrategy) ||
-		dohServer(s.DNS, "remote") == nil || dohServer(s.DirectDNS, "domestic") == nil {
+		dnsServer(s.DNS, "remote") == nil || dnsServer(s.DirectDNS, "domestic") == nil {
 		return settings{}, false
 	}
 	return s, true
@@ -266,11 +283,11 @@ func addEndpoints(rule fields, key string, cidrs, specs []string) bool {
 }
 
 func (s settings) platformProfile(ctx context.Context, offline bool, dir string) (*option.Options, int) {
-	servers := []fields{dohServer(s.DNS, "remote"), {"tag": "bootstrap", "type": "local"}}
+	servers := []fields{dnsServer(s.DNS, "remote"), {"tag": "bootstrap", "type": "local"}}
 	directResolver := "remote"
 	if s.SplitDNS && !offline {
 		directResolver = "domestic"
-		servers = append(servers, dohServer(s.DirectDNS, directResolver))
+		servers = append(servers, dnsServer(s.DirectDNS, directResolver))
 	}
 	dns := fields{"servers": servers, "reverse_mapping": true, "final": "remote"}
 	var rules []fields
@@ -290,6 +307,18 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 			return nil, badRequest
 		}
 		dns["servers"], dns["rules"] = s.dnsPolicy(servers, policy.dns)
+		if s.ResolveDestination && !s.useFakeDNS() {
+			policy.resolveBeforeIP(s)
+		}
+		// Preset resolver destinations, including their IPv6 addresses, must
+		// travel by proxy even when a later region rule would send them direct.
+		if address := s.groupAddress(true); s.DNSFallback && address != "" {
+			if route, exists := config.HarmonyResolverRoute(address, selectedTag); exists {
+				match := route.DefaultOptions
+				protected := routeAction(fields{"domain": match.Domain, "ip_cidr": match.IPCIDR}, "proxy")
+				policy.routes = append([]fields{protected}, policy.routes...)
+			}
+		}
 		if s.BlockQuic {
 			policy.rejectProxyQUIC(s.Final == "proxy")
 		}
@@ -322,6 +351,19 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 	cfg, err := config.ReadSingOptions(ctx, &config.ReadOptions{Content: string(encoded)})
 	if err != nil {
 		return nil, buildFailed
+	}
+	if s.DNSFallback {
+		for i, server := range cfg.DNS.Servers {
+			remote := server.Tag == "remote"
+			if !remote && server.Tag != "domestic" {
+				continue
+			}
+			if address := s.groupAddress(remote); address != "" {
+				if err = config.HarmonyResolverGroup(cfg.DNS, i, address, selectedTag, remote); err != nil {
+					return nil, buildFailed
+				}
+			}
+		}
 	}
 	if !offline {
 		cfg.Route.RuleSet = policy.sets

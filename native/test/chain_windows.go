@@ -30,17 +30,25 @@ func chainTests() error {
 	target := httptest.NewTLSServer(http.HandlerFunc(testHTTP))
 	defer target.Close()
 	for _, mode := range []string{config.ChainStatusExtraSecurity, config.ChainStatusUnblocker} {
+		if err := checkChainGroup(mode, target.URL); err != nil {
+			return fmt.Errorf("chain group %s: %w", mode, err)
+		}
 		for _, shared := range []bool{false, true} {
 			if err := checkChain(mode, shared, target.URL); err != nil {
 				return fmt.Errorf("chain %s shared=%t: %w", mode, shared, err)
 			}
 		}
 	}
+	fmt.Fprintln(output, "Independent chain selectors: both directions, fastest, manual, rollback, dead hop, missing profile and alias cycle passed")
 	fmt.Fprintln(output, "Two-hop HTTPS for both orders and subscription layouts, cycle exclusion and fail-closed routing passed")
 	return checkTLSSettings()
 }
 
 func entryProxy(ln net.Listener, exit string, hits *atomic.Int32) {
+	testHop(ln, []string{exit}, hits, 0)
+}
+
+func testHop(ln net.Listener, allowed []string, hits *atomic.Int32, delay time.Duration) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -51,10 +59,11 @@ func entryProxy(ln net.Listener, exit string, hits *atomic.Int32) {
 			c.SetDeadline(time.Now().Add(4 * time.Second))
 			buffered := bufio.NewReader(c)
 			req, err := http.ReadRequest(buffered)
-			if err != nil || req.Method != "CONNECT" || req.Host != exit {
+			if err != nil || req.Method != "CONNECT" || !slices.Contains(allowed, req.Host) {
 				return
 			}
-			next, err := net.DialTimeout("tcp4", exit, time.Second)
+			time.Sleep(delay)
+			next, err := net.DialTimeout("tcp4", req.Host, time.Second)
 			if err != nil {
 				return
 			}
@@ -69,6 +78,171 @@ func entryProxy(ln net.Listener, exit string, hits *atomic.Int32) {
 			_, _ = io.Copy(c, next)
 		}()
 	}
+}
+
+func checkChainGroup(mode, target string) error {
+	host := strings.TrimPrefix(target, "https://")
+	var listeners [4]net.Listener
+	var hits [4]atomic.Int32
+	for i := range listeners {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		listeners[i] = ln
+	}
+	for i, ln := range listeners {
+		allowed := []string{host}
+		if mode == config.ChainStatusUnblocker && i > 0 {
+			allowed = append(allowed, listeners[0].Addr().String())
+		}
+		if mode == config.ChainStatusExtraSecurity && i == 0 {
+			for _, exit := range listeners[1:] {
+				allowed = append(allowed, exit.Addr().String())
+			}
+		}
+		if i == 3 {
+			allowed = nil
+		}
+		var wait time.Duration
+		if i == 1 {
+			wait = 170 * time.Millisecond
+		}
+		go testHop(ln, allowed, &hits[i], wait)
+	}
+	member := func(i int, tag string) fields {
+		return fields{"type": "http", "tag": tag, "server": "127.0.0.1", "server_port": listeners[i].Addr().(*net.TCPAddr).Port}
+	}
+	body := func(nodes ...fields) string { raw, _ := json.Marshal(fields{"outbounds": nodes}); return string(raw) }
+	main := body(member(0, "primary"))
+	other := body(member(0, "alias"), member(1, "slow"), member(2, "fast"), member(3, "dead"))
+	options := fields{"chainStatus": mode, "chainMode": "profile", "chainGroup": true, "chainNode": autoTag, "chainProfileId": "other", "mainProfileId": "main", "testUrl": target + "/generate_204", "timeoutMs": 1800}
+	start := func() (*session, int) {
+		raw, _ := json.Marshal(options)
+		return openWithSettings(1, main, "primary", os.TempDir(), string(raw))
+	}
+	for _, bad := range []string{"", "invalid", body(member(0, "alias"))} {
+		options["chainContent"] = bad
+		if s, code := start(); s != nil || code != badChain && code != chainLoop {
+			return fmt.Errorf("accepted missing/cyclic profile %d", code)
+		}
+	}
+	// With the same servers in both profiles, reserve a non-conflicting
+	// pair. There is only one possible member under this Keep Top policy.
+	main = body(member(0, "primary"), member(2, "fast"))
+	options["chainContent"] = other
+	options["chainKeepTop"] = fields{"count": 0, "tags": []string{"fast"}}
+	options["chainNode"] = "fast"
+	single, code := start()
+	if code != ok {
+		return fmt.Errorf("manual group %d", code)
+	}
+	manual := single.proxies.chain.execute(request{Op: "status", Index: -1})
+	if manual.Selected != 2 || manual.Active != 2 || !slices.Equal(manual.Excluded, []int{0, 1, 3}) || single.proxies.out[1] != nil {
+		single.close()
+		return fmt.Errorf("overlapping profile [%d,%d], exclusions %v", manual.Selected, manual.Active, manual.Excluded)
+	}
+	single.close()
+	delete(options, "chainKeepTop")
+	main = body(member(0, "primary"))
+	// A member whose hidden dependency already uses the primary server
+	// would create a cycle even though its own address differs.
+	dependent := member(2, "fast")
+	dependent["detour"] = "§hide§nested"
+	options["chainContent"] = body(member(0, "§hide§nested"), dependent)
+	if leak, code := start(); leak != nil || code != chainLoop {
+		return fmt.Errorf("hidden cycle %d", code)
+	}
+	options["chainContent"] = other
+	options["chainNode"] = "moved"
+	if s, code := start(); s != nil || code != badChain {
+		return fmt.Errorf("accepted removed second member %d", code)
+	}
+	options["chainNode"] = autoTag
+	s, code := start()
+	if code != ok {
+		return fmt.Errorf("start %d", code)
+	}
+	active = s
+	defer func() { active = nil; s.close() }()
+	wait := func() status {
+		for i := 0; i < 200; i++ {
+			r := command(`{"op":"chainStatus"}`)
+			if !r.Testing {
+				return r
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		return emptyStatus(0).withCode(testTimeout)
+	}
+	check := func(want int) error {
+		for i := range hits {
+			hits[i].Store(0)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, err := urltest.URLTest(ctx, target+"/generate_204", s.running.Instance().Box().Outbound().Default())
+		if err != nil || hits[0].Load() != 1 || hits[want].Load() != 1 || hits[3-want].Load() != 0 {
+			return fmt.Errorf("wrong live path for member %d hits [%d %d %d], %v", want, hits[0].Load(), hits[1].Load(), hits[2].Load(), err)
+		}
+		return nil
+	}
+	if a := wait(); a.Code != ok || a.Selected != -1 || a.Active != 2 || len(a.Delays) != 4 || a.Delays[2] <= 0 || a.Delays[1] <= a.Delays[2] || a.Delays[3] != -1 || !slices.Contains(a.Excluded, 0) {
+		return fmt.Errorf("second group startup %d active=%d delays=%v excluded=%v", a.Code, a.Active, a.Delays, a.Excluded)
+	}
+	if err := check(2); err != nil {
+		return err
+	}
+	if r := command(`{"op":"routeTest","target":"192.0.2.77:443","network":"tcp"}`); r.Code != ok || r.Route == nil ||
+		!slices.Contains(r.Route.Chain, "chain") || !slices.Contains(r.Route.Chain, "node:0") {
+		return fmt.Errorf("route projection %d %+v", r.Code, r.Route)
+	}
+	if r := command(`{"op":"chainTest","index":1}`); r.Code != ok || !r.Testing || command(`{"op":"chainCancel"}`).Testing {
+		return errors.New("secondary scan could not be canceled")
+	}
+	if chosen := command(`{"op":"chainSelect","index":1}`); chosen.Code != ok || chosen.Selected != 1 || command(`{"op":"status"}`).Selected != 0 {
+		return errors.New("secondary selection changed primary")
+	}
+	wait()
+	if err := check(1); err != nil {
+		return err
+	}
+	if r := command(`{"op":"chainSelect","index":3}`); r.Code != unreachable || r.Selected != 1 {
+		return errors.New("bad member replaced live selection")
+	}
+	if r := command(`{"op":"chainSelect","index":0}`); r.Code == ok {
+		return errors.New("alias became live")
+	}
+	if r := command(`{"op":"chainTest","index":2}`); r.Code != ok || wait().Selected != 1 {
+		return errors.New("manual scan changed selection")
+	}
+	if r := command(`{"op":"chainRollback"}`); r.Code != ok || r.Selected != -1 {
+		return errors.New("rollback lost automatic mode")
+	}
+	if r := command(`{"op":"chainSelect","index":1}`); r.Code != ok || wait().Selected != 1 {
+		return errors.New("manual reselect")
+	}
+	if r := command(`{"op":"chainSelect","index":-1}`); r.Code != ok || wait().Active != 2 {
+		return errors.New("return to auto")
+	}
+	if err := check(2); err != nil {
+		return err
+	}
+	listeners[2].Close()
+	if r := command(`{"op":"chainTest","index":-1}`); r.Code != ok || wait().Active != 1 {
+		return errors.New("failed automatic replacement")
+	}
+	if err := check(1); err != nil {
+		return err
+	}
+	listeners[1].Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := urltest.URLTest(ctx, target+"/generate_204", s.running.Instance().Box().Outbound().Default()); err == nil {
+		return errors.New("primary or direct leaked after both second hops went down")
+	}
+	return nil
 }
 
 func checkChain(mode string, shared bool, target string) error {

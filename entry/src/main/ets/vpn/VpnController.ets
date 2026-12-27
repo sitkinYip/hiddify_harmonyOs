@@ -50,6 +50,7 @@ export class VpnController {
   private recovery: number = -1;
   private netRevision: number = 0;
   private allowV6: boolean = true;
+  private systemDns: boolean = false;
   private onChange: (state: VpnState, detail: string) => void;
   private onStats?: (up: number, down: number) => void;
   private stats: TunnelStats = { up: 0, down: 0, answered: 0 };
@@ -409,6 +410,7 @@ export class VpnController {
         this.allowV6 = parts[0] !== 'v4';
         this.routeKey = parts.length >= 2 && /^[A-Za-z0-9+/]{43}=$/.test(parts[1]) ? parts[1] : '';
         this.guard = parts[2] === 'guard';
+        this.systemDns = parts[3] === 'local';
         if (this.providerPending) {
           this.change(VpnState.Starting, '正在验证隧道');
         }
@@ -438,14 +440,14 @@ export class VpnController {
     if (this.session !== id || (this.state !== VpnState.Starting && this.state !== VpnState.Reloading)) {
       return;
     }
-    this.beginCheck((detail: string, bypass: boolean) => {
+    this.beginCheck((detail: string, bypass: boolean, partial: string) => {
       // Go starts on the last known candidate and selects a live one asynchronously.
       // Keep the original deadline and require actual HTTPS proof on the new path.
       if (phase === Signal.AutoReady && detail && !bypass) {
         this.recovery = setTimeout(() => this.checkStart(id, phase, Math.min(4000, delay * 2)), delay);
         return;
       }
-      this.checked(id, detail, phase === Signal.Verified && !bypass);
+      this.checked(id, detail, phase === Signal.Verified && !bypass, partial);
     });
   }
 
@@ -466,16 +468,16 @@ export class VpnController {
     }
   }
 
-  private beginCheck(done: (detail: string, bypass: boolean) => void): void {
+  private beginCheck(done: (detail: string, bypass: boolean, partial: string) => void): void {
     const session = this.session;
     const probe = new HttpsProbe((port: number): void => {
       notify(this.bundle, COMMAND, session, Signal.CheckReply, port.toString());
-    }, this.allowV6);
+    }, this.allowV6, this.systemDns);
     this.probe = probe;
-    probe.run((detail: string, bypass: boolean) => {
+    probe.run((detail: string, bypass: boolean, partial: string) => {
       if (this.probe === probe && this.session === session) {
         this.probe = undefined;
-        done(detail, bypass);
+        done(detail, bypass, partial);
       }
     });
   }
@@ -495,12 +497,17 @@ export class VpnController {
       if (!this.foreground || this.state !== VpnState.Connected || this.probe) {
         return;
       }
-      this.beginCheck((detail: string, bypass: boolean) => {
-        hilog.info(0, 'Hiddify', 'Tunnel recheck success=%{public}d', detail ? 0 : 1);
+      this.beginCheck((detail: string, bypass: boolean, partial: string) => {
+        hilog.info(0, 'Hiddify', 'Tunnel recheck success=%{public}d partial=%{public}d', detail ? 0 : 1, partial ? 1 : 0);
         if (bypass) {
           this.requestStop(detail);
         } else if (!detail) {
-          this.change(VpnState.Connected);
+          this.change(VpnState.Connected, partial);
+          // A new two-hop exit can finish warming up after the first request.
+          // Bound the retry and leave a stable single-stack path connected.
+          if (partial && attempt === 0) {
+            this.scheduleCheck(2500, 1);
+          }
         } else if (attempt < 3) {
           this.change(VpnState.Connected, '连接暂时不可用，正在重试');
           this.scheduleCheck(2500 * (1 << attempt), attempt + 1);
@@ -526,7 +533,7 @@ export class VpnController {
     }
   }
 
-  private checked(id: string, detail: string, canRecover: boolean): void {
+  private checked(id: string, detail: string, canRecover: boolean, partial: string = ''): void {
     if (id !== this.session || (this.state !== VpnState.Starting && this.state !== VpnState.Reloading)) {
       return;
     }
@@ -539,9 +546,9 @@ export class VpnController {
     if (!detail) {
       notify(this.bundle, COMMAND, id, Signal.Verified);
     }
-    this.change(VpnState.Connected, detail);
+    this.change(VpnState.Connected, detail || partial);
     this.watchExtension();
-    if (detail) {
+    if (detail || partial) {
       this.scheduleCheck(2500, 1);
     }
     this.flushChanges();

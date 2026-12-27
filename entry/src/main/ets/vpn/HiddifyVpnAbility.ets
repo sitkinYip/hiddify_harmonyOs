@@ -131,6 +131,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private network: NetworkWatch = new NetworkWatch((online: boolean) => this.uplink(online));
   private netRevision: number = 0;
   private ipv6: boolean = true;
+  private systemDns: boolean = false;
   private visible: boolean = true;
   private ownerLost: boolean = false;
   private destroyed: boolean = false;
@@ -512,6 +513,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       this.autoStart = profile.selected === AUTO_NODE;
       settings.bestIndex = profile.bestIndex ?? -1;
       this.ipv6 = settings.ipv6;
+      this.systemDns = settings.dns === 'local';
       step = '读取链式代理';
       const options = await store.nativeSettings(profile, settings);
       this.routeKey = await store.measurementKey(settings);
@@ -688,7 +690,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     if (this.phase === Signal.Awaiting) {
       value = this.challenge;
     } else if (this.phase === Signal.Ready) {
-      value = (this.ipv6 ? 'dual' : 'v4') + ':' + this.routeKey + (this.guard ? ':guard' : '');
+      value = (this.ipv6 ? 'dual' : 'v4') + ':' + this.routeKey + (this.guard ? ':guard' : ':') +
+        (this.systemDns ? ':local' : '');
     } else if (this.phase === Signal.Blocked) {
       value = this.blockedReason;
     } else if (this.phase === Signal.Starting) {

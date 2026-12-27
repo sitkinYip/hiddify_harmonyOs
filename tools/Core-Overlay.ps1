@@ -7,6 +7,7 @@ $target = Join-Path $Core 'v2\hcore\ohos_metadata.go'
 $source = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\metadata_hcore.go").Path
 $mapping = @{ $target = $source }
 $mapping["$Core\v2\config\ohos_rule_groups.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\rule_groups_config.go").Path
+$mapping["$Core\v2\config\ohos_dns.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\dns_config.go").Path
 foreach ($name in 'route','network','log','fetch') {
     $mapping["$Core\v2\hcore\ohos_$name.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\${name}_hcore.go").Path
 }

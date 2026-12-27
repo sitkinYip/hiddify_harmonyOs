@@ -220,6 +220,10 @@ type expandedProfile struct {
 // Map every reachable edge to stable private tags. This deliberately does
 // not import DNS, inbounds, services or routes from a subscription.
 func expandNodes(ctx context.Context, nodes []option.Outbound, s settings) (*expandedProfile, bool) {
+	return expandTaggedNodes(ctx, nodes, s, "hdy-graph-")
+}
+
+func expandTaggedNodes(ctx context.Context, nodes []option.Outbound, s settings, helperPrefix string) (*expandedProfile, bool) {
 	e := &expandedProfile{vertices: map[string]*profileVertex{}}
 	tags := map[*profileVertex]string{}
 	for _, n := range nodes {
@@ -234,7 +238,7 @@ func expandNodes(ctx context.Context, nodes []option.Outbound, s settings) (*exp
 		}
 		tag := tags[v]
 		if tag == "" {
-			tag = "hdy-graph-" + strconv.Itoa(len(e.helpers))
+			tag = helperPrefix + strconv.Itoa(len(e.helpers))
 			tags[v] = tag
 			e.helpers = append(e.helpers, tag)
 		}

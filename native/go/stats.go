@@ -78,7 +78,7 @@ func (t *traffic) hasReply(port int) bool {
 }
 
 func (t *traffic) ObserveDial(tag, _ string, err error) {
-	if tag != selectedTag && !strings.HasPrefix(tag, proxyPrefix) {
+	if tag != selectedTag && !strings.HasPrefix(tag, proxyPrefix) && !strings.HasPrefix(tag, chainMemberPrefix) {
 		return
 	}
 	if err == nil {

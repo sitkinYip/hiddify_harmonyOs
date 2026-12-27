@@ -1,5 +1,6 @@
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { TUN_ADDRESS, TUN_ADDRESS6 } from './VpnChannel';
 
 const TARGETS: string[] = ['https://cp.cloudflare.com/generate_204', 'https://www.gstatic.com/generate_204'];
@@ -21,15 +22,17 @@ function tunnelSource(address: string): boolean {
 export class HttpsProbe {
   private active?: http.HttpRequest;
   private allowV6: boolean;
+  private systemDns: boolean;
   private cancelled: boolean = false;
   private checkPort: (port: number) => void;
   private finish?: (result: boolean) => void;
   private port: number = 0;
   private timer: number = -1;
 
-  constructor(checkPort: (port: number) => void, allowV6: boolean = true) {
+  constructor(checkPort: (port: number) => void, allowV6: boolean = true, systemDns: boolean = false) {
     this.checkPort = checkPort;
     this.allowV6 = allowV6;
+    this.systemDns = systemDns;
   }
 
   private verify(port: number): Promise<boolean> {
@@ -52,26 +55,40 @@ export class HttpsProbe {
     }
   }
 
-  async run(complete: (detail: string, bypass: boolean) => void): Promise<void> {
+  async run(complete: (detail: string, bypass: boolean, partial: string) => void): Promise<void> {
     let detail = 'HTTPS 检测失败，请检查网络或更换节点';
     let bypass = false;
-    for (const target of TARGETS) {
+    let ok4: boolean = false;
+    let ok6: boolean = false;
+    // Cross-check a single missing family against the other pinned endpoint.
+    // A retry must never hide a bypass or a missing reply on the local port.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt === 2 && (!this.allowV6 || ok4 === ok6)) {
+        break;
+      }
+      const ipv6: boolean = attempt === 1 || (attempt === 2 && ok4);
+      // Some physical resolvers return an unreachable AAAA for gstatic.
+      // Keep the selected resolver and prefer the endpoint just verified on v4.
+      const preferSame = this.systemDns && ok4 && this.allowV6;
+      const google: boolean = attempt === 1 ? !preferSame : (attempt === 2 && (preferSame || !ok4));
+      const endpoint = google ? 'google' : 'cloudflare';
+      const start = Date.now();
       if (this.cancelled) {
         return;
       }
       try {
         const request = http.createHttp();
         this.active = request;
-        const response = await request.request(target, {
+        const response: http.HttpResponse = await request.request(TARGETS[google ? 1 : 0], {
           method: http.RequestMethod.GET,
           usingProtocol: http.HttpProtocol.HTTP1_1,
-          addressFamily: target === TARGETS[0] ? http.AddressFamily.ONLY_V4 : http.AddressFamily.ONLY_V6,
+          addressFamily: ipv6 ? http.AddressFamily.ONLY_V6 : http.AddressFamily.ONLY_V4,
           usingCache: false,
           reuseConnections: false,
           usingProxy: false,
           maxRedirects: 0,
-          readTimeout: 6000,
-          connectTimeout: 4500
+          readTimeout: attempt === 2 ? 8500 : 6000,
+          connectTimeout: attempt === 2 ? 7500 : 4500
         });
         if (this.cancelled) {
           return;
@@ -83,9 +100,11 @@ export class HttpsProbe {
         if (this.cancelled) {
           return;
         }
-        const family = source.includes('*') ? 'masked' : (source.includes(':') ? 'v6' : 'v4');
-        hilog.info(0, 'Hiddify', 'HTTPS status=%{public}d family=%{public}s source=%{public}s tunnelReply=%{public}d',
-          response.responseCode, family, matched ? 'vpn' : (source ? 'other' : 'unknown'), confirmed ? 1 : 0);
+        const isV6 = source.includes(':') && !source.toLowerCase().startsWith('::ffff:');
+        const family = !source ? 'unknown' : (isV6 ? 'v6' : 'v4');
+        hilog.info(0, 'Hiddify', 'HTTPS status=%{public}d family=%{public}s source=%{public}s tunnelReply=%{public}d ' +
+          'endpoint=%{public}s ms=%{public}d', response.responseCode, family, matched ? 'vpn' :
+          (source ? 'other' : 'unknown'), confirmed ? 1 : 0, endpoint, Date.now() - start);
         // A successful HTTP exchange on either physical interface is fatal,
         // even if the other family returned a valid response via the tunnel.
         if (!confirmed || (source && !matched)) {
@@ -93,22 +112,33 @@ export class HttpsProbe {
           bypass = !!source && !matched;
           break;
         }
-        if (!this.allowV6 && target === TARGETS[1]) {
+        if (matched && ipv6 !== isV6) {
+          detail = 'HTTPS 回包地址族不符，请重试';
+          break;
+        }
+        if (!this.allowV6 && ipv6) {
           detail = 'IPv6 已关闭，但仍有 IPv6 流量通过';
           bypass = true;
           break;
         }
         if (response.responseCode === 204) {
+          ok4 = ok4 || !ipv6;
+          ok6 = ok6 || ipv6;
           detail = '';
         }
-      } catch {
-        hilog.warn(0, 'Hiddify', 'VPN HTTPS check failed');
+      } catch (err) {
+        if (!this.cancelled) {
+          const code = (err as BusinessError).code;
+          hilog.warn(0, 'Hiddify', 'HTTPS failure family=%{public}s endpoint=%{public}s code=%{public}d ms=%{public}d',
+            ipv6 ? 'v6' : 'v4', endpoint, Number.isInteger(code) ? code : 0, Date.now() - start);
+        }
       } finally {
         this.destroyRequest();
       }
     }
     if (!this.cancelled) {
-      complete(detail, bypass);
+      const partial = !detail && this.allowV6 && ok4 !== ok6 ? (ok4 ? 'IPv6' : 'IPv4') + ' 暂时不可用' : '';
+      complete(detail, bypass, partial);
     }
   }
 

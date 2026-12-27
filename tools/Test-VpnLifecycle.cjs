@@ -209,11 +209,14 @@ function simulation(options = {}) {
         assert.equal(config.usingProxy, false);
         assert.equal(config.maxRedirects, 0);
         const v6 = config.addressFamily === 6;
+        if (options.googleTimeout && url.includes('gstatic.com')) {
+          throw Object.assign(Error('timeout'), { code: 2300028 });
+        }
         if (api.holdProbe) {
           api.holdProbe = false;
           await new Promise(resolve => { api.resumeProbe = resolve; });
         }
-        if ((v6 && options.unreachable6) || !api.uplink || api.offline || now < (options.pathReadyAt ?? 0)) {
+        if ((v6 && (options.unreachable6 || api.v6Down)) || !api.uplink || api.offline || now < (options.pathReadyAt ?? 0)) {
           throw Error('unreachable');
         }
         const address = v6 ? options.address6 ?? 'fdfe:dcba:9876::1' : options.address ?? '172.19.0.1';
@@ -255,6 +258,11 @@ function simulation(options = {}) {
       const { op, index, settings: cfg, speed } = JSON.parse(data);
       if (op === 'speed') api.plan = speed;
       api.commands.push(op);
+      if (op.startsWith('chain')) {
+        if (op === 'chainSelect') api.hop = index;
+        return JSON.stringify({ code:0, selected:api.hop ?? -1, active:api.hop ?? 1, testing:op === 'chainTest',
+          delays:[10,20,30,40,50,60], excluded:[4], invalid:[], other:'PRIVATE_UNEXPECTED' });
+      }
       if (op === 'reload') {
         // The private options are allowed only in-process, never in a Want,
         // a common event, a public status message or the system log.
@@ -324,6 +332,10 @@ function simulation(options = {}) {
       async measurementKey() { return api.key; }
       async nativeSettings(profile, config) {
         if (options.setupError) throw Error(options.setupError);
+        if (options.hop) {
+          profile.chainCount = 6;
+          profile.chainRevision = 123;
+        }
         return JSON.stringify(config);
       }
       async active() {
@@ -355,7 +367,7 @@ function simulation(options = {}) {
     return exp;
   }
   const store = load('../settings/SettingsStore');
-  const settings = api.settings = { ...store.defaultSettings(),
+  const settings = api.settings = { ...store.defaultSettings(), ipv6: true, ipv6Mode: 'prefer_ipv4',
     rules: [{ ...store.newRule(), name: 'PRIVATE_RULE' }], ...options.settings };
   store.loadSettings = async () => store.copySettings(settings);
   const Ability = load('./HiddifyVpnAbility').default;
@@ -431,7 +443,40 @@ async function main() {
   await check('IPv6 bypass', { address6: '2001:db8::1' }, app => app.expect('Failed'));
   await check('no verified local port', { noPort: true }, app => app.expect('Failed'));
   await check('ambient counters cannot confirm a probe', { noReply: true }, app => app.expect('Failed'));
-  await check('IPv4 with no IPv6 connectivity', { unreachable6: true }, app => app.expect('Connected'));
+  await check('IPv4 with no IPv6 connectivity', { unreachable6: true }, app => {
+    app.expect('Connected');
+    assert.equal(app.probes, 3);
+    assert.equal(app.detail, 'IPv6 暂时不可用');
+  });
+  await check('IPv6 second endpoint proves the same family', { googleTimeout: true }, app => {
+    app.expect('Connected');
+    assert.equal(app.probes, 3);
+    assert.equal(app.detail, '');
+  });
+  await check('IPv4 cannot stand in for IPv6', { address6: '172.19.0.1' }, app => app.expect('Failed'));
+  await check('a warming exit can restore IPv6 without restarting the tunnel', {}, async app => {
+    app.v6Down = true;
+    app.ui.recheck();
+    await app.advance(100);
+    assert.equal(app.detail, 'IPv6 暂时不可用');
+    app.v6Down = false;
+    await app.advance(2600);
+    assert.equal(app.detail, '');
+    assert.equal(app.probes, 7);
+    app.expect('Connected');
+  });
+  await check('permanent missing family cannot create a retry loop', { unreachable6: true }, async app => {
+    await app.advance(60000);
+    assert.equal(app.probes, 6);
+    assert.equal(app.detail, 'IPv6 暂时不可用');
+  });
+  await check('system resolver keeps both address families on the proven site',
+    { settings: { dns: 'local' }, googleTimeout: true }, app => {
+      app.expect('Connected');
+      assert.equal(app.probes, 2);
+      assert.equal(app.detail, '');
+    });
+  await check('fallback bypass', { googleTimeout: true, address6: '2001:db8::1' }, app => app.expect('Failed'));
   await check('204 on physical interface', { address: '10.0.0.2' }, app => app.expect('Failed'));
   await check('unexpected response', { status: 200 }, app => app.expect('Failed'));
   await check('missing address with proof', { noAddress: true }, async app => {
@@ -819,6 +864,21 @@ async function main() {
     assert.equal((await app.node('cancel')).testing, false);
     assert.equal((await app.node('network')).code, 20);
     assert.equal((await app.node('select', 17)).code, 20);
+  });
+  await check('second subscription commands obey the hop revision and independent member count', {hop:true}, async app => {
+    assert.equal((await app.node('chainSelect', 5, '122')).code, 26);
+    assert.equal((await app.node('chainSelect', 6, '123')).code, 20);
+    assert.equal(app.commands.length, 0);
+    assert.equal((await app.node('chainTest', -1, '123')).testing,true);
+    assert.equal((await app.node('chainCancel', -1, '123')).testing,false);
+    const manual = await app.node('chainSelect',5,'123');
+    assert.equal(manual.selected,5);
+    assert.equal(manual.other, undefined);
+    assert.deepEqual(manual.excluded,[4]);
+    assert.equal((await app.node('chainStatus', -1, '123')).active,5);
+    assert.equal((await app.node('chainSelect',-1,'123')).selected,-1);
+    assert.equal(app.saved,'');
+    assert.equal((await app.node('status')).selected,0);
   });
   await check('4096-node measurements with reordered events', { count: 4096, reverse: true }, async app => {
     const result = await app.node('status');

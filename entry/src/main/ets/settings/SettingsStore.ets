@@ -94,6 +94,7 @@ export interface AppSettings {
   chainConsent?: string;
   psiphonRegion?: string;
   chainProfileId?: string;
+  chainGroup?: boolean;
   chainNode?: string;
   tlsFragment?: boolean;
   tlsFragmentPackets?: string;
@@ -109,6 +110,8 @@ export interface AppSettings {
   appLists?: AppLists;
   mtu: number;
   ipv6: boolean;
+  ipv6Mode?: string;
+  resolveDestination?: boolean;
   bypassLan: boolean;
   final: string;
   rules: RouteRule[];
@@ -117,11 +120,14 @@ export interface AppSettings {
   systemDirect?: boolean;
   dns: string;
   directDns?: string;
+  regionalDns?: boolean;
+  dnsFallback?: boolean;
   splitDns?: boolean;
   fakeDns?: boolean;
   dnsStrategy?: string;
   directDnsStrategy?: string;
   cnDirect?: boolean;
+  routeRegion?: string;
   blockAds?: boolean;
   blockQuic?: boolean;
   ruleSets?: RuleSet[];
@@ -155,8 +161,50 @@ export const TLS_PACKETS: string[] = ['tlshello', '1-1', '1-2', '1-3', '1-4', '1
 export const WARP_MODES: string[] = ['warp_auto', 'warp', 'warp_awg', 'warp_masque'];
 const OUTBOUNDS: string[] = ['proxy', 'direct', 'block'];
 
-export const BUILTIN_FILES: string[] = ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs',
-  'geosite-ads.srs', 'geosite-ads-extra.srs'];
+// Ordered as in v6.2.1. "Other" suppresses the regional route, not the
+// user's choice of custom rules referencing a particular country's library.
+export const ROUTE_REGIONS: string[] = ['ir', 'cn', 'ru', 'af', 'id', 'tr', 'br', 'other'];
+export const ROUTE_NAMES: string[] = ['伊朗', '中国', '俄罗斯', '阿富汗', '印度尼西亚', '土耳其', '巴西', '其他'];
+export const LIBRARY_GROUPS: string[] = ['cn', 'ads', 'system', 'ir', 'ru', 'af', 'id', 'tr', 'br'];
+// The upstream workflow copies Iran's list for AF and BR and the Russian
+// government list for ID and TR. Match the correct country suffix and IPs,
+// never silently direct unrelated domains. See docs/advanced-routing.md.
+export const SUFFIX_REGIONS: string[] = ['af', 'id', 'tr', 'br'];
+
+export function libraryFiles(group: string): string[] {
+  switch (group) {
+    case 'cn': return ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs'];
+    case 'ads': return ['geosite-ads.srs', 'geosite-ads-extra.srs', 'geosite-malware.srs',
+      'geosite-phishing.srs', 'geosite-cryptominers.srs', 'geoip-malware.srs', 'geoip-phishing.srs'];
+    case 'system': return ['geosite-huawei.srs'];
+    case 'ir':
+    case 'ru': return ['geosite-' + group + '.srs', 'geoip-' + group + '.srs'];
+    default: return SUFFIX_REGIONS.includes(group) ? ['geoip-' + group + '.srs'] : [];
+  }
+}
+
+export const BUILTIN_FILES: string[] = LIBRARY_GROUPS.reduce((files: string[], group: string): string[] =>
+  files.concat(libraryFiles(group)), new Array<string>());
+
+export function libraryEnabled(group: string, config: AppSettings): boolean {
+  if (group === 'ads') {
+    return !!config.blockAds;
+  }
+  if (group === 'system') {
+    return !!config.systemDirect;
+  }
+  return !!config.cnDirect && group !== 'other' && group === (config.routeRegion ?? 'cn');
+}
+
+export function libraryUsed(group: string, config: AppSettings): boolean {
+  const names = libraryFiles(group);
+  return libraryEnabled(group, config) ||
+    !!config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => names.includes(file)));
+}
+
+export function regionLabel(region: string): string {
+  return ROUTE_NAMES[ROUTE_REGIONS.indexOf(region)] ?? '中国';
+}
 export const BUILTIN_ROUTES: string[] = ['builtin:bypassLan', 'builtin:systemDirect', 'builtin:blockAds',
   'builtin:bypassRegion'];
 export const SYSTEM_SUFFIXES: string[] = ['hicloud.com', 'dbankcloud.com', 'dbankcdn.com', 'huawei.com',
@@ -168,6 +216,9 @@ export function routingKeys(config: AppSettings): string[] {
   const keys = config.rules.map((r: RouteRule): string => 'rule:' + r.id)
     .concat((config.ruleSets ?? []).map((s: RuleSet): string => 'set:' + s.file))
     .concat(['builtin:blockAds', 'builtin:bypassRegion', 'builtin:systemDirect', 'builtin:bypassLan']);
+  if (config.routeRegion === 'other') {
+    keys.splice(keys.indexOf('builtin:bypassRegion'), 1);
+  }
   const ordered = (config.ruleOrder ?? []).filter((k: string): boolean => keys.includes(k));
   return ordered.concat(keys.filter((k: string): boolean => !ordered.includes(k)));
 }
@@ -220,10 +271,12 @@ export function defaultSettings(): AppSettings {
     chainProfileId: '', chainNode: '',
     tlsFragment: false, tlsFragmentPackets: 'tlshello', tlsFragmentSize: '10-30', tlsFragmentSleep: '2-8',
     tlsMixedSniCase: false, tlsPadding: false, tlsPaddingSize: '1-1500',
-    appMode: 'all', apps: [], mtu: 1500, ipv6: true, bypassLan: false,
-    final: 'proxy', rules: [], dns: 'cloudflare', directDns: 'alidns', splitDns: false,
+    appMode: 'all', apps: [], mtu: 1500, ipv6: false, ipv6Mode: 'ipv4_only', resolveDestination: true, bypassLan: true,
+    final: 'proxy', rules: [], dns: 'tcp://8.8.8.8', directDns: 'alidns', splitDns: true,
+    regionalDns: true, dnsFallback: true,
     fakeDns: false, dnsStrategy: 'auto', directDnsStrategy: 'auto',
-    cnDirect: false, blockAds: false, blockQuic: true, ruleSets: [], ruleUpdateHours: 120,
+    cnDirect: true, routeRegion: 'cn', ruleOrder: BUILTIN_ROUTES.slice(),
+    systemDirect: false, blockAds: false, blockQuic: true, ruleSets: [], ruleUpdateHours: 120,
     testUrl: 'https://cp.cloudflare.com/generate_204',
     timeoutMs: 5000, intervalSec: 600, toleranceMs: 50, concurrency: 4,
     quickItems: ['ipv6', 'apps', 'lan', 'rules']
@@ -277,6 +330,7 @@ export function copySettings(config: AppSettings): AppSettings {
     fakeDns: config.fakeDns ?? false, dnsStrategy: normalizeDnsStrategy(config.dnsStrategy),
     directDnsStrategy: normalizeDnsStrategy(config.directDnsStrategy),
     ruleUpdateHours: config.ruleUpdateHours ?? 120,
+    routeRegion: config.routeRegion,
     splitDns: config.splitDns, cnDirect: config.cnDirect, blockAds: config.blockAds, testUrl: config.testUrl,
     timeoutMs: config.timeoutMs, intervalSec: config.intervalSec, toleranceMs: config.toleranceMs,
     concurrency: config.concurrency, quickItems: config.quickItems?.slice() ?? []
@@ -284,11 +338,28 @@ export function copySettings(config: AppSettings): AppSettings {
   if (config.bestIndex !== undefined) {
     result.bestIndex = config.bestIndex;
   }
+  if (config.chainGroup !== undefined) {
+    result.chainGroup = config.chainGroup;
+  }
   if (config.systemDirect !== undefined) {
     result.systemDirect = config.systemDirect;
   }
   if (config.blockQuic !== undefined) {
     result.blockQuic = config.blockQuic;
+  }
+  // Missing fields belong to the previous dual-stack/single-resolver format.
+  // Do not enroll existing installations in fallback DNS on an unrelated save.
+  if (config.ipv6Mode !== undefined) {
+    result.ipv6Mode = routeFamily(config);
+  }
+  if (config.resolveDestination !== undefined) {
+    result.resolveDestination = config.resolveDestination;
+  }
+  if (config.regionalDns !== undefined) {
+    result.regionalDns = config.regionalDns;
+  }
+  if (config.dnsFallback !== undefined) {
+    result.dnsFallback = config.dnsFallback;
   }
   if (config.ruleOrder) {
     result.ruleOrder = config.ruleOrder.slice();
@@ -400,6 +471,8 @@ function validateChain(config: AppSettings): string {
     (mode !== 'profile' && !provider) ||
     (config.chainConsent !== undefined && !['', 'warp', 'psiphon'].includes(config.chainConsent)) ||
     (config.chainProfileId !== undefined && typeof config.chainProfileId !== 'string') ||
+    (config.chainGroup !== undefined && typeof config.chainGroup !== 'boolean') ||
+    (config.chainGroup && (mode !== 'profile' || !config.chainStatus || config.chainStatus === 'off')) ||
     (config.chainNode !== undefined && typeof config.chainNode !== 'string')) {
     return '链式代理设置无效';
   }
@@ -417,7 +490,7 @@ function validateChain(config: AppSettings): string {
     return config.chainProfileId || config.chainNode ? '第三方服务不能同时指定固定节点' : '';
   }
   if (config.chainConsent || !config.chainProfileId?.trim() || !config.chainNode?.trim() ||
-    config.chainNode === '#hdy-auto#') {
+    (config.chainNode === '#hdy-auto#' && !config.chainGroup)) {
     return '请为链式代理选择配置文件和固定节点';
   }
   return '';
@@ -478,6 +551,13 @@ export function validateChainSelection(config: AppSettings, activeId: string, se
     }
     return config.chainStatus === 'extra_security' && selected === '#hdy-auto#' ?
       '第三方落地代理需要手动选择主节点' : '';
+  }
+  if (config.chainGroup) {
+    if (!activeId || config.chainProfileId === activeId) {
+      return '请使用另一份配置文件作为节点组';
+    }
+    return candidates.length && (config.chainNode === '#hdy-auto#' || candidates.includes(config.chainNode ?? '')) ?
+      '' : '节点组已失效，请重新选择';
   }
   if (!activeId || !config.chainProfileId || !config.chainNode || !candidates.includes(config.chainNode) ||
     config.chainNode === '#hdy-auto#') {
@@ -661,6 +741,25 @@ export function validateApps(mode: string, apps: string[], self: string): string
 }
 
 export const DNS_KEYS: string[] = ['cloudflare', 'google', 'quad9', 'alidns', 'dnspod'];
+export const REMOTE_DNS: string[] = ['local', 'tcp://8.8.8.8', 'tcp://1.1.1.1', 'https://1.1.1.1/dns-query',
+  'https://dns.cloudflare.com/dns-query', 'tcp://4.4.2.2'];
+export const DIRECT_DNS: string[] = ['local', 'https://223.5.5.5/dns-query', 'udp://223.5.5.5',
+  'udp://1.1.1.1', 'udp://1.1.1.2', 'tcp://1.1.1.1', 'https://1.1.1.1/dns-query',
+  'https://dns.cloudflare.com/dns-query', '4.4.2.2', '8.8.8.8', '1.1.1.1'];
+export const ROUTE_FAMILIES: string[] = ['ipv4_only', 'prefer_ipv4', 'prefer_ipv6'];
+
+export function routeFamily(config: AppSettings): string {
+  if (!config.ipv6) {
+    return 'ipv4_only';
+  }
+  return config.ipv6Mode === 'prefer_ipv6' || config.ipv6Mode === 'ipv6_only' ? 'prefer_ipv6' : 'prefer_ipv4';
+}
+
+export function setRegionalDns(next: AppSettings, region: string): void {
+  if (next.regionalDns) {
+    next.directDns = region === 'cn' ? 'alidns' : '1.1.1.1';
+  }
+}
 export const DNS_STRATEGIES: string[] = ['auto', 'prefer_ipv6', 'prefer_ipv4', 'ipv4_only', 'ipv6_only'];
 
 // Hiddify Android v6.2.1 uses the empty string for DomainStrategy.auto.
@@ -670,12 +769,39 @@ export function normalizeDnsStrategy(value?: string): string {
 }
 
 export function validDns(value: string): boolean {
-  return DNS_KEYS.includes(value) || (validTarget(value) && !value.includes('?'));
+  if (typeof value !== 'string' || value.length > 2048 || /[?#@\\\s\x00-\x1f\x7f-\x9f]/.test(value)) {
+    return false;
+  }
+  if (DNS_KEYS.includes(value) || value === 'local' || ipv4(value) || ipv6(value)) {
+    return true;
+  }
+  if (/^https:\/\//i.test(value)) {
+    return validTarget(value) && !/^https:\/\/[^/]*:(?:\/|$)/i.test(value) && !/%(?:0.|1.|7f)/i.test(value);
+  }
+  const parsed = value.match(/^(?:(udp|tcp|tls|quic):\/\/)?(?:\[([0-9a-f:.]+)\]|([a-z0-9.-]+))(?::([0-9]+))?$/i);
+  if (!parsed || (parsed[4] && !decimal(parsed[4], 1, 65535))) {
+    return false;
+  }
+  if (parsed[2]) {
+    return ipv6(parsed[2]);
+  }
+  const host = parsed[3];
+  return ipv4(host) || (!!parsed[1] && !/^[0-9.]+$/.test(host) && domain(host));
 }
 
 function validateRouting(config: AppSettings): string {
+  if (config.routeRegion !== undefined && !ROUTE_REGIONS.includes(config.routeRegion)) {
+    return '请选择有效的直连地区';
+  }
   if (!validDns(config.dns) || (config.directDns !== undefined && !validDns(config.directDns))) {
-    return '请填写 HTTPS DNS 地址，不能包含凭证、查询或片段';
+    return '请输入有效的 IP、UDP、TCP、TLS、QUIC 或 HTTPS 地址';
+  }
+  if (config.ipv6Mode !== undefined && !ROUTE_FAMILIES.includes(config.ipv6Mode) && config.ipv6Mode !== 'ipv6_only') {
+    return '请选择有效的 IPv6 路由模式';
+  }
+  if ([config.resolveDestination, config.regionalDns, config.dnsFallback].some(
+    (v: boolean | undefined): boolean => v !== undefined && typeof v !== 'boolean')) {
+    return '请检查 DNS 和路由开关';
   }
   if (!DNS_STRATEGIES.includes(normalizeDnsStrategy(config.dnsStrategy)) ||
     !DNS_STRATEGIES.includes(normalizeDnsStrategy(config.directDnsStrategy))) {
@@ -765,7 +891,7 @@ export function validateSettings(config: AppSettings, self: string): string {
     }
   }
   if (config.ruleOrder !== undefined && (!uniqueStrings(config.ruleOrder, 148) ||
-    config.ruleOrder.some((id: string): boolean => !routingKeys(config).includes(id)))) {
+    config.ruleOrder.some((id: string): boolean => id !== 'builtin:bypassRegion' && !routingKeys(config).includes(id)))) {
     return '规则顺序无效';
   }
   if (config.ruleChoices !== undefined && (!Array.isArray(config.ruleChoices) || config.ruleChoices.length > 512 ||
@@ -929,6 +1055,7 @@ export async function loadSettings(context: common.Context): Promise<AppSettings
       config.dnsStrategy = normalizeDnsStrategy(config.dnsStrategy);
       config.directDnsStrategy = normalizeDnsStrategy(config.directDnsStrategy);
       config.cnDirect = config.cnDirect ?? false;
+      config.routeRegion = config.routeRegion ?? 'cn';
       config.blockAds = config.blockAds ?? false;
       config.ruleSets = config.ruleSets ?? [];
       config.ruleUpdateHours = config.ruleUpdateHours ?? 120;

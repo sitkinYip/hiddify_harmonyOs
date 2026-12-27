@@ -9,6 +9,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import core from 'libhiddify.so';
 import { HdyConnectionButton } from '../components/HdyConnectionButton';
 import { HdyNodes, NodesController } from '../components/HdyNodes';
+import { emptyHop, HdyChainNodes, HopView } from '../components/HdyChainNodes';
+import { HdyRuleGroup } from '../settings/RuleGroupsEditor';
+import { parseProxyExpression, routeFilters } from '../settings/RouteModel';
 import { KeepTop } from '../profiles/KeepTop';
 import { HdyLeakTest } from '../components/HdyLeakTest';
 import { HdyConnections } from '../components/HdyConnections';
@@ -112,6 +115,11 @@ struct Index {
   private fromList: boolean = false;
   private lastHop: AppSettings | undefined;
   @State private switching: number = -2;
+  @State private nodeGroup: string = '';
+  @State private hopState: HopView = emptyHop();
+  @State private hopBusy: boolean = false;
+  private hopRequest: number = 0;
+  private pollingHop: boolean = false;
   @State private tab: number = 0;
   @State private connections: boolean = false;
   @State private leakTest: boolean = false;
@@ -202,6 +210,10 @@ struct Index {
       }
     }
     this.vpnStatus = state;
+    if (state !== VpnState.Connected) {
+      this.hopRequest++;
+      this.hopState = emptyHop();
+    }
     this.session?.connect(state === VpnState.Connected);
     this.vpnDetail = detail;
   }, (up: number, down: number): void => {
@@ -212,6 +224,9 @@ struct Index {
     this.previousTime = up + down === 0 ? 0 : now;
     this.upBytes = up;
     this.downBytes = down;
+    if (this.config.chainGroup && this.visible) {
+      this.updateHop();
+    }
   });
 
   private eventMessage(state: VpnState, detail: string): string {
@@ -221,6 +236,9 @@ struct Index {
       }
       if (detail.includes('正在验证')) {
         return '网络已切换，正在验证连接';
+      }
+      if (detail === 'IPv6 暂时不可用' || detail === 'IPv4 暂时不可用') {
+        return detail;
       }
       return detail.includes('断开') ? '等待网络恢复' : '隧道未通过连通性检查';
     }
@@ -668,6 +686,122 @@ struct Index {
     }
   }
 
+  private hopProfile(): VpnProfile | undefined {
+    if (!this.config.chainGroup || this.config.chainStatus === 'off') {
+      return undefined;
+    }
+    return this.profiles.find((p: VpnProfile): boolean =>
+      p.id === this.config.chainProfileId && p.id !== this.profiles[0]?.id);
+  }
+
+  private hopName(): string {
+    if (!this.config.chainGroup) {
+      return this.config.chainNode ?? '';
+    }
+    const extra = this.hopProfile();
+    if (!extra) {
+      return '节点组不可用';
+    }
+    const index = this.hopState.active;
+    if (this.vpnStatus === VpnState.Connected && index >= 0 && extra.nodes[index]) {
+      return extra.nodes[index];
+    }
+    return this.config.chainNode === AUTO_NODE ? '自动选择' : (this.config.chainNode ?? '');
+  }
+
+  private async updateHop(): Promise<void> {
+    const hop = this.hopProfile();
+    if (!hop || !this.active || !this.visible || this.hopBusy || this.pollingHop ||
+      this.vpnStatus !== VpnState.Connected) {
+      return;
+    }
+    this.pollingHop = true;
+    const version = this.hopRequest;
+    try {
+      const state = JSON.parse(await this.controller.nodeCommand('chainStatus', -1, String(hop.updatedAt))) as HopView;
+      if (this.active && version === this.hopRequest && this.hopProfile()?.updatedAt === hop.updatedAt &&
+        this.hopProfile()?.id === hop.id && state.code !== 23) {
+        this.hopState = state;
+      }
+    } catch {
+      // The next foreground heartbeat requests a new snapshot.
+    } finally {
+      this.pollingHop = false;
+    }
+  }
+
+  private async hopAction(op: string, index: number): Promise<void> {
+    const hop = this.hopProfile();
+    if (!hop || this.hopBusy || this.saving || this.writing || this.switching !== -2 || this.nodeView.testing ||
+      index < -1 || index >= hop.nodes.length || !['chainSelect', 'chainTest', 'chainCancel'].includes(op)) {
+      return;
+    }
+    const live = this.vpnStatus === VpnState.Connected;
+    if (!live && (op !== 'chainSelect' || !this.canChange() || !!this.controller.settingsSession())) {
+      this.notifyFailure('请等待 VPN 状态更新');
+      return;
+    }
+    const session = this.controller.settingsSession();
+    const original = this.config;
+    const revision = String(hop.updatedAt);
+    this.hopRequest++;
+    this.hopBusy = true;
+    this.writing = true;
+    let changed = false;
+    try {
+      let result = emptyHop();
+      if (live) {
+        result = JSON.parse(await this.controller.nodeCommand(op, index, revision)) as HopView;
+        if (this.controller.settingsSession() !== session) {
+          return;
+        }
+        if (result.code) {
+          if (result.code === 24 && op === 'chainSelect') {
+            this.controller.reload(true);
+          }
+          throw new Error(result.code === 27 ? '两跳不能使用相同节点' :
+            result.code === 23 ? '请等待当前测速完成' : '节点组不可用，请检查第二份配置');
+        }
+        changed = op === 'chainSelect';
+      }
+      if (op === 'chainSelect') {
+        if ((live && result.selected !== index) || this.config !== original ||
+          this.hopProfile()?.updatedAt !== hop.updatedAt || this.hopProfile()?.id !== hop.id) {
+          throw new Error('节点组已更新，请重新选择');
+        }
+        const next = copySettings(original);
+        next.chainNode = index === -1 ? AUTO_NODE : hop.nodes[index];
+        await saveSettings(this.inputContext(), next);
+        changed = false;
+        this.config = next;
+        this.feedback();
+        if (live && this.controller.settingsSession() === session) {
+          this.flags = [];
+          this.controller.recheck();
+        }
+        this.session?.settingsChanged(next).catch((): void => {});
+      }
+      if (live && this.controller.settingsSession() === session) {
+        this.hopState = result;
+      }
+    } catch (error) {
+      if (changed && this.controller.settingsSession() === session) {
+        try {
+          const undo = JSON.parse(await this.controller.nodeCommand('chainRollback', -1, revision)) as HopView;
+          if (undo.code) {
+            this.controller.reload(true);
+          }
+        } catch {
+          this.controller.reload(true);
+        }
+      }
+      this.notifyFailure((error as Error).message || '节点切换失败');
+    } finally {
+      this.writing = false;
+      this.hopBusy = false;
+    }
+  }
+
   private async nodeAction(op: string, index: number, speedPlan?: SpeedPlan): Promise<void> {
     if (this.switching !== -2 || this.saving || !this.session || !this.profiles.length) {
       return;
@@ -870,6 +1004,7 @@ struct Index {
       }
       const extra = this.profiles.find((item: VpnProfile) => item.id === last.chainProfileId);
       next.chainStatus = last.chainStatus;
+      next.chainGroup = last.chainGroup;
       next.chainNode = last.chainNode;
       next.chainProfileId = last.chainProfileId;
       if (validateChainSelection(next, this.profiles[0].id, this.profiles[0].selected, extra?.nodes ?? [])) {
@@ -881,6 +1016,7 @@ struct Index {
     }
     const previous = this.config;
     next.chainStatus = 'off';
+    next.chainGroup = undefined;
     next.chainMode = 'profile';
     next.chainConsent = '';
     next.chainNode = '';
@@ -1113,6 +1249,9 @@ struct Index {
       return;
     }
     this.clearDraft();
+    if (panel === HdyPanel.Nodes) {
+      this.nodeGroup = '';
+    }
     this.panel = this.profiles.length === 0 && panel !== HdyPanel.Quick &&
       panel !== HdyPanel.Logs ? HdyPanel.Add : panel;
     this.quickSection = '';
@@ -1623,6 +1762,10 @@ struct Index {
   }
 
   private selectProfile(profile: VpnProfile, node: string): void {
+    if (this.config.chainGroup && this.config.chainProfileId === profile.id) {
+      this.notifyFailure('此配置正在作为第二跳，请先更改链式代理');
+      return;
+    }
     if (this.profiles[0].id === profile.id && node === profile.selected) {
       this.sheetVisible = false;
       return;
@@ -2363,6 +2506,46 @@ struct Index {
       this.panel === HdyPanel.Details;
   }
 
+  private groupTitle(): string {
+    if (this.nodeGroup === 'hop') {
+      return this.hopProfile()?.name ?? '节点组不可用';
+    }
+    if (this.nodeGroup.startsWith('rule:')) {
+      return parseProxyExpression(this.nodeGroup.slice(5)).text;
+    }
+    return this.panelTitle();
+  }
+
+  private switchGroup(group: string): void {
+    if (this.hopBusy || this.switching !== -2 || this.saving || this.writing) {
+      return;
+    }
+    this.getUIContext().animateTo({ duration: 205, curve: Curve.EaseOut }, (): void => {
+      this.nodeGroup = group;
+    });
+    if (group === 'hop') {
+      this.updateHop();
+    }
+  }
+
+  @Builder
+  groupMenu() {
+    Menu() {
+      MenuItem({ content: '主节点' }).id('hdy-gr-main')
+        .selected(this.nodeGroup === '').selectIcon(true).onClick((): void => this.switchGroup(''))
+      if (this.config.chainGroup) {
+        MenuItem({ content: this.config.chainStatus === 'unblocker' ? '前置代理' : '落地代理' })
+          .id('hdy-gr-hop').selected(this.nodeGroup === 'hop').selectIcon(true)
+          .onClick((): void => this.switchGroup('hop'))
+      }
+      ForEach(routeFilters(this.config), (filter: string, index: number) => {
+        MenuItem({ content: parseProxyExpression(filter).text }).id('hdy-gr-rule-' + index)
+          .selected(this.nodeGroup === 'rule:' + filter).selectIcon(true)
+          .onClick((): void => this.switchGroup('rule:' + filter))
+      }, (filter: string): string => filter)
+    }
+  }
+
   @Builder
   editSheet() {
     Column({ space: 12 }) {
@@ -2381,11 +2564,17 @@ struct Index {
             .height(44).width(44).backgroundColor(Color.Transparent).id('hdy-import-back').accessibilityText('返回')
             .enabled(!this.saving).onClick((): void => this.leaveNodeForm())
           }
-          Text(this.panelTitle())
+          Text(this.panel === HdyPanel.Nodes ? this.groupTitle() : this.panelTitle())
             .layoutWeight(1)
             .maxLines(1).minFontSize(17).maxFontSize(25)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.ui_text'))
+          if (this.panel === HdyPanel.Nodes && (this.config.chainGroup || routeFilters(this.config).length > 0)) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('17vp').fontColor([$r('app.color.ui_accent')])
+            }.width(44).height(44).backgroundColor($r('app.color.ui_surface')).systemMaterial(this.nodeSurface)
+            .id('hdy-node-groups').accessibilityText('切换节点组').bindMenu(this.groupMenu)
+          }
           if (this.panel === HdyPanel.Profiles) {
             Button({ type: ButtonType.Circle }) {
               SymbolGlyph($r('sys.symbol.plus')).fontSize('23vp').fontColor([$r('app.color.ui_accent')])
@@ -2484,6 +2673,7 @@ struct Index {
       } else if (this.panel === HdyPanel.Health && this.profiles.length) {
         HdyHealth({
           profile: this.profiles[0], config: this.config, current: this.member(), view: this.nodeView,
+          groupLabel: this.config.chainGroup ? this.hopName() : '',
           online: this.vpnStatus === VpnState.Connected, foreground: this.visible, problem: this.vpnDetail,
           busy: this.switching !== -2 || this.saving,
           onCheck: (): void => {
@@ -2504,6 +2694,24 @@ struct Index {
           action: (op: string, index: number, plan?: SpeedPlan): void => { this.nodeAction(op, index, plan); },
           request: (op: string, index: number, sites: string[]): Promise<InfoReply> => this.inspect(op, index, sites)
         }).layoutWeight(1)
+      } else if (this.panel === HdyPanel.Nodes && this.nodeGroup === 'hop') {
+        if (this.hopProfile()) {
+          HdyChainNodes({ profile: this.hopProfile()!, view: this.hopState, selected: this.config.chainNode ?? AUTO_NODE,
+            online: this.vpnStatus === VpnState.Connected, busy: this.hopBusy || this.nodeView.testing || this.writing,
+            onAction: (op: string, index: number): void => { this.hopAction(op, index); } })
+            .layoutWeight(1).transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: 12 })))
+        } else {
+          Text('请选择另一份配置文件').fontColor($r('app.color.ui_secondary')).layoutWeight(1)
+        }
+      } else if (this.panel === HdyPanel.Nodes && this.nodeGroup.startsWith('rule:')) {
+        ForEach([this.nodeGroup.slice(5)], (filter: string) => {
+          HdyRuleGroup({ config: this.config, profile: this.profiles[0], filter: filter,
+            onCommit: async (next: AppSettings): Promise<void> => {
+              if (await this.persistSettings(next)) {
+                this.switchGroup('');
+              }
+            } }).layoutWeight(1).transition(TransitionEffect.OPACITY)
+        }, (filter: string): string => filter)
       } else if (this.panel === HdyPanel.Nodes) {
         HdyNodes({
           controller: this.nodesController, online: this.vpnStatus === VpnState.Connected,
@@ -2739,14 +2947,26 @@ struct Index {
   activeNode() {
     Row({ space: 6 }) {
       Stack() {
-        HdyNodeIcon({ label: this.activeLabel(), automatic: !this.activeLabel(),
-          server: flagFor(this.flags, this.member()).server, exit: flagFor(this.flags, this.member()).exit })
+        if (this.config.chainGroup && this.config.chainStatus === 'extra_security') {
+          HdyNodeIcon({ label: this.hopName(), automatic: this.hopName() === '自动选择' })
+        } else {
+          HdyNodeIcon({ label: this.activeLabel(), automatic: !this.activeLabel(),
+            server: flagFor(this.flags, this.member()).server, exit: flagFor(this.flags, this.member()).exit })
+        }
       }
       .width(44).height(44).id('hdy-home-info').accessibilityText('查看节点详情')
-      .onClick((): void => this.showInfo(this.member()))
+      .onClick((): void => {
+        if (this.config.chainGroup && this.config.chainStatus === 'extra_security') {
+          this.showPanel(HdyPanel.Nodes);
+          this.switchGroup('hop');
+        } else {
+          this.showInfo(this.member());
+        }
+      })
       Column({ space: 6 }) {
         Row({ space: 8 }) {
-          Text(this.activeName()).id('hdy-node-title')
+          Text(this.config.chainGroup && this.config.chainStatus === 'extra_security' ?
+            nodeLabel(this.hopName()) : this.activeName()).id('hdy-node-title')
             .fontWeight(FontWeight.Medium)
             .fontSize(16)
             .maxLines(1)
@@ -2760,7 +2980,12 @@ struct Index {
           }
         }
         .width('100%')
-        if (this.vpnStatus === VpnState.Connected) {
+        if (this.config.chainGroup) {
+          Text(this.config.chainStatus === 'unblocker' ? '前置 · ' + nodeLabel(this.hopName()) :
+            '主节点 · ' + this.activeName()).id('hdy-chain-member')
+            .fontSize(13).fontColor($r('app.color.ui_secondary')).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        } else if (this.vpnStatus === VpnState.Connected) {
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
             if (this.activeMode()) {
               Text(this.activeMode()).id('hdy-node-mode')
@@ -2931,7 +3156,7 @@ struct Index {
         HdyConnections({
           appMode: this.config.appMode, apps: this.config.apps, self: this.inputContext().applicationInfo.name,
           connected: this.vpnStatus === VpnState.Connected, foreground: this.visible,
-          names: this.profiles[0]?.nodes ?? [], chainNode: this.config.chainNode ?? '',
+          names: this.profiles[0]?.nodes ?? [], chainNode: this.hopName(),
           request: (raw: string): Promise<string> => this.controller.diagnostics(raw),
           onBack: (): void => { this.connections = false; }
         })

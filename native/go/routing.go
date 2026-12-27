@@ -28,7 +28,41 @@ var sniffers = []string{C.ProtocolTLS, C.ProtocolHTTP, C.ProtocolQUIC, C.Protoco
 	C.ProtocolSTUN, C.ProtocolWireGuard, C.ProtocolTailscaleDisco, C.ProtocolBitTorrent,
 	C.ProtocolDTLS, C.ProtocolSSH, C.ProtocolRDP, C.ProtocolNTP}
 
+var bundledRules = map[string][]string{
+	"cn": {"geosite-cn.srs", "geoip-cn.srs", "geosite-cn-extra.srs"},
+	"ads": {"geosite-ads.srs", "geosite-ads-extra.srs", "geosite-malware.srs", "geosite-phishing.srs",
+		"geosite-cryptominers.srs", "geoip-malware.srs", "geoip-phishing.srs"},
+	"system": {"geosite-huawei.srs"},
+	"ir":     {"geosite-ir.srs", "geoip-ir.srs"},
+	"ru":     {"geosite-ru.srs", "geoip-ru.srs"},
+	// The upstream geosite entries for these countries point to unrelated
+	// Iranian or Russian lists. Use only the correct ccTLD and country IPs.
+	"af": {"geoip-af.srs"},
+	"br": {"geoip-br.srs"},
+	"id": {"geoip-id.srs"},
+	"tr": {"geoip-tr.srs"},
+}
+
+func (s settings) libraryVersion(group string) string {
+	switch group {
+	case "cn":
+		return s.CNRevision
+	case "ads":
+		return s.AdsRevision
+	default:
+		return s.LibraryRevisions[group]
+	}
+}
+
 func (s settings) validRuleSets() bool {
+	if !slices.Contains([]string{"", "cn", "ir", "ru", "af", "br", "id", "tr", "other"}, s.RouteRegion) {
+		return false
+	}
+	for group, version := range s.LibraryRevisions {
+		if bundledRules[group] == nil || group == "cn" || group == "ads" || !builtinRevision.MatchString(version) {
+			return false
+		}
+	}
 	if len(s.RuleOrder) > 148 || len(s.RuleChoices) > 512 {
 		return false
 	}
@@ -68,14 +102,40 @@ func builtinSet(revision, name, outbound string) policySet {
 	return policySet{File: name, Outbound: outbound}
 }
 
-func dohServer(value, tag string) fields {
+func dnsServer(value, tag string) fields {
+	if value == "local" {
+		// newBootstrap is bound to the current physical Network Kit network.
+		// Never point a local transport back at the VPN's virtual DNS address.
+		return fields{"type": "local", "tag": tag}
+	}
 	preset, found := resolvers[value]
 	addr, name, path, port := preset[0], preset[1], "/dns-query", uint64(443)
+	kind := "https"
 	if !found {
+		bare := !strings.Contains(value, "://")
+		if bare {
+			if ip, err := netip.ParseAddr(value); err == nil && ip.Is6() {
+				value = "[" + ip.String() + "]"
+			}
+			value = "udp://" + value
+		}
 		u, err := url.Parse(value)
-		if err != nil || len(value) > 2048 || u.Scheme != "https" || u.User != nil || u.Hostname() == "" ||
+		if err != nil || len(value) > 2048 || u.User != nil || u.Hostname() == "" ||
 			strings.ContainsAny(value, "?#") || strings.HasSuffix(u.Host, ":") || strings.IndexFunc(value, unicode.IsSpace) >= 0 ||
 			strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+			return nil
+		}
+		kind = u.Scheme
+		switch kind {
+		case "udp", "tcp":
+			port = 53
+		case "tls", "quic":
+			port = 853
+		case "https":
+		default:
+			return nil
+		}
+		if kind != "https" && u.Path != "" {
 			return nil
 		}
 		if u.Port() != "" {
@@ -89,10 +149,13 @@ func dohServer(value, tag string) fields {
 		}
 		addr = u.Hostname()
 		if ip, err := netip.ParseAddr(addr); err == nil {
-			if ip.Zone() != "" || ip.Is6() && !strings.HasPrefix(u.Host, "[") {
+			if ip.Zone() != "" || ip.Is6() != strings.HasPrefix(u.Host, "[") {
 				return nil
 			}
 		} else {
+			if bare || strings.Trim(addr, "0123456789.") == "" {
+				return nil
+			}
 			addr, err = idna.Lookup.ToASCII(strings.TrimSuffix(addr, "."))
 			if err != nil || addr == "" || len(addr) > 253 || strings.HasPrefix(addr, ".") || strings.Contains(addr, "..") ||
 				strings.ContainsAny(u.Host, "[]") {
@@ -101,16 +164,77 @@ func dohServer(value, tag string) fields {
 		}
 		name = addr
 	}
-	result := fields{"tag": tag, "type": "https", "server": addr, "server_port": port,
-		"tls": fields{"enabled": true, "server_name": name}, "path": path}
+	result := fields{"tag": tag, "type": kind, "server": addr, "server_port": port}
+	if kind == "https" || kind == "quic" || kind == "tls" {
+		result["tls"] = fields{"enabled": true, "server_name": name}
+	}
+	if kind == "https" {
+		result["path"] = path
+	}
 	if tag == "remote" {
-		// Proxy resolves the remote DoH hostname, just as for other destinations.
+		// Resolve a remote server name through the selected proxy.
 		result["detour"] = selectedTag
 	} else if _, err := netip.ParseAddr(addr); err != nil {
 		// Only the resolver's own name is bootstrapped on the physical network.
 		result["domain_resolver"] = "bootstrap"
 	}
 	return result
+}
+
+// Keep custom endpoints and local DNS pinned. Never silently send their
+// questions to other providers, even if a preset is allowed to fall back.
+func (s settings) groupAddress(remote bool) string {
+	value := s.DirectDNS
+	if remote {
+		value = s.DNS
+	}
+	if preset, ok := resolvers[value]; ok {
+		return "https://" + preset[0] + "/dns-query"
+	}
+	switch value {
+	case "tcp://1.1.1.1", "https://1.1.1.1/dns-query", "https://dns.cloudflare.com/dns-query":
+		return value
+	case "tcp://8.8.8.8", "tcp://4.4.2.2":
+		if remote {
+			return value
+		}
+	case "https://223.5.5.5/dns-query", "udp://223.5.5.5", "udp://1.1.1.1", "udp://1.1.1.2",
+		"4.4.2.2", "8.8.8.8", "1.1.1.1":
+		if !remote {
+			return value
+		}
+	}
+	return ""
+}
+
+// Like v6.2.1 withResolveDestination, preserve early decisions by name,
+// protocol and port. The loaded sets have generated tags, so use their
+// validated IP sections instead of guessing from a file name.
+func (p *routingPolicy) resolveBeforeIP(s settings) {
+	ipTags := make(map[string]bool)
+	for _, tags := range p.loaded {
+		for _, tag := range tags.route {
+			if tag != tags.dns {
+				ipTags[tag] = true
+			}
+		}
+	}
+	for i, route := range p.routes {
+		byIP := route["ip_cidr"] != nil || route["ip_is_private"] == true
+		if sets, ok := route["rule_set"].([]string); ok {
+			for _, tag := range sets {
+				byIP = byIP || ipTags[tag]
+			}
+		}
+		if byIP {
+			mode := s.IPv6Mode
+			if !s.IPv6 {
+				mode = "ipv4_only"
+			}
+			p.routes = slices.Insert(p.routes, i, fields{"action": "resolve", "strategy": option.DomainStrategy(strategies[mode])})
+			return
+		}
+	}
 }
 
 type routingPolicy struct {
@@ -250,30 +374,28 @@ func (p *routingPolicy) compile(ctx context.Context, s settings, dir, directReso
 				suffixes := []string{"hicloud.com", "dbankcloud.com", "dbankcdn.com", "huawei.com", "huawei.cn", "huaweicloud.com"}
 				p.routes = append(p.routes, routeAction(fields{"domain_suffix": suffixes}, "direct"))
 				p.addDNS(fields{"domain_suffix": suffixes}, "direct", directResolver)
+				if !p.addLibrary(ctx, s, root, "system", "direct", directResolver) {
+					return false
+				}
 			}
 		case "builtin:blockAds":
-			if !s.BlockAds {
-				continue
-			}
-			for _, file := range []string{"geosite-ads.srs", "geosite-ads-extra.srs"} {
-				if !p.addSet(ctx, root, builtinSet(s.AdsRevision, file, "block"), directResolver) {
-					return false
-				}
+			if s.BlockAds && !p.addLibrary(ctx, s, root, "ads", "block", directResolver) {
+				return false
 			}
 		case "builtin:bypassRegion":
-			if !s.CNDirect {
+			if !s.CNDirect || s.RouteRegion == "other" {
 				continue
 			}
-			for _, file := range []string{"geosite-cn.srs", "geoip-cn.srs"} {
-				if !p.addSet(ctx, root, builtinSet(s.CNRevision, file, "direct"), directResolver) {
-					return false
-				}
+			region := s.RouteRegion
+			if region == "" {
+				region = "cn"
 			}
-			// Broad suffixes in the extra set overlap overseas lists.
-			exceptions := []string{"c.mi.com", "ru.ccb.com", "shortconn.im.qcloud.com"}
-			p.routes = append(p.routes, routeAction(fields{"domain_suffix": exceptions}, "proxy"))
-			p.addDNS(fields{"domain_suffix": exceptions}, "proxy", directResolver)
-			if !p.addSet(ctx, root, builtinSet(s.CNRevision, "geosite-cn-extra.srs", "direct"), directResolver) {
+			if slices.Contains([]string{"af", "br", "id", "tr"}, region) {
+				suffixes := []string{region}
+				p.routes = append(p.routes, routeAction(fields{"domain_suffix": suffixes}, "direct"))
+				p.addDNS(fields{"domain_suffix": suffixes}, "direct", directResolver)
+			}
+			if !p.addLibrary(ctx, s, root, region, "direct", directResolver) {
 				return false
 			}
 		}
@@ -281,12 +403,26 @@ func (p *routingPolicy) compile(ctx context.Context, s settings, dir, directReso
 	return true
 }
 
+func (p *routingPolicy) addLibrary(ctx context.Context, s settings, root, group, outbound, directResolver string) bool {
+	for _, name := range bundledRules[group] {
+		if name == "geosite-cn-extra.srs" {
+			// Broad suffixes in the extra set overlap overseas lists.
+			exceptions := []string{"c.mi.com", "ru.ccb.com", "shortconn.im.qcloud.com"}
+			p.routes = append(p.routes, routeAction(fields{"domain_suffix": exceptions}, "proxy"))
+			p.addDNS(fields{"domain_suffix": exceptions}, "proxy", directResolver)
+		}
+		if !p.addSet(ctx, root, builtinSet(s.libraryVersion(group), name, outbound), directResolver) {
+			return false
+		}
+	}
+	return len(bundledRules[group]) != 0
+}
+
 func (s settings) resolveSet(ref string) (policySet, bool) {
-	switch ref {
-	case "geosite-ads.srs", "geosite-ads-extra.srs":
-		return builtinSet(s.AdsRevision, ref, ""), true
-	case "geosite-cn.srs", "geoip-cn.srs", "geosite-cn-extra.srs":
-		return builtinSet(s.CNRevision, ref, ""), true
+	for group, names := range bundledRules {
+		if slices.Contains(names, ref) {
+			return builtinSet(s.libraryVersion(group), ref, ""), true
+		}
 	}
 	for _, set := range s.RuleSets {
 		if set.File == ref {

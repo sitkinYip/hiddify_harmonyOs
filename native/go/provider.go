@@ -98,7 +98,7 @@ func (s settings) providerOptions(built *option.Options, normalized map[string]o
 		options.Scanner = &option.PsiphonScannerOptions{Enabled: new(bool)}
 		options.DataDirectory = path
 		if detour == "" {
-			options.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+			options.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap", Strategy: s.bootstrapStrategy()}
 		}
 		return out, ok
 	}
@@ -122,7 +122,7 @@ func (s settings) providerOptions(built *option.Options, normalized map[string]o
 	if !valid || helper.Type != C.TypeDirect || direct.Detour != "" || !direct.TLSFragment.Enabled {
 		return none, badChain
 	}
-	direct.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap"}
+	direct.DomainResolver = &option.DomainResolveOptions{Server: "bootstrap", Strategy: s.bootstrapStrategy()}
 	return helper, ok
 }
 
