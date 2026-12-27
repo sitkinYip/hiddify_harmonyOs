@@ -4,7 +4,7 @@
 
 上游应用使用 Flutter，鸿蒙版用 ArkTS 和 ArkUI 重写了界面。订阅解析和流量转发仍由 [Hiddify Core v6.2.1](https://github.com/hiddify/hiddify-core/tree/bb574df75ae6f703420e1748657eecc2e9fff9ce) 负责。连接时，这个 Go 核心运行在 HarmonyOS 的 VPN 扩展中。
 
-当前为 [0.1.0](AppScope/app.json5)，最低要求 **HarmonyOS API 26**。安装到手机前需要[自行构建并签名](#从源码构建)。应用在桌面上显示为「Hiddify」。
+当前为 [v0.1.0 预发布版](https://github.com/sitkinYip/hiddify_harmonyOs/releases/tag/v0.1.0)，最低要求 **HarmonyOS API 26**。可[下载未签名 HAP](https://github.com/sitkinYip/hiddify_harmonyOs/releases/download/v0.1.0/Hiddify-HarmonyOS-v0.1.0-unsigned.hap)，按[自签名安装教程](docs/installation.md)装到手机，也可以[从源码构建](#从源码构建)。应用在桌面上显示为「Hiddify」。
 
 <p align="center">
   <img src="docs/images/home.jpeg" width="30%" alt="首页，显示当前订阅、连接按钮和所选节点">
