@@ -9,6 +9,7 @@ import (
 )
 
 type request struct {
+	Speed                    *speedPlan
 	Target, Process, Network string
 	Port                     int
 	Op                       string
@@ -22,6 +23,10 @@ type request struct {
 }
 
 type status struct {
+	Fetch       *profileReply   `json:"fetch,omitempty"`
+	Usage       []int64         `json:"usage,omitempty"`
+	Invalid     []int           `json:"invalid,omitempty"`
+	Document    string          `json:"document,omitempty"`
 	VPN         []vpnHint       `json:"vpn,omitempty"`
 	Journal     *logPage        `json:"journal,omitempty"`
 	Archive     []byte          `json:"archive,omitempty"`
@@ -51,6 +56,7 @@ func emptyStatus(n int) status {
 func (s status) clone() status {
 	s.Sleeping = slices.Clone(s.Sleeping)
 	s.Excluded = slices.Clone(s.Excluded)
+	s.Invalid = slices.Clone(s.Invalid)
 	s.Delays = slices.Clone(s.Delays)
 	s.Downloads = slices.Clone(s.Downloads)
 	s.Uploads = slices.Clone(s.Uploads)
@@ -69,6 +75,10 @@ func command(raw string) (response status) {
 		return emptyStatus(0).withCode(badRequest)
 	}
 	switch q.Op {
+	case "editDocument":
+		return editDocument(q)
+	case "profileFetch":
+		return profileFetch(q)
 	case "vpnNeeds":
 		lifecycle.Lock()
 		defer lifecycle.Unlock()
@@ -115,6 +125,10 @@ func (c *controller) execute(q request) (reply status) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer func() {
+		if q.Op == "status" && !c.closed && c.engine != nil {
+			reply.Usage = c.engine.nodeUsage()
+			reply.Invalid = invalidNodes(c.engine)
+		}
 		if reply.Distributed {
 			reply.Active = -1
 			if !c.closed && reply.Selected < 0 {
@@ -143,6 +157,12 @@ func (c *controller) execute(q request) (reply status) {
 		}
 	}
 	switch q.Op {
+	case "clearSpeed":
+		if c.job != nil {
+			return c.state.clone().withCode(busy)
+		}
+		clear(c.state.Uploads)
+		clear(c.state.Downloads)
 	case "wake":
 		return c.wakeLocked(q.Index)
 	case "status":
@@ -178,7 +198,10 @@ func (c *controller) execute(q request) (reply status) {
 		if q.Op != "select" && c.job != nil && c.job.manual && !c.job.applied {
 			return c.state.clone().withCode(busy)
 		}
-		b := c.beginLocked(q.Op, index)
+		if q.Op == "speed" && !q.Speed.valid(index, len(c.state.Delays)) {
+			return c.state.clone().withCode(badRequest)
+		}
+		b := c.beginCommandLocked(q.Op, index, q.Speed)
 		if q.Op == "select" {
 			deadline := time.NewTimer(9 * time.Second)
 			defer deadline.Stop()
@@ -231,10 +254,19 @@ func offlineCommand(q request) status {
 	}
 	if offline != nil {
 		offline.mu.Lock()
+		if q.Op == "clearSpeed" && !offline.state.Testing {
+			clear(offline.state.Downloads)
+			clear(offline.state.Uploads)
+		}
 		state = offline.state.clone()
 		offline.mu.Unlock()
 	}
 	switch q.Op {
+	case "clearSpeed":
+		if state.Testing {
+			return state.withCode(busy)
+		}
+		return emptyStatus(0)
 	case "status", "cancel":
 		return state
 	case "test", "speed":
@@ -307,6 +339,9 @@ func (c *controller) runOffline(q request) {
 	if code == ok && q.Index >= len(nodes) {
 		code = missingNode
 	}
+	if code == ok && q.Op == "speed" && !q.Speed.valid(q.Index, len(nodes)) {
+		code = badRequest
+	}
 	var s *session
 	if code == ok {
 		s, code = startProxy(-1, nodes, q.Dir, c.settings, 0)
@@ -325,7 +360,7 @@ func (c *controller) runOffline(q request) {
 	}
 	c.engine = s.proxies
 	c.setupKeepTopLocked()
-	c.beginLocked(q.Op, q.Index)
+	c.beginCommandLocked(q.Op, q.Index, q.Speed)
 	c.mu.Unlock()
 	c.wg.Wait()
 }

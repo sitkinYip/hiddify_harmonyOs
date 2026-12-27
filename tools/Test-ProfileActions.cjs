@@ -28,12 +28,16 @@ function moduleUnderTest(name, dependencies = {}) {
 const report = moduleUnderTest('ProfileReport');
 const management = moduleUnderTest('ProfileManagement', { './ProfileReport': report });
 const schedule = moduleUnderTest('ProfileSchedule');
-const { normalizeProfileLink } = moduleUnderTest('ProfileInputs', { './ProfileFiles': moduleUnderTest('ProfileFiles') });
+const { normalizeProfileLink, wrappedSubscription } = moduleUnderTest('ProfileInputs', { './ProfileFiles': moduleUnderTest('ProfileFiles') });
+const { subscriptionOrigin } = moduleUnderTest('ProfileOverrides', {
+  '@kit.ArkTS': {url: {URL: {parseURL: input => new URL(input)}}}
+});
+const { profileSource } = moduleUnderTest('Subscription');
 
 // Exercise production actions independently of ArkUI's declarative builder syntax.
 const index = source('pages/Index');
 const actions = [
-  'prepare', 'openSetting',
+  'prepare', 'openSetting', 'importOrigin', 'beginFileAuth', 'endFileAuth',
   'editContent', 'clearDraft', 'paste', 'pasteClicked', 'showManual', 'showPanel', 'preview', 'inputContext',
   'incoming', 'chooseImport', 'importCurrent', 'chooseDuplicate', 'canChange', 'apply', 'refreshProfile',
   'refreshed', 'flash', 'notifyFailure', 'toast', 'stop', 'selectProfile', 'pinProfile', 'backToProfiles',
@@ -56,6 +60,7 @@ function fixture() {
   const imports = [], requests = [], events = [], toasts = [], restarts = [], rebuilds = [], reloads = [], stops = [];
   const fake = {
     ...management, ...schedule, ...report, core: {}, profileText, pasteError, normalizeProfileLink, VpnState,
+    wrappedSubscription, subscriptionOrigin, profileSource,
     SETTINGS_UNAVAILABLE: 'settings locked', databaseName: async (_, name) => name,
     loadSettings: () => fake.readSettings(), hasOldStores: async () => false,
     ProfileStore: class { constructor() { fake.profileOpens++; } },
@@ -100,7 +105,7 @@ function fixture() {
   };
   const page = Object.assign(new ui.Actions(), {
     active: true, visible: true, storesReady: true, sheetVisible: true, panel: HdyPanel.Add, pasteTicket: 0, pasting: false,
-    store, files: [], importRows: [], pendingInputs: [], inputName: '', inputText: '', username: '', password: '',
+    store, files: [], importRows: [], authRow: '', retryFiles: new Map(), pendingInputs: [], inputName: '', inputText: '', username: '', password: '',
     coreStatus: HdyCoreState.Ready, profiles: items.map(p => ({ ...p })), nodeView: { testing: false },
     config: { userAgent: 'test', chainStatus: 'off' }, saving: false, refreshingId: '', switching: -2,
     vpnStatus: VpnState.Idle, sessionId: 'session-1', batchRows: [], batchRunning: false,
@@ -142,6 +147,56 @@ function fixture() {
 
 const link = 'https://example.invalid/config';
 async function run() {
+  {
+    const {page, store, fake} = fixture();
+    const calls = [];
+    assert.equal(page.importOrigin('hiddify://import/https://sub.invalid:8080/config?key=token#bank.example'),
+      'https://sub.invalid:8080');
+    assert.equal(page.importOrigin('https://user:pass@demo.invalid:8080'), '');
+    assert.equal(page.importOrigin('vless://test@demo.invalid:80'), '');
+    fake.picked = [{name:'First',text:link},{name:'Second',text:'https://auth.invalid/b'}, {name:'Third',text:'https://auth.invalid/c'}];
+    store.importProfile = async (text,name,ua,copy,auth,secret) => {
+      calls.push([name,auth,secret]);
+      if (name === 'Second' && !auth) throw Error('订阅需要用户名和密码');
+      if (name === 'Third' && !secret) throw Error('请使用服务商提供的解锁密码');
+      return {nodes:['Example']};
+    };
+    await page.chooseImport('file');
+    await page.importCurrent();
+    assert.equal(page.retryFiles.size, 2);
+    assert.equal(page.importRows[1].challenge,'auth');
+    page.beginFileAuth(page.importRows[1]);
+    page.username = 'demo';
+    page.password = 'temporary';
+    await page.importCurrent();
+    assert.equal(page.password, '');
+    assert.equal(page.importRows[2].challenge,'unlock');
+    page.beginFileAuth(page.importRows[2]);
+    page.unlockPassword = 'unlock';
+    await page.importCurrent();
+    assert.deepEqual(calls.map(c => c[0]), ['First','Second','Third','Second','Third']);
+    assert.deepEqual(calls[3][1], {username:'demo',password:'temporary'});
+    assert.equal(calls[4][1],undefined);
+    assert.equal(calls[4][2],'unlock');
+    assert.equal(page.retryFiles.size, 0);
+    assert.equal(page.importRows.filter(r => r.failed).length, 0);
+    assert.doesNotMatch(JSON.stringify(page.importRows), /https:|temporary|unlock/);
+  }
+  {
+    const {page, store} = fixture();
+    page.profiles.push({id:'d',name:'D',remote:true},{id:'e',name:'E',remote:true});
+    for(const item of page.profiles) item.failedSince = now - 74 * hour;
+    page.config.chainProfileId = 'b';
+    page.pruneIds = ['a','b','c','e'];
+    let removed;
+    store.removeFailed = async profiles => {removed = ids(profiles)};
+    page.clearStale();
+    assert.equal(removed,undefined);
+    page.dialog.secondaryButton.action();
+    await page.done;
+    assert.deepEqual(removed,['e']);
+  }
+  console.log('PASS subscription host, isolated multi-file challenges and selective stale cleanup');
   {
     const {page, fake} = fixture();
     Object.assign(page, {attached: true, store: undefined, sheetVisible: false, tab: 0, theme() {}});
@@ -715,7 +770,7 @@ async function run() {
     assert.equal(page.inputName, 'Preview');
     assert.deepEqual(imports, []);
     await page.importCurrent();
-    assert.deepEqual(imports, [[link, 'Preview', 'test', false, undefined]]);
+    assert.deepEqual(imports, [[link, 'Preview', 'test', false, undefined, '', true]]);
     assert.equal(page.inputText, '');
     page.showPanel(HdyPanel.Add);
     fake.camera = [{ name: 'Camera', text: link }];

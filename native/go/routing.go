@@ -120,6 +120,33 @@ type routingPolicy struct {
 	protocols   []string
 }
 
+// Preserve rule order. An earlier direct match must still be able to use
+// QUIC. Attach a reject to every proxy match, including a pinned group.
+func (p *routingPolicy) rejectProxyQUIC(proxyDefault bool) {
+	p.protocols = append(p.protocols, C.ProtocolQUIC)
+	out := make([]fields, 0, len(p.routes)+1)
+	for _, rule := range p.routes {
+		tag, _ := rule["outbound"].(string)
+		protocols, _ := rule["protocol"].([]string)
+		if tag != "" && tag != directTag && tag != fragmentTag && rule["network"] != "tcp" &&
+			(len(protocols) == 0 || slices.Contains(protocols, C.ProtocolQUIC)) {
+			match := fields{}
+			for key, value := range rule {
+				if key != "outbound" {
+					match[key] = value
+				}
+			}
+			match["protocol"], match["action"], match["no_drop"] = C.ProtocolQUIC, "reject", true
+			out = append(out, match)
+		}
+		out = append(out, rule)
+	}
+	if proxyDefault {
+		out = append(out, fields{"protocol": C.ProtocolQUIC, "action": "reject", "no_drop": true})
+	}
+	p.routes = out
+}
+
 func (p *routingPolicy) sniffRules() []fields {
 	hasDomains := len(p.dns) > 1 // the tunnel probe is always present
 	tcp := fields{"network": "tcp", "action": "sniff", "sniffer": []string{"tls", "http"}, "timeout": "300ms"}

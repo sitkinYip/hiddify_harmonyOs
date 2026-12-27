@@ -1,4 +1,5 @@
-import { decodeNodeData, encodeNodeData } from './ProtocolLink';
+import { canonicalProtocol, ProtocolLink, decodeNodeData, encodeNodeData } from './ProtocolLink';
+import { PROTOCOLS } from './ProtocolSchema';
 
 // A document is edited in memory, then validated by the native parser on save.
 // Keep unrecognized protocol-specific settings together with each entry.
@@ -12,6 +13,79 @@ interface JsonNode {
   outbounds?: string[];
   default?: string;
   proxies?: string[];
+  detour?: string;
+  domain_resolver?: Object;
+  method?: string;
+  cipher?: string;
+  security?: string;
+  encryption?: string;
+  tls?: Object;
+}
+
+const ENDPOINT_TYPES: string[] = ['wireguard', 'openvpn-client', 'sstp-client'];
+const GROUP_TYPES: string[] = ['selector', 'urltest', 'balancer', 'fallback', 'bridge', 'dns', 'block', 'direct'];
+
+// Compare every setting except the top-level display label. Nested labels,
+// arrays and all unknown transport options are significant.
+function signature(value: Object, omit: string = ''): string {
+  if (!value || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + (value as Object[]).map((v: Object): string => signature(v)).join(',') + ']';
+  }
+  const record = value as Record<string, Object>;
+  return '{' + Object.keys(record).sort().filter((k: string): boolean => k !== omit)
+    .map((k: string): string => JSON.stringify(k) + ':' + signature(record[k])).join(',') + '}';
+}
+
+function child(node: Object | undefined, name: string): Object | undefined {
+  return node && typeof node === 'object' ? (node as Record<string, Object>)[name] : undefined;
+}
+
+function insecure(node: JsonNode): boolean {
+  const type = canonicalProtocol(node.type ?? '');
+  if (type === 'socks') {
+    return true;
+  }
+  if (type === 'shadowsocks' || type === 'shadowsocksr') {
+    return ['', 'none', 'plain', 'dummy', 'table', 'rc4'].includes(String(node.method ?? node.cipher ?? '').toLowerCase());
+  }
+  if (type === 'vmess' && !['none', 'zero'].includes(node.security ?? node.cipher ?? '')) {
+    return false;
+  }
+  if (type === 'vless' && node.encryption && String(node.encryption).toLowerCase() !== 'none') {
+    return false;
+  }
+  if (!['http','vmess','vless','trojan','anytls','naive','hysteria','hysteria2','tuic','trusttunnel'].includes(type)) {
+    return false;
+  }
+  const tls = node.tls;
+  if (child(child(tls, 'reality'), 'enabled') === true || !!child(node, 'reality-opts')) {
+    return false;
+  }
+  const implicit = !!node.name && ['trojan', 'anytls', 'tuic', 'hysteria', 'hysteria2'].includes(type);
+  const pinned = ['certificate_sha256', 'certificate_public_key_sha256'].some((key: string): boolean => {
+    const pin = child(tls, key);
+    return (typeof pin === 'string' || Array.isArray(pin)) && pin.length > 0;
+  });
+  return (!implicit && tls !== true && child(tls, 'enabled') !== true) ||
+    (!pinned && (child(tls, 'insecure') === true || child(node, 'skip-cert-verify') === true));
+}
+
+function detours(value: Object, names: string[]): void {
+  if (!value || typeof value !== 'object') {
+    return;
+  }
+  const data = value as Record<string, Object>;
+  for (const key of Object.keys(data)) {
+    const field = data[key];
+    if ((key === 'detour' || key === 'dialer-proxy') && typeof field === 'string' && field) {
+      names.push(field);
+    } else if (field && typeof field === 'object') {
+      detours(field, names);
+    }
+  }
 }
 
 interface JsonProfile {
@@ -110,9 +184,11 @@ function retargetDetours(data: Object, changed: Map<string, string>): void {
     return;
   }
   const node = data as Record<string, Object | undefined>;
-  const detour = node['detour'];
-  if (typeof detour === 'string' && changed.has(detour)) {
-    node['detour'] = changed.get(detour) || undefined;
+  for (const key of ['detour', 'dialer-proxy']) {
+    const detour = node[key];
+    if (typeof detour === 'string' && changed.has(detour)) {
+      node[key] = changed.get(detour) || undefined;
+    }
   }
   for (const name of Object.keys(node)) {
     const child = node[name];
@@ -129,8 +205,8 @@ function retarget(nodes: JsonNode[], changed: Map<string, string>, clash: boolea
     }
     const list = clash ? node.proxies : node.outbounds;
     if (Array.isArray(list)) {
-      const members = list.map((name: string): string => changed.get(name) ?? name).filter((name: string): boolean =>
-        name !== '');
+      const members = Array.from(new Set<string>(list.map((name: string): string => changed.get(name) ?? name)
+        .filter((name: string): boolean => name !== '')));
       if (clash) {
         node.proxies = members;
       } else {
@@ -141,8 +217,8 @@ function retarget(nodes: JsonNode[], changed: Map<string, string>, clash: boolea
       if (node.default && changed.has(node.default)) {
         node.default = changed.get(node.default) || undefined;
       }
-      retargetDetours(node, changed);
     }
+    retargetDetours(node, changed);
   }
 }
 
@@ -157,6 +233,9 @@ export class ProfileDocument {
   private encoded: string = '';
   readonly rows: EditableNode[] = [];
   readonly duplicateIndices: number[] = [];
+  readonly duplicates: Map<number, number> = new Map<number, number>();
+  readonly unsafe: number[] = [];
+  readonly unreadable: number[] = [];
 
   constructor(text: string) {
     this.original = text;
@@ -177,6 +256,7 @@ export class ProfileDocument {
       }
     }
     const seen = new Set<string>();
+    const identities = new Map<string, number>();
     if (/^\s*[\[{]/.test(text)) {
       try {
         if (/^\s*\[/.test(text)) {
@@ -186,15 +266,35 @@ export class ProfileDocument {
           this.root = JSON.parse(text) as JsonProfile;
           this.clash = !Array.isArray(this.root.outbounds) && Array.isArray(this.root.proxies);
           const nodes = this.clash ? this.root.proxies : this.root.outbounds;
-          if (!Array.isArray(nodes)) {
+          if (!Array.isArray(nodes) && !Array.isArray(this.root.endpoints)) {
             return;
           }
-          this.nodes = nodes;
+          this.nodes = (nodes ?? []).concat(this.clash ? [] : (this.root.endpoints ?? []));
         }
         for (let i = 0; i < this.nodes.length; i++) {
           const n = this.nodes[i];
-          if (!n || typeof n !== 'object' || Array.isArray(n) || typeof n.type !== 'string') {
+          if (!n || typeof n !== 'object' || Array.isArray(n) || typeof n.type !== 'string' || !n.type) {
+            this.unreadable.push(i);
+            this.rows.push({ index: i, name: '', protocol: '不可读', host: '', port: '', text: JSON.stringify(n) });
             continue;
+          }
+          if (GROUP_TYPES.includes(n.type)) {
+            continue;
+          }
+          const protocol = canonicalProtocol(n.type);
+          if (!PROTOCOLS.includes(protocol) && !ENDPOINT_TYPES.includes(protocol)) {
+            this.unreadable.push(i);
+          } else {
+            const key = signature(n, this.clash ? 'name' : 'tag');
+            const first = identities.get(key);
+            if (first !== undefined) {
+              this.duplicates.set(i, first);
+            } else {
+              identities.set(key, i);
+            }
+            if (insecure(n)) {
+              this.unsafe.push(i);
+            }
           }
           const port = this.clash ? n.port : n.server_port;
           const name = this.clash ? n.name : n.tag;
@@ -227,6 +327,32 @@ export class ProfileDocument {
           return;
         }
         this.rows.push({ index: i, name: uriName(line), protocol: line.split(':')[0], host: '', port: '', text: line });
+        const key = line.split('#')[0];
+        const first = identities.get(key);
+        if (first !== undefined) {
+          this.duplicates.set(i, first);
+        } else {
+          identities.set(key, i);
+        }
+        try {
+          const type = canonicalProtocol(line.split(':')[0]);
+          if (!PROTOCOLS.includes(type)) {
+            this.unreadable.push(i);
+          } else {
+            const values = new ProtocolLink(type, line).values;
+            const mode = values.get('q.security') ?? values.get('q.tls') ?? '';
+            const enabled = ['tls', 'reality', '1', 'true'].includes(mode) ||
+              /^(https|trojan|hysteria2?|hy2|tuic|anytls):/i.test(line);
+            const tls: Record<string, Object> = { 'enabled': enabled, 'insecure': mode !== 'reality' &&
+              ['1', 'true'].includes(values.get('q.insecure') ?? '') };
+            if (insecure({ type, tls, security: values.get('q.scy'), method: values.get('method'),
+              encryption: values.get('q.encryption') })) {
+              this.unsafe.push(i);
+            }
+          }
+        } catch {
+          this.unreadable.push(i);
+        }
         if (seen.has(line)) {
           this.duplicateIndices.push(i);
         }
@@ -247,6 +373,206 @@ export class ProfileDocument {
     return this.encoded ? encodeNodeData(text, this.encoded) : text;
   }
 
+  private label(n: JsonNode): string {
+    const tag = this.clash ? n?.name : n?.tag;
+    return typeof tag === 'string' ? tag : '';
+  }
+
+  private names(): Map<string, number> {
+    const result = new Map<string, number>();
+    this.nodes.forEach((item: JsonNode, i: number): void => {
+      const tag = this.label(item);
+      if (tag && !result.has(tag)) {
+        result.set(tag, i);
+      }
+    });
+    return result;
+  }
+
+  // Only remove nodes whose dependants can still dial. A kept group retains
+  // a member even if the user selected every problem category.
+  removals(duplicate: boolean, unsafe: boolean, unreadable: boolean): number[] {
+    const remove = new Set<number>(duplicate ? Array.from(this.duplicates.keys()) : []);
+    for (const i of (unsafe ? this.unsafe : []).concat(unreadable ? this.unreadable : [])) {
+      remove.add(i);
+    }
+    const names = this.names();
+    const resolve = (tag: string): number => {
+      const i = names.get(tag) ?? -1;
+      const first = this.duplicates.get(i);
+      return remove.has(i) && first !== undefined && this.label(this.nodes[first]) ? first : i;
+    };
+    const retained = this.nodes.concat(clashGroups(this.root)).filter((_n: JsonNode, i: number): boolean => !remove.has(i));
+    const keep = (tag: string): void => {
+      const index = resolve(tag);
+      if (remove.delete(index)) {
+        retained.push(this.nodes[index]);
+      }
+    };
+    for (let i = 0; i < retained.length; i++) {
+      const node = retained[i];
+      if (!node) {
+        continue;
+      }
+      const dependencies: string[] = [];
+      detours(node, dependencies);
+      dependencies.forEach(keep);
+      const list = this.clash ? node.proxies : node.outbounds;
+      if (Array.isArray(list) && list.length && list.every((name: string): boolean => remove.has(resolve(name)))) {
+        keep(list[0]);
+      }
+    }
+    return Array.from(remove);
+  }
+
+  // Build a portable profile without subscription URLs, rules, auth headers
+  // or unrelated nodes. The input is never modified.
+  single(row: EditableNode): string {
+    if (!this.rows.some((entry: EditableNode): boolean => entry.index === row.index && entry.text === row.text)) {
+      throw new Error('节点已改变，请重新选择');
+    }
+    if (!this.json) {
+      return row.text;
+    }
+    const names = this.names();
+    const seen = new Set<number>();
+    const pending: number[] = [row.index];
+    const groups = this.clash ? clashGroups(this.root) : [];
+    groups.forEach((group: JsonNode, index: number): void => {
+      const tag = this.label(group);
+      if (tag && !names.has(tag)) {
+        names.set(tag, this.nodes.length + index);
+      }
+    });
+    const selectedGroups: JsonNode[] = [];
+    const outbounds: JsonNode[] = [];
+    const endpoints: JsonNode[] = [];
+    for (let i = 0; i < pending.length; i++) {
+      const at = pending[i];
+      if (seen.has(at)) {
+        continue;
+      }
+      seen.add(at);
+      const isGroup = at >= this.nodes.length;
+      const n = isGroup ? groups[at - this.nodes.length] : this.nodes[at];
+      if (!n || !n.type) {
+        throw new Error('无法读取节点');
+      }
+      const item = asNode(JSON.stringify(n));
+      item.domain_resolver = undefined;
+      if (item.detour && !names.has(item.detour) && item.detour.includes('§hide§')) {
+        item.detour = undefined;
+      }
+      const required: string[] = [];
+      detours(item, required);
+      if (Array.isArray(item.outbounds)) {
+        required.push(...item.outbounds);
+      }
+      if (isGroup) {
+        // Named providers live outside the portable profile and may contain
+        // subscription URLs. A group requiring one cannot be shared safely.
+        if (!Array.isArray(item.proxies) || child(item, 'use')) {
+          throw new Error('分组依赖外部订阅，无法单独导出');
+        }
+        required.push(...item.proxies);
+      }
+      for (const name of required) {
+        const member = names.get(name);
+        if (member === undefined) {
+          if (this.clash && ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(name)) {
+            continue;
+          }
+          throw new Error('缺少依赖节点，无法单独导出');
+        }
+        pending.push(member);
+      }
+      if (isGroup) {
+        selectedGroups.push(item);
+      } else if (this.root?.endpoints?.includes(n)) {
+        endpoints.push(item);
+      } else {
+        outbounds.push(item);
+      }
+    }
+    const result: Record<string, JsonNode[]> = {};
+    result[this.clash ? 'proxies' : 'outbounds'] = outbounds;
+    if (selectedGroups.length) {
+      result['proxy-groups'] = selectedGroups;
+    }
+    if (endpoints.length) {
+      result['endpoints'] = endpoints;
+    }
+    return JSON.stringify(result, null, 2);
+  }
+
+  append(incoming: ProfileDocument): string {
+    if (!incoming.rows.length || this.format !== incoming.format) {
+      throw new Error('没有可追加的同格式节点');
+    }
+    if (!this.json) {
+      return this.output(this.lines.concat(incoming.rows.map((row: EditableNode): string => row.text)).join(this.eol));
+    }
+    const used = new Set<string>(Array.from(this.names().keys()));
+    for (const group of clashGroups(this.root)) {
+      used.add(group.name ?? '');
+    }
+    const changed = new Map<string, string>();
+    const added: JsonNode[] = [];
+    for (const row of incoming.rows) {
+      const item = incoming.nodes[row.index];
+      if (!item || !item.type) {
+        continue;
+      }
+      const copy = asNode(row.text);
+      const old = this.label(item);
+      const base = old || item.type;
+      let name = base;
+      let suffix = 1;
+      while (used.has(name)) {
+        name = base + ' (' + (++suffix) + ')';
+      }
+      used.add(name);
+      if (old && !changed.has(old)) {
+        changed.set(old, name);
+      }
+      if (this.clash) {
+        copy.name = name;
+      } else {
+        copy.tag = name;
+      }
+      added.push(copy);
+    }
+    if (!added.length) {
+      throw new Error('没有可添加的节点');
+    }
+    retarget(added, changed, this.clash);
+    return this.writeNodes(new Map<string, string>(), (nodes: JsonNode[]): JsonNode[] => nodes.concat(added));
+  }
+
+  duplicate(row: EditableNode): string {
+    if (!this.json) {
+      const name = encodeURIComponent((row.name || row.protocol) + ' · 副本');
+      return this.replace(-1, row.text.split('#')[0] + '#' + name);
+    }
+    const next = asNode(row.text);
+    const used = this.names();
+    const base = this.label(next) || row.protocol;
+    let i = 2;
+    while (used.has(base + ' (' + i + ')')) {
+      i++;
+    }
+    const name = base + ' (' + i + ')';
+    if (this.clash) {
+      next.name = name;
+    } else {
+      next.tag = name;
+    }
+    return this.writeNodes(new Map<string, string>(), (nodes: JsonNode[]): JsonNode[] => {
+      nodes.splice(row.index + 1, 0, next);
+      return nodes;
+    });
+  }
+
   filter(key: string): EditableNode[] {
     const term = key.trim().toLowerCase();
     return !term ? this.rows : this.rows.filter((row: EditableNode): boolean =>
@@ -258,13 +584,12 @@ export class ProfileDocument {
     // rows while fixing references or if serialization subsequently fails.
     const raw = this.encoded ? decodeNodeData(this.encoded) : this.original;
     const profile: JsonProfile = this.arrayRoot ? {} : JSON.parse(raw) as JsonProfile;
-    const previous = this.arrayRoot ? JSON.parse(raw) as JsonNode[] : (this.clash ? profile.proxies : profile.outbounds);
-    if (!previous) {
-      throw new Error('配置格式不支持节点编辑');
-    }
+    const previous = this.arrayRoot ? JSON.parse(raw) as JsonNode[] :
+      (this.clash ? profile.proxies ?? [] : (profile.outbounds ?? []).concat(profile.endpoints ?? []));
+    const endpoints = new Set<JsonNode>(profile.endpoints ?? []);
     const nodes = edit(previous);
     if (changed.size > 0) {
-      for (const n of nodes.concat(profile.endpoints ?? [])) {
+      for (const n of nodes) {
         const name = this.clash ? n?.name : n?.tag;
         if (name) {
           changed.delete(name);
@@ -274,12 +599,21 @@ export class ProfileDocument {
     if (this.clash) {
       profile.proxies = nodes;
       if (changed.size) {
-        retarget(clashGroups(profile), changed, true);
+        retarget(clashGroups(profile).concat(nodes), changed, true);
       }
     } else {
-      profile.outbounds = nodes;
+      const isEnd = (n: JsonNode): boolean => endpoints.has(n) ||
+        (!!n && ENDPOINT_TYPES.includes(n.type ?? '') && !(profile.outbounds ?? []).includes(n));
+      const ordinary = nodes.filter((n: JsonNode): boolean => !isEnd(n));
+      const ends = nodes.filter(isEnd);
+      if (profile.outbounds || ordinary.length) {
+        profile.outbounds = ordinary;
+      }
+      if (profile.endpoints || ends.length) {
+        profile.endpoints = ends;
+      }
       if (changed.size) {
-        retarget(nodes.concat(profile.endpoints ?? []), changed, false);
+        retarget(nodes, changed, false);
       }
     }
     return this.output(JSON.stringify(this.arrayRoot ? nodes : profile, null, 2));
@@ -296,7 +630,7 @@ export class ProfileDocument {
         throw new Error('请填写节点类型 type');
       }
       const tag = this.clash ? replacement.name : replacement.tag;
-      const old = index >= 0 ? (this.clash ? this.nodes[index].name : this.nodes[index].tag) : undefined;
+      const old = index >= 0 ? this.label(this.nodes[index]) : undefined;
       const names = this.nodes.concat(this.clash ? clashGroups(this.root) : (this.root?.endpoints ?? []));
       if (typeof tag === 'string' && tag && tag !== old && names.some((n: JsonNode): boolean =>
         !!n && (this.clash ? n.name : n.tag) === tag)) {
@@ -319,7 +653,7 @@ export class ProfileDocument {
     return this.output(next.join(this.eol));
   }
 
-  remove(indices: number[]): string {
+  remove(indices: number[], merge: boolean = false): string {
     const removed = new Set<number>(indices);
     if (!removed.size) {
       return this.original;
@@ -333,7 +667,9 @@ export class ProfileDocument {
         all.filter((n: JsonNode, i: number): boolean => {
           const name = this.clash ? n?.name : n?.tag;
           if (removed.has(i) && name) {
-            changed.set(name, '');
+            const first = merge ? this.duplicates.get(i) : undefined;
+            const survivor = first !== undefined && !removed.has(first) ? all[first] : undefined;
+            changed.set(name, (this.clash ? survivor?.name : survivor?.tag) ?? '');
           }
           return !removed.has(i);
         }));

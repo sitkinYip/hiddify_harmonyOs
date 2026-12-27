@@ -57,6 +57,9 @@
               { "scheme": "file", "type": "general.conf", "linkFeature": "FileOpen" },
               { "scheme": "file", "type": "general.png", "linkFeature": "FileOpen" },
               { "scheme": "file", "type": "general.jpeg", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "com.microsoft.bmp", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "general.gif", "linkFeature": "FileOpen" },
+              { "scheme": "file", "type": "com.sitkinyip.hiddify.webp", "linkFeature": "FileOpen" },
               { "scheme": "file", "type": "general.zip-archive", "linkFeature": "FileOpen" },
               { "scheme": "file", "type": "com.sitkinyip.hiddify.ovpn", "linkFeature": "FileOpen" }
             ]

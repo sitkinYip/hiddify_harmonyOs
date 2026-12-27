@@ -269,9 +269,9 @@ export class VpnController {
     }
   }
 
-  async nodeCommand(op: string, index: number = -1): Promise<string> {
+  async nodeCommand(op: string, index: number = -1, detail: string = ''): Promise<string> {
     const session = this.state === VpnState.Connected ? this.session : '';
-    return this.nodes.request(this.bundle, session, op, index);
+    return this.nodes.request(this.bundle, session, op, index, detail);
   }
 
   diagnostics(raw: string): Promise<string> {

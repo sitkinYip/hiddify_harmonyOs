@@ -252,7 +252,8 @@ function simulation(options = {}) {
       return options.error ?? 0;
     },
     command: async data => {
-      const { op, index, settings: cfg } = JSON.parse(data);
+      const { op, index, settings: cfg, speed } = JSON.parse(data);
+      if (op === 'speed') api.plan = speed;
       api.commands.push(op);
       if (op === 'reload') {
         // The private options are allowed only in-process, never in a Want,
@@ -374,7 +375,7 @@ function simulation(options = {}) {
     await flush();
   };
   api.expect = state => assert.equal(states.at(-1), state, states.join(' > '));
-  api.node = async (op, index = -1) => JSON.parse(await api.ui.nodeCommand(op, index));
+  api.node = async (op, index = -1, detail = '') => JSON.parse(await api.ui.nodeCommand(op, index, detail));
   api.staleQuery = () => {
     const channel = load('./VpnChannel');
     channel.notify(app.applicationInfo.name, channel.COMMAND, crypto.randomUUID(), channel.Signal.Query);
@@ -808,7 +809,10 @@ async function main() {
     assert.equal((await app.node('test')).testing, true);
     assert.equal((await app.node('status')).testing, true);
     assert.equal((await app.node('cancel')).testing, false);
-    const result = await app.node('speed', 1);
+    assert.equal((await app.node('speed', 1)).code, 20);
+    const plan = { direction: 'both', size: 1 };
+    const result = await app.node('speed', 1, JSON.stringify({...plan, unexpected: 'ignored'}));
+    assert.deepEqual(app.plan, plan);
     assert.equal(result.testing, true);
     assert.deepEqual(result.uploads, [5432100, 5432101, 5432102]);
     assert.equal(result.other, undefined);
@@ -822,6 +826,10 @@ async function main() {
     assert.equal(result.delays.length, 4096);
     assert.equal(result.uploads[4095], 5432100 + 4095);
     assert.equal(result.downloads[4095], 123456789 + 4095);
+    const plan = { direction: 'download', size: 5, mask: '1'.repeat(4096) };
+    assert.equal((await app.node('speed', -1, JSON.stringify(plan))).testing, true);
+    assert.deepEqual(app.plan, plan);
+    assert.equal((await app.node('cancel')).testing, false);
   });
   await check('select and automatic mode preserve the TUN', {}, async app => {
     assert.equal((await app.node('select', 2)).selected, 2);

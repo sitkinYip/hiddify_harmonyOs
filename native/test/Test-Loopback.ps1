@@ -43,9 +43,11 @@ foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','subscription.go',
 }
 Copy-Item -LiteralPath "$native\routegroups.go" -Destination "$dest\routegroups.go" -Force
 $files += "$dest\routegroups.go"
+Copy-Item -LiteralPath "$native\profile_fetch.go","$PSScriptRoot\profile_fetch_windows.go" -Destination $dest -Force
+$files += "$dest\profile_fetch.go", "$dest\profile_fetch_windows.go"
 Copy-Item -LiteralPath "$PSScriptRoot\profile_graph_windows.go" -Destination $dest -Force
 $files += "$dest\profile_graph_windows.go"
-foreach ($name in 'profile_graph.go','vpn_login.go') {
+foreach ($name in 'profile_graph.go','vpn_login.go','editor.go') {
     Copy-Item -LiteralPath "$native\$name" -Destination $dest -Force
     $files += "$dest\$name"
 }

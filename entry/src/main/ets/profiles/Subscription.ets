@@ -5,6 +5,8 @@ import { http } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { MAX_INTERVAL_HOURS } from './ProfileSchedule';
 import { keepHeader } from './KeepTop';
+import core from 'libhiddify.so';
+import { ProfileHints, parseProfileHints } from './ProfileOverrides';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const CLIENT = 'HiddifyNext/6.2.1 (HarmonyOS) like ClashMeta v2ray sing-box';
@@ -23,6 +25,9 @@ export interface Subscription {
   usage: Usage;
   serverHours?: number;
   keepHeader?: number;
+  hints?: ProfileHints;
+  downloadNotice?: string;
+  proxyFailure?: string;
 }
 
 export function readUsage(value: string): Usage {
@@ -91,6 +96,32 @@ export function checkSize(text: string): void {
   }
 }
 
+// Url parsing normally erases :80 / :443. Preserve explicit default ports
+// because ray2sing requires one even for a plain HTTP(S) proxy.
+export function mayBeHttpProxy(input: string): boolean {
+  const text = input.trim();
+  if (text.length > 16384 || /[\s\\\x00-\x1f\x7f]/.test(text)) {
+    return false;
+  }
+  const match = /^https?:\/\/(?:[^/?#@]+@)?(\[[\da-f:.]+\]|[^/?#@:%]+):(\d{1,5})\/?(?:\?([^#]*))?(?:#.*)?$/i.exec(text);
+  if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) {
+    return false;
+  }
+  try {
+    for (const pair of (match[3] ?? '').split('&')) {
+      if (pair) {
+        const key = decodeURIComponent(pair.split('=')[0]).trim().toLowerCase().replace(/[_-]/g, '');
+        if (!['tls', 'sni', 'insecure', 'allowinsecure', 'path'].includes(key)) {
+          return false;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 export function profileSource(input: string): string {
   const text = unwrapImport(input);
   if (!/^https?:\/\/[^\s]+$/i.test(text)) {
@@ -99,6 +130,10 @@ export function profileSource(input: string): string {
   const hash = text.indexOf('#');
   const source = hash < 0 ? text : text.substring(0, hash);
   const host = source.match(/^https?:\/\/([^/?#]+)/i);
+  if (host && host[1].includes('@') && mayBeHttpProxy(text)) {
+    // Never send the credentials of an inline proxy to a web server.
+    return '';
+  }
   if (!host || /[@\\%]/.test(host[1]) || /[\x00-\x1f\x7f]/.test(source) || source.length > 16384) {
     throw new Error('请检查订阅链接');
   }
@@ -124,7 +159,7 @@ function headerText(content: string): string {
 function embeddedHeaders(content: string): Record<string, string> {
   const values: Record<string, string> = {};
   for (const line of headerText(content).split('\n', 10)) {
-    const match = line.match(/^(?:#|\/\/)\s*(profile-title|profile-update-interval|subscription-userinfo|keep-top)\s*:(.*)$/i);
+    const match = line.match(/^(?:#|\/\/)\s*(profile-title|profile-update-interval|subscription-userinfo|keep-top|connection-test-url|ipinfo-url|fragment|extra-security|block-quic)\s*:(.*)$/i);
     if (match) {
       values[match[1].toLowerCase()] = match[2].trim();
     }
@@ -155,24 +190,120 @@ function serverInterval(value: string): number {
   return Number.isSafeInteger(hours) ? Math.min(hours, MAX_INTERVAL_HOURS) : 0;
 }
 
-// Only retry failures likely to pass. Never pass the platform's raw error to
-// a caller, as it may contain the subscription URL or authentication details.
-async function download(source: string, options: http.HttpRequestOptions): Promise<http.HttpResponse> {
+interface NativeDownload {
+  status: number;
+  problem: number;
+  via: string;
+  body: string;
+  header: Record<string, string>;
+}
+
+interface FetchReply {
+  code: number;
+  fetch?: NativeDownload;
+}
+
+interface Download {
+  result: string;
+  header: Object;
+  downloadNotice?: string;
+  problem?: string;
+  proxyCandidate?: boolean;
+}
+
+async function alternate(source: string, headers: Record<string, string>): Promise<NativeDownload | undefined> {
+  try {
+    const content = JSON.stringify({ source: source, agent: headers['User-Agent'],
+      auth: headers['Authorization'] ?? '', hwid: headers['x-hwid'] ?? '' });
+    const task: Promise<string> = core.command(JSON.stringify({ op: 'profileFetch', content: content }));
+    const answer = JSON.parse(await task) as FetchReply;
+    return answer.code === 0 ? answer.fetch : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Pinned hcore FetchUrlError values. Never report raw system or server text.
+function failure(problem: number): string {
+  switch (problem) {
+    case 1: return '无法下载订阅，连接超时';
+    case 2: return '无法解析订阅服务器域名，请检查地址';
+    case 3: return '订阅服务器拒绝连接';
+    case 4: return '订阅连接已中断';
+    case 5: return '网络不可用，请联网后重试';
+    case 6: return '无法建立安全连接';
+    case 7: return '订阅服务器证书校验失败';
+    case 9: return '配置超过 8 MB';
+    default: return '无法下载订阅，请检查链接和网络';
+  }
+}
+
+function statusFailure(status: number, headers: Object): string {
+  if (status === 401 && /\bbasic\b/i.test(header(headers, 'www-authenticate'))) {
+    return '订阅需要用户名和密码';
+  }
+  const message = '订阅服务器返回 HTTP ' + status;
+  if (status === 404 || status === 410) {
+    return message + '，请检查订阅地址';
+  }
+  if (status === 401 || status === 403) {
+    return message + '，请检查订阅是否已过期';
+  }
+  if (status === 429 || status >= 500) {
+    return message + '，请稍后重试';
+  }
+  return message;
+}
+
+function connectionFailure(code: number): Download {
+  const header: Record<string, string> = {};
+  return { result: '', header: header, problem: failure(code), proxyCandidate: [1, 3, 4, 6, 7, 8].includes(code) };
+}
+
+function httpFailure(status: number, headers: Object): Download {
+  // A login page or a provider's own refusal must not replace a subscription.
+  const header: Record<string, string> = {};
+  return { result: '', header: header, problem: statusFailure(status, headers),
+    proxyCandidate: status >= 400 && status < 500 && ![401, 403, 404, 410, 429].includes(status) };
+}
+
+async function download(source: string, options: http.HttpRequestOptions, headers: Record<string, string>): Promise<Download> {
+  let transport = 0;
   for (let attempt = 0; attempt < 2; ++attempt) {
     if (attempt > 0) {
       await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 1000); });
+      if (transport) {
+        const retry = await alternate(source, headers);
+        if (retry) {
+          if (retry.problem !== 0) {
+            return connectionFailure(retry.problem);
+          }
+          if (retry.status < 200 || retry.status >= 300) {
+            return httpFailure(retry.status, retry.header);
+          }
+          return { result: retry.body, header: retry.header,
+            downloadNotice: retry.via === 'fragment' ? '已用分片连接下载' : '已用备用连接下载' };
+        }
+      }
     }
-    const request = http.createHttp();
+    let request: http.HttpRequest | undefined = undefined;
     let response: http.HttpResponse;
     try {
+      request = http.createHttp();
       response = await request.request(source, options);
     } catch (err) {
       const code = (err as BusinessError)?.code;
+      if (!request) {
+        throw new Error('无法发起下载，请稍后重试');
+      }
+      if (code === 2300001 || code === 2300003) {
+        throw new Error('请检查订阅链接');
+      }
       if (code === 2300063) {
         throw new Error('配置超过 8 MB');
       }
       if (code === 2300058 || code === 2300060 || code === 2300077) {
-        throw new Error('订阅服务器证书校验失败');
+        return connectionFailure(7);
       }
       if (code === 2300047) {
         throw new Error('请使用订阅的最终地址');
@@ -180,27 +311,33 @@ async function download(source: string, options: http.HttpRequestOptions): Promi
       if (code === 2300094) {
         throw new Error('订阅需要用户名和密码');
       }
+      switch (code) {
+        case 2300005:
+        case 2300006: transport = 2; break;
+        case 2300007: transport = 3; break;
+        case 2300028: transport = 1; break;
+        case 2300056: transport = 4; break;
+        default: transport = 8;
+      }
       continue;
     } finally {
-      request.destroy();
+      request?.destroy();
     }
     const status = response.responseCode;
     if (status >= 200 && status < 300) {
-      return response;
-    }
-    if (status === 401 && /\bbasic\b/i.test(header(response.header, 'www-authenticate'))) {
-      throw new Error('订阅需要用户名和密码');
+      return { result: response.result as string, header: response.header,
+        downloadNotice: attempt > 0 ? '重试成功' : undefined };
     }
     if (attempt === 0 && (status === 429 || (status >= 500 && status <= 599))) {
       continue;
     }
-    throw new Error('订阅服务器返回 HTTP ' + status);
+    return httpFailure(status, response.header);
   }
-  throw new Error('无法下载订阅，请检查链接和网络');
+  return connectionFailure(transport);
 }
 
 export async function readSubscription(input: string, userAgent: string = '',
-  authorization: string = '', context?: common.Context): Promise<Subscription> {
+  authorization: string = '', context?: common.Context, allowProxy: boolean = false): Promise<Subscription> {
   const text = unwrapImport(input);
   if (!text || text.includes('\0')) {
     throw new Error('请填写订阅链接或节点配置');
@@ -213,7 +350,8 @@ export async function readSubscription(input: string, userAgent: string = '',
     }
     const inline = embeddedHeaders(text);
     return { source: '', title: profileTitle(inline['profile-title'] ?? ''), content: text,
-      usage: readUsage(inline['subscription-userinfo'] ?? ''), keepHeader: keepHeader(inline['keep-top']) };
+      usage: readUsage(inline['subscription-userinfo'] ?? ''), keepHeader: keepHeader(inline['keep-top']),
+      hints: parseProfileHints(inline), downloadNotice: mayBeHttpProxy(text) ? '已识别为 HTTP 代理' : undefined };
   }
   const fragment = text.length > source.length ? profileTitle(text.substring(source.length + 1)) : '';
   const host = source.split('/')[2].split('?')[0];
@@ -242,7 +380,16 @@ export async function readSubscription(input: string, userAgent: string = '',
     maxRedirects: authorization || hwid ? 0 : 4,
     expectDataType: http.HttpDataType.STRING
   };
-  const response = await download(source, options);
+  const possible = allowProxy && !authorization && mayBeHttpProxy(text);
+  const response = await download(source, options, headers);
+  if (possible && (response.proxyCandidate || (!response.problem && typeof response.result === 'string' &&
+    !response.result.trim()))) {
+    return { source: '', title: fragment, content: text, usage: readUsage(''),
+      proxyFailure: response.problem || '订阅没有返回有效内容', downloadNotice: '已识别为 HTTP 代理' };
+  }
+  if (response.problem) {
+    throw new Error(response.problem);
+  }
   if (typeof response.result !== 'string' || !response.result.trim() || response.result.includes('\0')) {
     throw new Error('订阅没有返回有效内容');
   }
@@ -257,6 +404,14 @@ export async function readSubscription(input: string, userAgent: string = '',
     fragment || host.slice(0, 100);
   const usage = readUsage(lookup('subscription-userinfo'));
   const serverHours = serverInterval(lookup('profile-update-interval'));
+  const fields: Record<string, string> = {};
+  for (const key of ['connection-test-url', 'ipinfo-url', 'fragment', 'extra-security', 'block-quic']) {
+    const value = lookup(key);
+    if (value) {
+      fields[key] = value;
+    }
+  }
   return { source: source, title: title, content: content, usage: usage, serverHours: serverHours,
+    hints: parseProfileHints(fields), downloadNotice: response.downloadNotice,
     keepHeader: keepHeader(lookup('keep-top')) };
 }

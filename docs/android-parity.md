@@ -8,7 +8,7 @@
 | --- | ---: | --- |
 | P0 | 0 | 原 3 组已实现并完成[关键路径真机复测](proxy.md#断网保护连接中应用设置与导入结果)，保留平台边界说明 |
 | P1 | 0 | 04–13 已接入。分应用、规则组、端点和诊断包的[验收记录](proxy.md#分应用名单规则组端点和诊断包)区分真机、受控对端和脚本测试 |
-| P2 | 11 | 测速和编辑是否方便、复杂分流和链式代理能否按需配置 |
+| P2 | 8 | 14–16 已接入，见[测速、订阅与编辑器实测](proxy.md#测速订阅与编辑器实测)。下一组从 17 内置规则开始 |
 | P3 | 7 | 高级网络能力、其他协议、外观与系统集成 |
 
 ## P0　已实现的连接保护、配置生效和导入反馈
@@ -45,11 +45,11 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 
 | 编号 | 功能 | 鸿蒙现状和剩余差异 |
 | --- | --- | --- |
-| 14 | [手动测速与节点列表](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/proxies-and-stats.md) | **部分**。单个或全部节点手测固定下载 256 KiB、上传 128 KiB。补上传／下载／双向、每向 1／5／10／50 MB、[最快前 5／10／20／50 个或全部](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/proxy/widget/upload_test_dialog.dart)、排队状态和清除结果，按流量和最近使用排序、保存偏好、清除历史及信号样式。「隐藏不可用」目前按延迟失败判断，另需区分配置解析失败 |
-| 15 | [订阅下载与批量维护](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/profile/data/profile_parser.dart) | **部分**。补单独 HTTP(S) 代理与订阅链接判别、外部唤起时突出实际域名、多文件逐项认证、逐条勾选清理长期失败的订阅、下载失败时的备用路径及提示。[文件导入](../entry/src/main/ets/profiles/ProfileFiles.ets#L176-L194)还需补 BMP、GIF 和 WebP 二维码图片识别。评估订阅级测速地址、IP 查询、分片、链式代理、Keep Top 和 QUIC 覆盖项，保留用户自身限制 |
-| 16 | [配置编辑器](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/profile/config_editor) | **部分**。补扫码或粘贴追加到已有配置、按重复／不安全／不可读分类清理和撤销、单独分享节点及其依赖、从节点另存本地再编辑。扩大结构化表单范围，YAML、Xray 等当前主要靠原文编辑 |
+| 14 | [手动测速与节点列表](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/proxies-and-stats.md) | **已接入**。手测支持上传、下载、双向和每向 1／5／10／50 MB，可选单节点、搜索结果、最快前 5／10／20／50 个或全部。支持排队、停止、清除结果、流量与最近使用排序、清除历史、信号样式及无效配置筛选 |
+| 15 | [订阅下载与批量维护](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/profile/data/profile_parser.dart) | **已接入**。区分 HTTP(S) 代理和订阅，显示来源，逐文件认证和解锁，逐项清理长期失败的订阅，增加核心备用下载、BMP／GIF／WebP 识别与订阅级参数。为保护凭据，备用下载不把订阅地址交给第三方镜像，外部测速、IP 服务和落地代理要单独确认 |
+| 16 | [配置编辑器](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/profile/config_editor) | **已接入**。扫码和粘贴追加、分类清理、撤销、带依赖分享、另存本地并继续编辑。支持 14 类 JSON、11 类链接和 10 类 Clash 节点表单。可识别的 YAML 和 Xray 仅读取时预转换，编辑节点后保存为 JSON。超过 1 MiB 或无法转换的配置仍用原文编辑 |
 | 17 | [内置规则](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/route_rules/notifier/rules_notifier.dart#L25-L164) | **部分**。国内和广告库已可用。缺其他地区、系统服务直连及恶意软件、钓鱼、挖矿域名和恶意／钓鱼 IP 分类。Android 新规则列表默认启用局域网和地区绕过，鸿蒙默认关闭。系统服务名单需按鸿蒙重做 |
-| 18 | [DNS 与全局路由](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/routing_options_page.dart#L555-L624) | **部分**。远程与直连 DNS 各有五档解析策略，当前只接受 DoH 上游。补本地解析、TCP、UDP 和裸 IP、路由前解析目标、针对代理流量阻断 QUIC。全局路由仍是 IPv6 开关，缺「仅 IPv4／优先 IPv4／优先 IPv6」三档 |
+| 18 | [DNS 与全局路由](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/routing_options_page.dart#L555-L624) | **部分**。远程与直连 DNS 各有五档解析策略，当前只接受 DoH 上游。代理流量可阻断 QUIC。待补本地解析、TCP、UDP 和裸 IP、路由前解析目标。全局路由仍是 IPv6 开关，缺「仅 IPv4／优先 IPv4／优先 IPv6」三档 |
 | 19 | [第二订阅自动选优](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/settings.md#chain-hop-from-another-subscription) | **部分**。当前可从同一或另一订阅指定固定一跳。补把整份订阅作为前置或落地的独立节点组，在组内自动选优或手选，组失效时明确报错 |
 | 20 | [WARP 和 Psiphon](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/chain_options_page.dart) | **部分，联网待验证**。已有授权、模式及部分地区选项。补 WARP 许可、端点与扫描、MTU、噪声和协议参数，Psiphon 保持服务器、协议、配对和 OSL 选项，以及链路详情切区、失败后深度搜索 |
 | 21 | [本地代理和局域网共享](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/settings/overview/sections/inbound_options_page.dart) | **缺失**。补纯代理模式、HTTP / SOCKS 混合端口、VPN 并开本地端口、认证、独立共享端口、来源 IP 白名单和分享码。「绕过局域网」只影响路由。Clash API 端口设置单独评估 |
@@ -74,7 +74,7 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 以下勾选只覆盖写明的范围。尚未对齐的细节见上表编号。
 
 - [x] **导入与管理**　[扫码、相册、粘贴、手输、外部链接和文件](../entry/src/main/ets/profiles/ProfileInputs.ets)，支持一次最多 16 个文件、ZIP 文本合并、重复确认、改名、置顶、排序、另存副本、查看用量与到期日。见 03、15、27。
-- [x] **编辑与筛选**　[配置详情](../entry/src/main/ets/components/HdyProfileDetails.ets)支持原文、JSON 格式化、11 类协议和 9 种传输的表单、增删改与去重。按名称正则、协议、旗帜地区、不安全和重复项[长期筛选](../entry/src/main/ets/components/HdyProfileFilter.ets)。见 09、12、16、26。
+- [x] **编辑与筛选**　[配置详情](../entry/src/main/ets/components/HdyProfileDetails.ets)支持原文、JSON 格式化、协议与传输表单、扫码追加、分类清理和撤销。按名称正则、协议、旗帜地区、不安全和重复项[长期筛选](../entry/src/main/ets/components/HdyProfileFilter.ets)。见 09、12、16、26。
 - [x] **身份、授权与分享**　可设置 User-Agent、HTTPS Basic 认证和按域名区分的可选 HWID。支持独立口令授权、复制、二维码、系统分享、文件导出和发送订阅链接到电视。二维码上限 2048 字节。见 24。
 - [x] **更新和重连**　[单条、批量、进度收起、失败重试、长期失败暂停与清理](../entry/src/main/ets/profiles/ProfileManagement.ets)。按订阅指定周期、跟随服务端或关闭，前台每 15 分钟检查。切换订阅或当前配置及固定跳内容变更时重连，批量更新最多重连一次。见 02、15。
 - [x] **连接与测速**　[双栈 VPN、HTTPS 回包验证](../entry/src/main/ets/vpn/VpnController.ets)、切网复查、切后台保持、划卡清理、[节点搜索与热切换](../entry/src/main/ets/components/HdyNodes.ets)、延迟及双向带宽测试。见 01、04–08、14。

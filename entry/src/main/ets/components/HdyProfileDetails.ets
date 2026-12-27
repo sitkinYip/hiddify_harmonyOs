@@ -1,5 +1,11 @@
 import { common } from '@kit.AbilityKit';
-import { authError, ProfileAuth, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
+import core from 'libhiddify.so';
+import { profileText } from '../profiles/ProfilePaste';
+import { scanProfile } from '../profiles/ProfileInputs';
+import { appendNodes, editorJson, editableSource, needsConversion } from '../profiles/EditorImport';
+import { protectedContent } from '../profiles/Subscription';
+import { authError, AUTO_NODE, ProfileAuth, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
+import { subscriptionOrigin } from '../profiles/ProfileOverrides';
 import { MAX_INTERVAL_HOURS } from '../profiles/ProfileSchedule';
 import { nodeReport } from '../profiles/ProfileReport';
 import { emptyFilter, hasFilter, normalizedFilter, ProfileFilter } from '../profiles/ProfileFilter';
@@ -17,6 +23,11 @@ export class ProfileDetailsController {
   back: () => void = (): void => {};
 }
 
+interface EditSnapshot {
+  content: string;
+  converted: boolean;
+}
+
 enum DetailPage {
   Profile,
   Share,
@@ -24,7 +35,9 @@ enum DetailPage {
   Keep,
   Raw,
   Nodes,
-  Node
+  Node,
+  Clean,
+  NodeShare
 }
 
 @Component
@@ -32,11 +45,14 @@ export struct HdyProfileDetails {
   @Prop profile: VpnProfile;
   @Prop busy: boolean;
   @Prop shareFirst: boolean = false;
+  @Prop shareTag: string = '';
+  @Prop editLocalFirst: boolean = false;
+  onLocal: (name: string, body: string) => void = (_name: string, _body: string): void => {};
   controller: ProfileDetailsController = new ProfileDetailsController();
   onBack: () => void = (): void => {};
   onKeep: (profile: VpnProfile, value: KeepTop) => Promise<boolean> = async (): Promise<boolean> => false;
   onSave: (name: string, content: string, intervalHours: number, auth?: ProfileAuth,
-    filter?: ProfileFilter) => Promise<boolean> =
+    filter?: ProfileFilter, enabledHints?: string[]) => Promise<boolean> =
     async (): Promise<boolean> => false;
   onRemove: () => void = (): void => {};
   onUnlock: (password: string) => void = (_password: string): void => {};
@@ -60,6 +76,7 @@ export struct HdyProfileDetails {
   @State private rules: ProfileFilter = emptyFilter();
   @State private ruleDraft: ProfileFilter = emptyFilter();
   private originalRules: string = '';
+  @State private hintKeys: string[] = [];
   @State private draft: string = '';
   @State private nodeRows: EditableNode[] = [];
   @State private query: string = '';
@@ -67,6 +84,19 @@ export struct HdyProfileDetails {
   @State private structured: boolean = false;
   @State private duplicateCount: number = 0;
   @State private canEditNodes: boolean = false;
+  @State private shareBody: string = '';
+  @State private shareName: string = '';
+  @State private undoAvailable: boolean = false;
+  @State private cleanCopies: boolean = false;
+  @State private cleanUnsafe: boolean = false;
+  @State private cleanUnreadable: boolean = false;
+  @State private riskyCount: number = 0;
+  @State private brokenCount: number = 0;
+  @State private converted: boolean = false;
+  private convertedBody: string = '';
+  private history: EditSnapshot[] = [];
+  private backAction: () => void = (): void => this.back();
+  private documentVersion: number = 0;
   private active: boolean = false;
   private original: string = '';
   private document: ProfileDocument = new ProfileDocument('');
@@ -75,8 +105,9 @@ export struct HdyProfileDetails {
 
   aboutToAppear(): void {
     this.active = true;
-    this.controller.back = (): void => this.back();
+    this.controller.back = this.backAction;
     this.label = this.profile.name;
+    this.hintKeys = this.profile.hints?.enabled.slice() ?? [];
     const hours = this.profile.intervalHours ?? -1;
     this.enabledUpdate = hours >= 0;
     this.interval = Math.max(0, hours).toString();
@@ -86,7 +117,12 @@ export struct HdyProfileDetails {
 
   aboutToDisappear(): void {
     this.active = false;
-    this.controller.back = (): void => {};
+    if (this.controller.back === this.backAction) {
+      this.controller.back = (): void => {};
+    }
+    this.history = [];
+    this.shareBody = '';
+    this.convertedBody = '';
     this.password = '';
     this.unlockPassword = '';
   }
@@ -104,8 +140,30 @@ export struct HdyProfileDetails {
         this.source = detail.source;
         this.original = detail.content;
         this.setContent(detail.content);
-        if (this.shareFirst && !this.restricted) {
+        if (this.shareFirst && this.shareTag && !this.restricted) {
+          const body = await editorJson(detail.content, this.shareTag);
+          if (this.active) {
+            this.shareBody = body;
+            this.shareName = this.shareTag;
+            this.page = DetailPage.NodeShare;
+          }
+        } else if (this.shareFirst && !this.restricted) {
           this.page = DetailPage.Share;
+        } else if (!this.restricted && detail.content.length <= 1024 * 1024 &&
+          needsConversion(detail.content, this.document)) {
+          try {
+            const normalized = await editableSource(detail.content);
+            if (this.active) {
+              this.convertedBody = normalized;
+              this.converted = true;
+              this.setContent(detail.content, false);
+            }
+          } catch {
+            // Unrecognized formats remain available for raw editing.
+          }
+        }
+        if (this.active && this.editLocalFirst && this.canEditNodes && !this.restricted) {
+          this.page = DetailPage.Nodes;
         }
       }
     } catch {
@@ -115,12 +173,128 @@ export struct HdyProfileDetails {
     }
   }
 
-  private setContent(text: string): void {
+  private setContent(text: string, remember: boolean = true): void {
+    if (remember && this.content && this.content !== text) {
+      const snapshot: EditSnapshot = { content: this.content, converted: this.converted };
+      this.history = [snapshot].concat(this.history ?? []).slice(0, 8);
+      this.undoAvailable = true;
+    }
     this.content = text;
-    this.document = new ProfileDocument(text);
+    this.documentVersion++;
+    this.document = new ProfileDocument(this.convertedBody && text === this.original ? this.convertedBody : text);
     this.canEditNodes = this.document.rows.length > 0;
-    this.duplicateCount = this.document.duplicateIndices.length;
+    this.duplicateCount = this.document.duplicates.size;
+    this.riskyCount = this.document.unsafe.length;
+    this.brokenCount = this.document.unreadable.length;
     this.filter('');
+  }
+
+  private undo(): void {
+    const before = this.history.shift();
+    if (before !== undefined) {
+      this.converted = before.converted;
+      this.setContent(before.content, false);
+      this.undoAvailable = this.history.length > 0;
+    }
+  }
+
+  private async append(scan: boolean): Promise<void> {
+    if (this.restricted || this.busy || this.saving) {
+      return;
+    }
+    this.saving = true;
+    try {
+      let text = '';
+      if (scan) {
+        const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const rows = await scanProfile(ctx, false);
+        if (!rows.length) {
+          return;
+        }
+        text = rows[0].text;
+      } else {
+        const task: Promise<string[]> = core.readPaste();
+        text = profileText(await task);
+      }
+      if (!text || protectedContent(text)) {
+        this.hint(text ? '无法追加受保护的配置' : '没有可添加的节点');
+        return;
+      }
+      const result = await appendNodes(this.document, this.content, text);
+      if (!this.active || this.page !== DetailPage.Nodes) {
+        return;
+      }
+      const preview = new ProfileDocument(result);
+      if (!preview.rows.length || preview.rows.length <= this.document.rows.length) {
+        this.hint('没有可添加的节点或配置过大');
+        return;
+      }
+      const count = preview.rows.length - this.document.rows.length;
+      const convert = preview.format !== this.document.format;
+      const apply = (): void => {
+        if (this.active && this.page === DetailPage.Nodes && !this.restricted) {
+          this.setContent(result);
+          this.converted = this.converted || convert;
+          this.hint('已添加 ' + count + ' 个节点');
+        }
+      };
+      if (convert) {
+        this.getUIContext().showAlertDialog({
+          title: '转换为 sing-box JSON？',
+          message: '两份配置格式不同。将转换可识别的节点，原格式中的注释和其他设置可能丢失。',
+          primaryButton: { value: '取消', action: (): void => {} },
+          secondaryButton: { value: '转换并添加', action: apply }
+        });
+      } else {
+        apply();
+      }
+    } catch {
+      this.hint(scan ? '未识别到可用的节点配置' : '剪贴板中没有可添加的节点');
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  private nodeMenu(action: string, row: EditableNode): void {
+    if (this.restricted || this.busy || this.saving) {
+      return;
+    }
+    try {
+      if (action === 'copy') {
+        this.setContent(this.document.duplicate(row));
+        this.hint('已复制节点');
+        return;
+      }
+      const body = this.document.single(row);
+      if (action === 'local') {
+        if (this.changed()) {
+          this.hint('请先保存配置更改');
+          return;
+        }
+        this.onLocal(row.name || row.protocol, body);
+        return;
+      }
+      this.shareName = row.name || row.protocol;
+      this.shareBody = body;
+      this.move(DetailPage.NodeShare);
+    } catch {
+      this.hint('无法读取节点或所需的前置节点');
+    }
+  }
+
+  private cleanup(): void {
+    const ids = this.document.removals(this.cleanCopies, this.cleanUnsafe, this.cleanUnreadable);
+    if (!ids.length) {
+      this.hint('所选节点仍被其他节点或分组使用');
+      return;
+    }
+    try {
+      this.setContent(this.document.remove(ids, true));
+      this.move(DetailPage.Nodes);
+      this.hint('已清理 ' + ids.length + ' 个节点');
+    } catch {
+      this.hint('请至少保留一个节点');
+    }
   }
 
   private filter(value: string): void {
@@ -154,6 +328,7 @@ export struct HdyProfileDetails {
   private changed(): boolean {
     return this.label.trim() !== this.profile.name || this.content !== this.original ||
       this.hours() !== (this.profile.intervalHours ?? -1) || this.auth() !== undefined ||
+      JSON.stringify(this.hintKeys) !== JSON.stringify(this.profile.hints?.enabled ?? []) ||
       JSON.stringify(this.rules) !== this.originalRules;
   }
 
@@ -183,7 +358,8 @@ export struct HdyProfileDetails {
     }
     this.saving = true;
     try {
-      await this.onSave(this.label.trim(), this.content, this.hours(), auth, this.restricted ? undefined : this.rules);
+      await this.onSave(this.label.trim(), this.content, this.hours(), auth, this.restricted ? undefined : this.rules,
+        this.profile.hints ? this.hintKeys : undefined);
     } catch {
       if (this.active) {
         this.hint('配置未保存，请重试');
@@ -204,7 +380,7 @@ export struct HdyProfileDetails {
   private move(next: DetailPage): void {
     this.reveal = false;
     this.getUIContext().getFocusController().clearFocus();
-    this.page = next;
+    this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, (): void => { this.page = next; });
   }
 
   private nodeChanged(): boolean {
@@ -215,7 +391,14 @@ export struct HdyProfileDetails {
     if (this.busy || this.saving) {
       return;
     }
-    if (this.page === DetailPage.Node) {
+    if (this.page === DetailPage.NodeShare || this.page === DetailPage.Clean) {
+      this.shareBody = '';
+      if (this.shareFirst) {
+        this.onBack();
+      } else {
+        this.move(DetailPage.Nodes);
+      }
+    } else if (this.page === DetailPage.Node) {
       if (this.nodeChanged()) {
         this.discard((): void => this.move(DetailPage.Nodes));
       } else {
@@ -299,6 +482,8 @@ export struct HdyProfileDetails {
   private title(): string {
     switch (this.page) {
       case DetailPage.Share: return '分享配置';
+      case DetailPage.NodeShare: return '分享节点';
+      case DetailPage.Clean: return '清理节点';
       case DetailPage.Filter: return '节点筛选';
       case DetailPage.Keep: return '保留节点';
       case DetailPage.Raw: return '编辑原文';
@@ -348,6 +533,11 @@ export struct HdyProfileDetails {
           .backgroundColor($r('app.color.ui_accent'))
           .onClick((): void => this.applyDraft())
       } else if (this.page === DetailPage.Nodes) {
+        if (this.undoAvailable) {
+          Button('撤销').id('hdy-detail-undo').height(44).fontSize(15)
+            .fontColor($r('app.color.ui_accent')).backgroundColor(Color.Transparent)
+            .onClick((): void => this.undo())
+        }
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.plus')).fontSize('22vp').fontColor([$r('app.color.ui_accent')])
         }
@@ -459,6 +649,64 @@ export struct HdyProfileDetails {
   }
 
   @Builder
+  overrideRow(key: string, label: string, summary: string, icon: Resource) {
+    HdySetting({ label: label, summary: summary, icon: icon, switchRow: true, checked: this.hintKeys.includes(key),
+      onSwitch: (checked: boolean): void => {
+        if (!checked) {
+          this.hintKeys = this.hintKeys.filter(k => k !== key);
+          return;
+        }
+        if (key === 'chain' && this.profile.selected === AUTO_NODE) {
+          this.hint('请先手动选择主节点');
+          return;
+        }
+        if (key === 'chain' || key === 'ip' || key === 'test') {
+          const message = key === 'chain' ?
+            '未指定全局链式代理时，流量会再经过 ' + summary + '。启用即表示同意该服务的使用条款。' :
+            '将通过节点访问 ' + summary + '，对方可见节点出口 IP。' +
+            (summary.startsWith('http:') ? '此地址使用未加密的 HTTP。' : '');
+          this.getUIContext().showAlertDialog({
+            title: label + '？', message: message,
+            primaryButton: { value: '取消', action: (): void => {} },
+            secondaryButton: { value: '允许', action: (): void => {
+              if (this.active && !this.hintKeys.includes(key)) {
+                this.hintKeys = this.hintKeys.concat(key);
+              }
+            } }
+          });
+        } else {
+          this.hintKeys = this.hintKeys.concat(key);
+        }
+      }
+    }).id('hdy-profile-hint-' + key)
+  }
+
+  @Builder
+  overrides() {
+    if (this.profile.hints) {
+      Divider().color($r('app.color.ui_divider'))
+      Text('订阅提供的设置').fontSize(15).fontColor($r('app.color.ui_accent')).width('100%')
+      if (this.profile.hints.test) {
+        this.overrideRow('test', '使用订阅测速地址', subscriptionOrigin(this.profile.hints.test), $r('sys.symbol.bolt'))
+      }
+      if (this.profile.hints.ip) {
+        this.overrideRow('ip', '使用订阅 IP 查询服务', subscriptionOrigin(this.profile.hints.ip), $r('sys.symbol.network_acceleration'))
+      }
+      if (this.profile.hints.size) {
+        this.overrideRow('fragment', '使用订阅 TLS 分片', this.profile.hints.size + ' 字节 · ' +
+          this.profile.hints.sleep + ' 毫秒，手动设置优先', $r('sys.symbol.lock'))
+      }
+      if (this.profile.hints.quicOff) {
+        this.overrideRow('quic', '允许此订阅使用 QUIC', '', $r('sys.symbol.network_acceleration'))
+      }
+      if (this.profile.hints.chain) {
+        this.overrideRow('chain', '使用订阅落地代理', this.profile.hints.chain === 'psiphon' ? 'Psiphon' :
+          'Cloudflare WARP · ' + this.profile.hints.chain, $r('sys.symbol.link'))
+      }
+    }
+  }
+
+  @Builder
   metadata() {
     Text('名称').fontSize(14).fontColor($r('app.color.ui_secondary'))
     TextInput({ text: this.label, placeholder: '配置名称' })
@@ -497,6 +745,7 @@ export struct HdyProfileDetails {
     }
     Divider().color($r('app.color.ui_divider'))
     this.metric('上次更新', detailDate(this.profile.updatedAt))
+    this.overrides()
     if (this.profile.omissions) {
       Text(nodeReport(this.profile.nodes.length, this.profile.omissions))
         .id('hdy-detail-node-report')
@@ -604,6 +853,10 @@ export struct HdyProfileDetails {
             onOpen: (): void => this.move(DetailPage.Share)
           }).id('hdy-detail-share')
           if (this.canEditNodes) {
+            if (this.converted) {
+              Text('编辑节点后将以 JSON 保存，原格式的注释和其他设置可能丢失。')
+                .fontSize(14).fontColor($r('app.color.ui_secondary'))
+            }
             HdySetting({
               icon: $r('sys.symbol.list_bullet'), label: '编辑节点',
               summary: this.duplicateCount ? '发现 ' + this.duplicateCount + ' 个重复节点' : '',
@@ -640,23 +893,86 @@ export struct HdyProfileDetails {
     .align(Alignment.Top)
   }
 
+  private cleaning(key: string): boolean {
+    return key === 'copies' ? this.cleanCopies : key === 'unsafe' ? this.cleanUnsafe : this.cleanUnreadable;
+  }
+
+  @Builder
+  problem(key: string, title: string, count: number) {
+    Row({ space: 10 }) {
+      Checkbox().select(this.cleaning(key)).selectedColor($r('app.color.ui_accent')).hitTestBehavior(HitTestMode.None)
+      Text(title).fontSize(16).fontColor($r('app.color.ui_text')).layoutWeight(1)
+      Text(count.toString()).fontSize(15).fontColor($r('app.color.ui_secondary'))
+    }
+    .padding({ left: 10, right: 16 }).height(56).width('100%')
+    .id('hdy-clean-' + key)
+    .accessibilityGroup(true).accessibilitySelected(this.cleaning(key))
+    .enabled(count > 0).opacity(count ? 1 : 0.5)
+    .backgroundColor(this.cleaning(key) ? $r('app.color.ui_container') : $r('app.color.ui_surface'))
+    .borderRadius(16).animation({ duration: 150, curve: Curve.EaseOut })
+    .onClick((): void => {
+      if (key === 'copies') {
+        this.cleanCopies = !this.cleanCopies;
+      } else if (key === 'unsafe') {
+        this.cleanUnsafe = !this.cleanUnsafe;
+      } else {
+        this.cleanUnreadable = !this.cleanUnreadable;
+      }
+    })
+  }
+
+  @Builder
+  cleanPage() {
+    Column({ space: 10 }) {
+      this.problem('copies', '重复节点', this.duplicateCount)
+      this.problem('unsafe', '不安全的节点', this.riskyCount)
+      this.problem('unreadable', '无法读取的节点', this.brokenCount)
+      Text('重复节点只保留第一个。其他节点依赖的前置节点和分组的最后一个成员会保留。')
+        .width('100%').fontSize(14).fontColor($r('app.color.ui_secondary'))
+      if (this.cleanUnsafe) {
+        Text('包括明文传输、使用弱加密或跳过证书验证的节点。')
+          .width('100%').fontSize(14).fontColor($r('app.color.ui_secondary'))
+      }
+      Button('清理').id('hdy-clean-apply').height(48).width('100%').fontSize(16)
+        .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
+        .enabled(this.cleanCopies || this.cleanUnsafe || this.cleanUnreadable)
+        .onClick((): void => this.cleanup())
+    }.width('100%').padding({ top: 12, bottom: 12 }).justifyContent(FlexAlign.Start)
+  }
+
   @Builder
   nodes() {
     Column({ space: 10 }) {
       Search({ value: this.query, placeholder: '搜索节点或协议' })
         .height(46)
         .onChange((s: string): void => this.filter(s))
-      if (this.duplicateCount) {
-        Button('清理 ' + this.duplicateCount + ' 个重复节点')
-          .id('hdy-detail-deduplicate')
-          .padding({ left: 16, right: 16 })
-          .labelStyle({ maxLines: 1, minFontSize: 12, maxFontSize: 15 })
-          .height(44)
-          .fontSize(15)
-          .fontColor($r('app.color.ui_accent'))
-          .backgroundColor($r('app.color.ui_container'))
-          .onClick((): void => this.removeNodes())
-      }
+      Row({ space: 8 }) {
+        Row() {
+          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+            .iconSize(17).fontSize(15).textIconSpace(5).height(46).width('100%')
+            .fontColor($r('app.color.ui_accent')).iconColor($r('app.color.ui_accent'))
+            .backgroundColor($r('app.color.ui_container')).id('hdy-detail-append-paste')
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.append(false);
+              } else {
+                this.hint('未获粘贴授权，请重试');
+              }
+            })
+        }.layoutWeight(1)
+        Button('扫码').id('hdy-detail-append-scan').layoutWeight(1).height(46).fontSize(15)
+          .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
+          .onClick((): void => { this.append(true); })
+        Button('清理').id('hdy-detail-deduplicate').layoutWeight(1).height(46).fontSize(15)
+          .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
+          .enabled(this.duplicateCount + this.riskyCount + this.brokenCount > 0)
+          .onClick((): void => {
+            this.cleanCopies = this.duplicateCount > 0;
+            this.cleanUnsafe = false;
+            this.cleanUnreadable = false;
+            this.move(DetailPage.Clean);
+          })
+      }.width('100%')
       if (!this.nodeRows.length) {
         Text('没有匹配的节点').fontSize(15).fontColor($r('app.color.ui_secondary'))
       }
@@ -670,20 +986,33 @@ export struct HdyProfileDetails {
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .fontColor($r('app.color.ui_text'))
-                Text(row.protocol.toUpperCase())
+                Text(row.protocol.toUpperCase() + (this.document.duplicates.has(row.index) ? ' · 重复' : '') +
+                  (this.document.unsafe.includes(row.index) ? ' · 不安全' : '') +
+                  (this.document.unreadable.includes(row.index) && row.protocol !== '不可读' ? ' · 不可读' : ''))
                   .fontSize(13)
                   .fontColor($r('app.color.ui_secondary'))
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
-              SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('16vp').fontColor([$r('app.color.ui_secondary')])
+              .constraintSize({ minHeight: 54 }).justifyContent(FlexAlign.Center)
+              .id('hdy-detail-node-' + row.index)
+              .onClick((): void => this.editNode(row))
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.more')).fontSize('21vp').fontColor([$r('app.color.ui_text')])
+              }.height(44).width(44).backgroundColor(Color.Transparent).accessibilityText('节点操作')
+              .id('hdy-detail-menu-' + row.index)
+              .bindMenu([
+                { value: '编辑', action: (): void => this.editNode(row) },
+                { value: '复制节点', action: (): void => this.nodeMenu('copy', row) },
+                { value: '分享节点', action: (): void => this.nodeMenu('share', row) },
+                { value: '另存为本地配置', action: (): void => this.nodeMenu('local', row) },
+                { value: '删除', action: (): void => this.removeNodes(row) }
+              ])
             }
             .width('100%')
             .constraintSize({ minHeight: 62 })
-            .id('hdy-detail-node-' + row.index)
-            .onClick((): void => this.editNode(row))
           }
-        }, (item: EditableNode): string => item.index.toString())
+        }, (item: EditableNode): string => this.documentVersion + ':' + item.index)
         if (this.nodeRows.length > this.limit) {
           ListItem() {
             Button('显示更多')
@@ -784,7 +1113,11 @@ export struct HdyProfileDetails {
               .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
               .onClick((): void => { this.load(); })
           }
-        } else if (this.page === DetailPage.Share) {
+        } else if (this.page === DetailPage.NodeShare && !this.restricted) {
+          HdyProfileShare({ name: this.shareName, source: '', content: this.shareBody, nodeOnly: true })
+        } else if (this.page === DetailPage.Clean) {
+          this.cleanPage()
+        } else if (this.page === DetailPage.Share && !this.restricted) {
           HdyProfileShare({ name: this.label, source: this.source, content: this.content })
         } else if (this.page === DetailPage.Filter) {
           HdyProfileFilter({ profileId: this.profile.id, draft: $ruleDraft })

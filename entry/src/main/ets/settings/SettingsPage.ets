@@ -126,6 +126,8 @@ export struct SettingsPage {
       }
     } else if (key === 'ads') {
       next.blockAds = enabled;
+    } else if (key === 'quic') {
+      next.blockQuic = enabled;
     } else if (key === 'notify') {
       next.notify = enabled;
     } else if (key === 'haptics') {
@@ -599,6 +601,9 @@ export struct SettingsPage {
       ListItem() {
         Column() {
           this.appRoute()
+          HdySetting({ label: '阻止代理流量使用 QUIC', icon: $r('sys.symbol.network_acceleration'),
+            switchRow: true, checked: this.config.blockQuic ?? false,
+            onSwitch: (active: boolean): void => this.changeSwitch('quic', active) }).id('hdy-setting-quic')
           HdySetting({ label: '内置规则库', icon: $r('sys.symbol.arrow_clockwise'),
             summary: !this.config.ruleUpdateHours ? '手动更新' :
               (this.config.ruleUpdateHours === 24 ? '每天更新' : '每 ' + this.config.ruleUpdateHours / 24 + ' 天更新'),

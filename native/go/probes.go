@@ -15,11 +15,54 @@ import (
 	"github.com/sagernet/sing-box/common/urltest"
 )
 
-const (
-	speedEndpoint = config.DefaultTransferCheckEndpoint
-	downloadSize  = 256 << 10
-	uploadSize    = 128 << 10
-)
+const speedEndpoint = config.DefaultTransferCheckEndpoint
+
+// Manual speed tests have their own consent, queue and limits. The automatic
+// transfer check must never inherit the much larger amount selected here.
+type speedPlan struct {
+	Size      int
+	Direction string
+	Mask      string
+	Fastest   []int
+}
+
+func (p *speedPlan) valid(index, count int) bool {
+	if p == nil || !slices.Contains([]int{1, 5, 10, 50}, p.Size) ||
+		(p.Direction != "download" && p.Direction != "upload" && p.Direction != "both") {
+		return false
+	}
+	if index >= 0 {
+		return index < count && p.Mask == "" && len(p.Fastest) == 0
+	}
+	if len(p.Fastest) == 0 {
+		return len(p.Mask) == count && strings.Contains(p.Mask, "1") && strings.Trim(p.Mask, "01") == ""
+	}
+	if p.Mask != "" || len(p.Fastest) > 50 {
+		return false
+	}
+	for k, i := range p.Fastest {
+		if i < 0 || i >= count || slices.Contains(p.Fastest[:k], i) {
+			return false
+		}
+	}
+	return true
+}
+
+func invalidNodes(p *proxySet) []int {
+	var invalid []int
+	for i, out := range p.out {
+		if out == nil {
+			continue
+		}
+		// A timed-out server is still a readable configuration. A lazy
+		// constructor failing before an outbound exists is a separate error.
+		lazy, ok := out.(adapter.LazyOutbound)
+		if out.Status() == adapter.StatusFailed && (ok && !lazy.Loaded() || strings.HasPrefix(adapter.DisplayType(out), "Invalid:")) {
+			invalid = append(invalid, i)
+		}
+	}
+	return invalid
+}
 
 // Bound overlapping cancelled work as well as a single scan. Manual changes
 // preempt a scan and never wait for all of its remaining members.
@@ -31,7 +74,7 @@ type result struct {
 	failure                 string
 }
 
-func probe(ctx context.Context, out adapter.Outbound, s settings, speed, refresh, measureJitter bool) (r result) {
+func probe(ctx context.Context, out adapter.Outbound, s settings, refresh, measureJitter bool) (r result) {
 	r = result{-1, -1, -1, -1, ""}
 	if out == nil { // the same member cannot also be its own detour
 		return
@@ -42,14 +85,6 @@ func probe(ctx context.Context, out adapter.Outbound, s settings, speed, refresh
 			r = result{-1, -1, -1, -1, "network"}
 		}
 	}()
-	if speed {
-		select {
-		case transferSlots <- struct{}{}:
-			defer func() { <-transferSlots }()
-		case <-ctx.Done():
-			return
-		}
-	}
 	select {
 	case probeSlots <- struct{}{}:
 		defer func() { <-probeSlots }()
@@ -62,7 +97,7 @@ func probe(ctx context.Context, out adapter.Outbound, s settings, speed, refresh
 	release := adapter.AcquireOutbound(out)
 	defer release()
 	timeout := time.Duration(s.TimeoutMs) * time.Millisecond
-	if !speed {
+	{
 		test, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		ms, err := checkOutbound(test, out, s.TestURL, timeout, refresh)
@@ -83,13 +118,6 @@ func probe(ctx context.Context, out adapter.Outbound, s settings, speed, refresh
 		}
 		return
 	}
-	// Never triggered by auto mode. Each direction includes the time to
-	// establish its own HTTPS connection and validates the transfer.
-	r.down = measure(ctx, out, speedEndpoint, timeout, 0, downloadSize)
-	if ctx.Err() == nil {
-		r.up = measure(ctx, out, speedEndpoint, timeout, uploadSize, 0)
-	}
-	return
 }
 
 // On a network handoff an existing multiplexed connection may still be
@@ -118,10 +146,51 @@ func measure(ctx context.Context, out adapter.Outbound, endpoint string, timeout
 	if err := urltest.URLTestTransfer(test, endpoint, out, up, down); err != nil || test.Err() != nil {
 		return -1
 	}
-	return max(1, int(float64(up+down)/time.Since(start).Seconds()))
+	return max(1, int(float64(up+down)/max(time.Microsecond, time.Since(start)).Seconds()))
+}
+
+func (c *controller) manualTransfer(b *batch, i int, download bool) {
+	select {
+	case transferSlots <- struct{}{}:
+		defer func() { <-transferSlots }()
+	case <-b.ctx.Done():
+		return
+	}
+	c.mu.Lock()
+	if b != c.job || b.ctx.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	values := c.state.Uploads
+	if download {
+		values = c.state.Downloads
+	}
+	values[i] = -2
+	c.mu.Unlock()
+	rate := -1
+	func() {
+		defer func() { _ = recover() }()
+		out := c.engine.out[i]
+		if out == nil {
+			return
+		}
+		release := adapter.AcquireOutbound(out)
+		defer release()
+		up, down := b.plan.Size<<20, 0
+		if download {
+			up, down = 0, up
+		}
+		rate = measure(b.ctx, out, c.transferURL, 2*time.Minute, up, down)
+	}()
+	c.mu.Lock()
+	if b == c.job && b.ctx.Err() == nil {
+		values[i] = rate
+	}
+	c.mu.Unlock()
 }
 
 type batch struct {
+	plan                   *speedPlan
 	wake                   bool
 	ctx                    context.Context
 	cancel                 context.CancelFunc
@@ -274,10 +343,10 @@ func (c *controller) cancelLocked() {
 		if delay == -2 {
 			c.state.Delays[i] = b.previous.Delays[i]
 		}
-		if c.state.Downloads[i] == -2 {
+		if c.state.Downloads[i] <= -2 {
 			c.state.Downloads[i] = b.previous.Downloads[i]
 		}
-		if c.state.Uploads[i] == -2 {
+		if c.state.Uploads[i] <= -2 {
 			c.state.Uploads[i] = b.previous.Uploads[i]
 		}
 	}
@@ -291,10 +360,15 @@ func (c *controller) cancelLocked() {
 // Start an asynchronous batch. The active member is measured first, followed
 // by the other members in profile order. Only manual selection waits on done.
 func (c *controller) beginLocked(op string, index int) *batch {
+	return c.beginCommandLocked(op, index, nil)
+}
+
+func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *batch {
 	c.cancelLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &batch{ctx: ctx, cancel: cancel, index: index, manual: op == "select", speed: op == "speed", previous: c.state.clone(), done: make(chan int, 1)}
 	b.refresh = slices.Clone(c.refresh)
+	b.plan = plan
 	b.revision = c.revision
 	b.wake = op == "wake"
 	if op == "select" && index < 0 && c.settings.AutoMode == config.DefaultProxyFirst {
@@ -312,7 +386,35 @@ func (c *controller) beginLocked(op string, index int) *batch {
 	c.state.Testing = true
 	c.state.Code = ok
 	var jobs []int
-	if c.keep == nil || b.speed {
+	if b.speed {
+		if index >= 0 {
+			jobs = []int{index}
+		} else {
+			jobs = slices.Clone(plan.Fastest)
+			for i, bit := range plan.Mask {
+				if bit == '1' {
+					jobs = append(jobs, i)
+				}
+			}
+			// Recheck against this session: Keep Top may have changed while
+			// the user was deciding. Never substitute an unapproved member.
+			blocked := make([]bool, len(c.state.Delays))
+			for _, group := range [][]int{c.state.Excluded, c.state.Sleeping, invalidNodes(c.engine)} {
+				for _, i := range group {
+					blocked[i] = true
+				}
+			}
+			jobs = slices.DeleteFunc(jobs, func(i int) bool { return blocked[i] || c.engine.out[i] == nil })
+		}
+		for _, i := range jobs {
+			if plan.Direction != "upload" {
+				c.state.Downloads[i] = -3
+			}
+			if plan.Direction != "download" {
+				c.state.Uploads[i] = -3
+			}
+		}
+	} else if c.keep == nil {
 		if index < 0 && c.state.Active >= 0 {
 			jobs = append(jobs, c.state.Active)
 		}
@@ -320,11 +422,7 @@ func (c *controller) beginLocked(op string, index int) *batch {
 			if (index >= 0 && index != i) || (c.engine.keep != nil && c.engine.keep.excluded[i]) {
 				continue
 			}
-			if b.speed {
-				c.state.Uploads[i], c.state.Downloads[i] = -2, -2
-			} else {
-				c.state.Delays[i] = -2
-			}
+			c.state.Delays[i] = -2
 			if index >= 0 || i != c.state.Active {
 				jobs = append(jobs, i)
 			}
@@ -364,6 +462,7 @@ func (c *controller) beginLocked(op string, index int) *batch {
 		}
 		b.cancel()
 		c.job = nil
+		c.state.Invalid = invalidNodes(c.engine)
 		c.state.Testing = false
 		c.scheduleLocked()
 	}()
@@ -373,7 +472,8 @@ func (c *controller) beginLocked(op string, index int) *batch {
 func (c *controller) probeList(b *batch, indices []int, measureJitter bool) {
 	workers := min(c.settings.Concurrency, len(indices))
 	if b.speed {
-		workers = min(workers, 3)
+		// Avoid competition for the same radio between large transfers.
+		workers = min(workers, 1)
 	}
 	var group sync.WaitGroup
 	var cursor atomic.Int32
@@ -387,7 +487,16 @@ func (c *controller) probeList(b *batch, indices []int, measureJitter bool) {
 					return
 				}
 				i := indices[n]
-				r := probe(b.ctx, c.engine.out[i], c.settings, b.speed, len(b.refresh) > 0 && b.refresh[i], measureJitter)
+				if b.speed {
+					if b.plan.Direction != "upload" {
+						c.manualTransfer(b, i, true)
+					}
+					if b.plan.Direction != "download" {
+						c.manualTransfer(b, i, false)
+					}
+					continue
+				}
+				r := probe(b.ctx, c.engine.out[i], c.settings, len(b.refresh) > 0 && b.refresh[i], measureJitter)
 				c.record(b, i, r)
 			}
 		}()
@@ -426,10 +535,6 @@ func (c *controller) record(b *batch, i int, r result) {
 		return
 	}
 	state := &c.state
-	if b.speed {
-		state.Downloads[i], state.Uploads[i] = r.down, r.up
-		return
-	}
 	state.Delays[i] = r.delay
 	if c.keep != nil {
 		c.keep.note(i, r.delay)

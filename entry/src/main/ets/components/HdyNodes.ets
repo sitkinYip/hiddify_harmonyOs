@@ -1,4 +1,4 @@
-import { uiMaterial } from '@kit.ArkUI';
+import { uiMaterial, promptAction } from '@kit.ArkUI';
 import { AUTO_NODE, bestNode, VpnProfile } from '../profiles/ProfileStore';
 import { NodeView } from '../profiles/NodeSession';
 import { displaySize } from './HdyProfileCard';
@@ -8,6 +8,8 @@ import { eligibleDelays, FlagInfo, flagFor } from '../profiles/NodeDiagnostics';
 import { nodeMaterial, USE_FLAT_PANELS } from './Material';
 import { keepLabel, keepSettings, KeepTop, toggleKeep } from '../profiles/KeepTop';
 import { HdyKeepTop } from './HdyKeepTop';
+import { HdySpeedTest } from './HdySpeedTest';
+import { compareSpeeds, isUnreadable, signalBars, SpeedPlan } from '../profiles/SpeedPlan';
 
 export class NodesController {
   back: () => boolean = (): boolean => false;
@@ -42,19 +44,20 @@ class HdyNodesSource implements IDataSource {
   }
 }
 
-const ORDERS: string[] = ['原始顺序', '名称', '延迟', '下载速度', '上传速度'];
+const ORDERS: string[] = ['原始顺序', '名称', '延迟', '下载速度', '上传速度', '流量', '最近使用'];
 
 function rank(value: number, ascending: boolean): number {
   return value > 0 ? (ascending ? value : -value) : (value === -1 ? 2e12 : 1e12);
 }
 
 function rate(value: number): string {
-  return value > 0 ? displaySize(value) + '/s' : (value === -2 ? '…' : '—');
+  return value > 0 ? displaySize(value) + '/s' : value === -3 ? '排队中' :
+    value === -2 ? '测速中' : value === -1 ? '失败' : '—';
 }
 
 @Component
 export struct HdyNodes {
-  @Prop @Watch('refresh') profile: VpnProfile;
+  @Prop @Watch('profileChanged') profile: VpnProfile;
   @Prop online: boolean = false;
   controller: NodesController = new NodesController();
   onKeep: (profile: VpnProfile, value: KeepTop) => Promise<boolean> = async (): Promise<boolean> => false;
@@ -66,12 +69,22 @@ export struct HdyNodes {
   @Prop flags: FlagInfo[] = [];
   @StorageLink('hdyFlagStyle') private flagStyle: string = 'bubble';
   info: (index: number) => void = (_index: number): void => {};
-  action: (op: string, index: number) => void = (_op: string, _index: number): void => {};
+  action: (op: string, index: number, plan?: SpeedPlan) => void = (_op: string, _index: number): void => {};
+  history: (p: VpnProfile) => Promise<number[]> = async (): Promise<number[]> => [];
+  clearHistory: () => Promise<void> = async (): Promise<void> => {};
   private items: HdyNodesSource = new HdyNodesSource();
   private scroller: Scroller = new Scroller();
   private query: string = '';
-  @State private order: number = 2;
-  @State private hideFailed: boolean = false;
+  private searchText: string = '';
+  private historyKey: string = '';
+  @StorageLink('hdyNodeSort') private order: number = 2;
+  @StorageLink('hdyHideInvalid') private hideInvalid: boolean = false;
+  @StorageLink('hdyNodeSignal') private signal: boolean = false;
+  @State private used: number[] = [];
+  @State private testingIndex: number = -2;
+  private candidates: number[] = [];
+  private alive: boolean = false;
+  private loadId: number = 0;
   private indices: number[] = [];
   private readonly material: uiMaterial.Material | undefined = nodeMaterial();
   @State private empty: boolean = false;
@@ -81,8 +94,14 @@ export struct HdyNodes {
   @State private pinning: boolean = false;
 
   aboutToAppear(): void {
+    this.alive = true;
+    this.loadHistory();
     this.refresh();
     this.controller.back = (): boolean => {
+      if (this.testingIndex !== -2) {
+        this.speed(-2);
+        return true;
+      }
       if (!this.editing) {
         return false;
       }
@@ -92,7 +111,57 @@ export struct HdyNodes {
   }
 
   aboutToDisappear(): void {
+    this.alive = false;
     this.controller.back = (): boolean => false;
+  }
+
+  private profileKey(): string {
+    return this.profile.id + ':' + this.profile.updatedAt;
+  }
+
+  private profileChanged(): void {
+    if (this.historyKey !== this.profileKey()) {
+      this.testingIndex = -2;
+      this.used = [];
+      this.loadHistory();
+      this.filter('');
+      return;
+    }
+    this.refresh();
+  }
+
+  private async loadHistory(): Promise<void> {
+    this.historyKey = this.profileKey();
+    const ticket = ++this.loadId;
+    const next = await this.history(this.profile).catch((): number[] => []);
+    if (this.alive && ticket === this.loadId) {
+      this.used = next;
+      if (this.order === 6) {
+        this.refresh();
+      }
+    }
+  }
+
+  private clearMarks(): void {
+    const target = this.profile;
+    this.getUIContext().showAlertDialog({
+      title: '清除节点使用记录？',
+      message: '清除所有配置中手动选择节点的时间。保留订阅、测速结果和当前选择。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '清除', fontColor: $r('app.color.ui_error'), action: async (): Promise<void> => {
+        if (!this.alive || this.profile.id !== target.id) {
+          return;
+        }
+        ++this.loadId;
+        try {
+          await this.clearHistory();
+          this.used = [];
+          this.filter(this.searchText);
+        } catch {
+          this.getUIContext().getPromptAction().showToast({ message: '未能清除节点使用记录' });
+        }
+      } }
+    });
   }
 
   private edit(show: boolean): void {
@@ -149,15 +218,16 @@ export struct HdyNodes {
   private refresh(): void {
     // Don't move the target under a finger as individual measurements come in.
     if (!this.view.testing || !this.indices.length) {
-      this.filter(this.query);
+      this.filter(this.searchText);
     }
   }
 
   private filter(query: string): void {
+    this.searchText = query;
     this.query = query.trim().toLowerCase();
     const nodes = this.profile.nodes;
     const values = this.view.values;
-    const hide = this.hideFailed;
+    const hide = this.hideInvalid;
     const protocols = this.protocols;
     const selected = this.chosen();
     const order = this.order;
@@ -169,7 +239,7 @@ export struct HdyNodes {
       if (excluded.has(i) || (collapse && sleeping.has(i) && i !== selected)) {
         continue;
       }
-      if (hide && values.delays[i] === -1 && i !== selected) {
+      if (hide && this.invalid(i)) {
         continue;
       }
       if (!this.query || nodes[i].toLowerCase().includes(this.query) ||
@@ -179,10 +249,20 @@ export struct HdyNodes {
     }
     if (order === 1) {
       result.sort((a: number, b: number): number => nodes[a].localeCompare(nodes[b]) || a - b);
+    } else if (order === 5 || order === 6) {
+      const totals = order === 5 ? (this.view.usage ?? []) : this.used;
+      result.sort((a: number, b: number): number => (totals[b] || 0) - (totals[a] || 0) || a - b);
     } else if (order !== 0) {
-      const scores = order === 2 ? values.delays : (order === 3 ? values.downloads : values.uploads);
-      result.sort((a: number, b: number): number =>
-        rank(scores[a], order === 2) - rank(scores[b], order === 2) || a - b);
+      result.sort((a: number, b: number): number => {
+        if (order === 3 || order === 4) {
+          const down = compareSpeeds(a, b, values.downloads, this.view.freshDownloads);
+          const up = compareSpeeds(a, b, values.uploads, this.view.freshUploads);
+          if (down || up) {
+            return order === 3 ? down || up : up || down;
+          }
+        }
+        return rank(values.delays[a], true) - rank(values.delays[b], true) || a - b;
+      });
     }
     this.indices = sleeping.size ? result.filter((i: number) => !sleeping.has(i))
       .concat(result.filter((i: number) => sleeping.has(i))) : result;
@@ -199,15 +279,49 @@ export struct HdyNodes {
     this.scroller.scrollToIndex(row + (this.filtering ? 0 : 1), true, ScrollAlign.CENTER);
   }
 
+  private invalid(i: number): boolean {
+    return isUnreadable(this.protocols[i] || '', this.view.invalid ?? [], i);
+  }
+
   private speed(index: number): void {
-    const count = index === -1 ? this.profile.nodes.length : 1;
-    this.getUIContext().showAlertDialog({
-      title: count > 1 ? '测试 ' + count + ' 个节点的带宽？' : '测试节点带宽？',
-      message: '每个节点从 Cloudflare 下载 256 KiB，上传 128 KiB。预计使用 ' +
-        (count === 1 ? '384 KiB' : (count * 0.375).toFixed(2) + ' MiB') + '，另有协议开销。',
-      primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: '开始测速', action: (): void => this.action('speed', index) }
+    this.getUIContext().getFocusController().clearFocus();
+    const rest = new Set<number>(this.view.sleeping ?? []);
+    if (index === -1) {
+      this.candidates = this.indices.filter((i: number): boolean => !rest.has(i) && !this.invalid(i));
+    }
+    this.getUIContext().animateTo({ duration: 205, curve: Curve.EaseOut }, (): void => {
+      this.testingIndex = index;
     });
+  }
+
+  private async menu(index: number): Promise<void> {
+    if (index < 0) {
+      this.info(index);
+      return;
+    }
+    const profile = this.profile;
+    const color = $r('app.color.ui_text');
+    const opts: promptAction.ActionMenuOptions = { title: nodeLabel(profile.nodes[index]),
+      buttons: [{ text: '节点详情', color: color }, { text: '带宽测速', color: color }] };
+    if (!profile.protectedConfig) {
+      opts.buttons.push({ text: '分享节点', color: color });
+      opts.buttons.push({ text: '另存为本地配置', color: color });
+    }
+    try {
+      const result = await this.getUIContext().getPromptAction().showActionMenu(opts);
+      if (!this.alive || this.profile.id !== profile.id || this.profile.updatedAt !== profile.updatedAt) {
+        return;
+      }
+      if (result.index === 0) {
+        this.info(index);
+      } else if (result.index === 1) {
+        this.speed(index);
+      } else if (!profile.protectedConfig && (result.index === 2 || result.index === 3)) {
+        this.action(result.index === 2 ? 'shareNode' : 'saveNode', index);
+      }
+    } catch {
+      // Dismissing a system action menu rejects its promise.
+    }
   }
 
   private autoMember(): number {
@@ -231,8 +345,23 @@ export struct HdyNodes {
       return member ? this.autoLabel + ' · ' + nodeLabel(member) : this.autoLabel;
     }
     const protocol = (this.protocols[index] || '').toUpperCase();
-    const badge = this.resting(index) ? '休眠' : (this.pinned(index) ? '已固定' : '');
-    return badge ? (protocol ? protocol + ' · ' + badge : badge) : protocol;
+    const labels: string[] = [];
+    if (protocol) {
+      labels.push(protocol);
+    }
+    if (this.invalid(index)) {
+      labels.push('配置无效');
+    } else if (this.resting(index) || this.pinned(index)) {
+      labels.push(this.resting(index) ? '休眠' : '已固定');
+    }
+    const total = this.view.usage?.[index] ?? 0;
+    if (total > 0 || this.order === 5) {
+      labels.push(displaySize(total));
+    }
+    if (this.used[index]) {
+      labels.push(this.order === 6 ? new Date(this.used[index]).toLocaleString() : '用过');
+    }
+    return labels.join(' · ');
   }
 
   private delay(index: number): number {
@@ -244,22 +373,27 @@ export struct HdyNodes {
     Menu() {
       ForEach(ORDERS, (label: string, order: number) => {
         MenuItem({ content: label })
+          .id('hdy-sort-' + order)
           .selected(this.order === order)
           .selectIcon(true)
           .onClick((): void => {
             this.order = order;
-            this.filter(this.query);
+            this.filter(this.searchText);
             this.scroller.scrollEdge(Edge.Top);
           })
       }, (label: string): string => label)
-      MenuItem({ content: '隐藏不可用节点' })
-        .selected(this.hideFailed)
+      MenuItem({ content: '隐藏无效配置' }).id('hdy-hide-invalid')
+        .selected(this.hideInvalid)
         .selectIcon(true)
         .onClick((): void => {
-          this.hideFailed = !this.hideFailed;
-          this.filter(this.query);
+          this.hideInvalid = !this.hideInvalid;
+          this.filter(this.searchText);
         })
       MenuItem({ content: '国旗显示', builder: this.flagMenu })
+      MenuItem({ content: '信号样式' }).id('hdy-signal').selected(this.signal).selectIcon(true)
+        .onClick((): void => { this.signal = !this.signal; })
+      MenuItem({ content: '清除使用记录' }).id('hdy-clear-history')
+        .onClick((): void => this.clearMarks())
     }
   }
 
@@ -282,7 +416,7 @@ export struct HdyNodes {
           .id('hdy-speed-current')
           .onClick((): void => this.speed(this.current()))
       }
-      MenuItem({ content: '全部节点' })
+      MenuItem({ content: this.filtering ? '搜索结果' : '全部节点' }).id('hdy-speed-all')
         .onClick((): void => this.speed(-1))
     }
   }
@@ -292,6 +426,18 @@ export struct HdyNodes {
     Button({ type: ButtonType.Capsule }) {
       if (this.delay(index) === -2 || this.switching === index) {
         LoadingProgress().color($r('app.color.ui_accent')).width(20).height(20)
+      } else if (this.signal && this.delay(index) > 0) {
+        Row() {
+          ForEach([0, 1, 2], (part: number) => {
+            Stack({ alignContent: Alignment.Start }) {
+              Image($r('app.media.hdy_logo')).width(20).height(20)
+                .fillColor(this.delay(index) < 800 ? $r('app.color.ui_accent') : $r('app.color.ui_error'))
+                .translate({ x: part === 0 ? 0 : (part === 1 ? -5.5 : -14.25) })
+            }.width(part === 0 ? 5.5 : (part === 1 ? 8.75 : 5.75)).height(20).clip(true)
+            .opacity(part < signalBars(this.delay(index)) ? 1 : 0.25)
+            .animation({ duration: 230, curve: Curve.EaseOut })
+          }, (part: number): string => part.toString())
+        }.id('hdy-signal-' + index)
       } else if (this.delay(index) === 0) {
         SymbolGlyph($r('sys.symbol.bolt'))
           .fontSize('18vp')
@@ -307,7 +453,7 @@ export struct HdyNodes {
     .padding({ left: 8, right: 8 })
     .constraintSize({ minWidth: 48, minHeight: 44 })
     .backgroundColor(Color.Transparent)
-    .accessibilityText('测延迟')
+    .accessibilityText((this.delay(index) > 0 ? this.delay(index) + ' 毫秒，' : '') + '测延迟')
     .enabled(!this.view.testing && this.switching === -2)
     .onClick((): void => this.action('test', index))
   }
@@ -359,7 +505,7 @@ export struct HdyNodes {
       .onClick((): void => this.action('select', index))
       .gesture(LongPressGesture().onAction((): void => {
         if (this.switching === -2) {
-          this.info(index);
+          this.menu(index);
         }
       }))
       if (this.resting(index) && this.delay(index) !== -2) {
@@ -452,7 +598,7 @@ export struct HdyNodes {
             .fontColor($r('app.color.ui_accent')).backgroundColor(Color.Transparent).id('hdy-rest-toggle')
             .onClick((): void => {
               this.expanded = !this.expanded;
-              this.filter(this.query);
+              this.filter(this.searchText);
             })
           Blank()
           Button('全部唤醒').height(44).fontSize(14).padding({ left: 8, right: 8 })
@@ -468,7 +614,7 @@ export struct HdyNodes {
   listing() {
     Column({ space: 12 }) {
       Row({ space: 4 }) {
-        Search({ placeholder: '搜索节点' })
+        Search({ value: this.searchText, placeholder: '搜索节点' })
           .onChange((query: string): void => this.filter(query))
           .backgroundColor($r('app.color.ui_surface'))
           .layoutWeight(1)
@@ -539,7 +685,15 @@ export struct HdyNodes {
 
   build() {
     Column() {
-      if (this.editing) {
+      if (this.testingIndex !== -2) {
+        HdySpeedTest({ index: this.testingIndex, count: this.profile.nodes.length, candidates: this.candidates,
+          delays: this.view.values.delays, busy: this.view.testing, onClose: (): void => this.speed(-2),
+          onRun: (plan: SpeedPlan): void => {
+            this.action('speed', this.testingIndex, plan);
+            this.speed(-2);
+          },
+          onClear: (): void => { this.action('clearSpeed', -1); } })
+      } else if (this.editing) {
         HdyKeepTop({ profile: this.profile, delays: this.view.values.delays,
           onBack: (): void => this.edit(false), onKeep: this.onKeep })
       } else {

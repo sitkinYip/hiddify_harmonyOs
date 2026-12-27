@@ -1,6 +1,14 @@
 {
   "UniformDataTypeDeclarations": [
     {
+      "TypeId": "com.sitkinyip.hiddify.webp",
+      "BelongingToTypes": ["general.image"],
+      "FilenameExtensions": [".webp"],
+      "MIMETypes": ["image/webp"],
+      "Description": "WebP 图片",
+      "ReferenceURL": ""
+    },
+    {
       "TypeId": "com.sitkinyip.hiddify.ovpn",
       "BelongingToTypes": ["general.text"],
       "FilenameExtensions": [".ovpn"],

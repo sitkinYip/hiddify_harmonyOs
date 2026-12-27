@@ -3,6 +3,7 @@ import core from 'libhiddify.so';
 import { AUTO_NODE, ProfileStore, SessionProfile } from '../profiles/ProfileStore';
 import { COMMAND, STATUS, Signal, notify } from './VpnChannel';
 import { Diagnostics } from './Diagnostics';
+import { SpeedPlan } from '../profiles/SpeedPlan';
 
 // No node names, profile data or arbitrary native error messages on the event bus.
 const LIMIT = 4096;
@@ -26,6 +27,8 @@ interface Part {
 }
 
 interface Result {
+  usage?: number[];
+  invalid?: number[];
   sleeping?: number[];
   excluded?: number[];
   code: number;
@@ -56,7 +59,7 @@ function validIndex(index: number): boolean {
 }
 
 function allowed(op: string, index: number): boolean {
-  return ['test', 'speed', 'cancel', 'status', 'select', 'wake'].includes(op) && validIndex(index);
+  return ['test', 'speed', 'clearSpeed', 'cancel', 'status', 'select', 'wake'].includes(op) && validIndex(index);
 }
 
 function numbers(values: number[]): number[] {
@@ -77,6 +80,7 @@ function parseResult(data: string): Result {
     code: raw.code, selected: raw.selected, active: distributed ? -1 : raw.active, testing: raw.testing === true,
     distributed: distributed, recent: distributed && validIndex(recent) ? recent : -1,
     delays: numbers(raw.delays), uploads: numbers(raw.uploads), downloads: numbers(raw.downloads),
+    usage: numbers(raw.usage ?? []), invalid: numbers(raw.invalid ?? []),
     sleeping: numbers(raw.sleeping ?? []), excluded: numbers(raw.excluded ?? [])
   };
 }
@@ -102,7 +106,7 @@ export class NodeClient {
     }
     const id = util.generateRandomUUID();
     const request: Request = { id: id, op: op, index: index };
-    if (info) {
+    if (info || op === 'speed') {
       request.detail = detail;
     }
     return new Promise<string>((resolve) => {
@@ -162,8 +166,16 @@ export class NodeClient {
   }
 }
 
-async function invoke(op: string, index: number): Promise<Result> {
-  const task: Promise<string> = core.command(JSON.stringify({ op: op, index: index }));
+async function invoke(op: string, index: number, detail: string = ''): Promise<Result> {
+  let speed: SpeedPlan | undefined = undefined;
+  if (op === 'speed') {
+    if (!detail || detail.length > 4608) {
+      return failure(20);
+    }
+    const parsed = JSON.parse(detail) as SpeedPlan;
+    speed = { direction: parsed.direction, size: parsed.size, mask: parsed.mask, fastest: parsed.fastest };
+  }
+  const task: Promise<string> = core.command(JSON.stringify({ op: op, index: index, speed: speed }));
   return parseResult(await task);
 }
 
@@ -208,7 +220,7 @@ export class SessionNodes {
     let body: string;
     try {
       body = info ? await this.diagnostics.execute(request.detail ?? '', this.nodes.length, this.hidden) :
-        JSON.stringify(await this.dispatch(request.op, request.index));
+        JSON.stringify(await this.dispatch(request.op, request.index, request.detail));
     } catch {
       body = JSON.stringify(failure(20));
     }
@@ -231,7 +243,7 @@ export class SessionNodes {
     }
   }
 
-  private async dispatch(op: string, index: number): Promise<Result> {
+  private async dispatch(op: string, index: number, detail: string = ''): Promise<Result> {
     if (this.closed || !allowed(op, index) || index >= this.nodes.length) {
       return failure(20);
     }
@@ -239,7 +251,7 @@ export class SessionNodes {
       return failure(23);
     }
     if (op !== 'select') {
-      return invoke(op, index);
+      return invoke(op, index, detail);
     }
     this.switching = true;
     try {

@@ -100,7 +100,7 @@ async function checkWant() {
   assert.equal(page.received, undefined);
   page.sheetVisible = false;
   await page.incoming();
-  assert.deepEqual(page.received, [{ name: '', text: 'https://example.invalid/list' }]);
+  assert.deepEqual(page.received, [{ name: '', text: 'https://example.invalid/list', subscriptionLink: true }]);
   assert.deepEqual(await inputs.consumeIncoming(assert.fail), []);
   assert.throws(() => inputs.normalizeProfileLink(uri + '&url=https://example.invalid'), /invalid/);
   assert.deepEqual(filters, []);

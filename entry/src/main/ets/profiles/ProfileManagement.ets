@@ -8,6 +8,8 @@ export interface UpdateRow {
   failed: boolean;
   skipped?: number;
   filtered?: number;
+  challenge?: string;
+  notice?: string;
 }
 
 // The database order is the active profile and then the most recently chosen.
@@ -38,6 +40,7 @@ export function needsRestart(before: VpnProfile[], after: VpnProfile[], chainId:
     return true;
   }
   if (before[0].keepHeader !== after[0].keepHeader ||
+    JSON.stringify(before[0].hints) !== JSON.stringify(after[0].hints) ||
     JSON.stringify(before[0].keepTop) !== JSON.stringify(after[0].keepTop)) {
     return true;
   }
@@ -58,7 +61,8 @@ export function pendingUpdate(profile: VpnProfile): UpdateRow {
 
 export function savedRow(id: string, name: string, profile: VpnProfile, compact: boolean = false): UpdateRow {
   return {
-    id: id, name: name, result: nodeReport(profile.nodes.length, profile.omissions, compact), failed: false,
+    id: id, name: name, result: nodeReport(profile.nodes.length, profile.omissions, compact) +
+      (profile.downloadNotice ? '，' + profile.downloadNotice : ''), failed: false, notice: profile.downloadNotice,
     skipped: skippedNodes(profile.omissions), filtered: profile.omissions?.filtered ?? 0
   };
 }

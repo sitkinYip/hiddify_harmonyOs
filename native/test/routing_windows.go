@@ -303,7 +303,7 @@ func testMixedRuleGroups(dir, url string, output io.Writer) error {
 	profile, _ := json.Marshal(fields{"outbounds": outs})
 	doc := fields{
 		"dns": url + "/remote", "directDns": url + "/domestic", "splitDns": true, "testUrl": url + "/generate_204",
-		"keepTop": fields{"count": 1}, "bypassLan": true, "systemDirect": true,
+		"keepTop": fields{"count": 1}, "bypassLan": true, "systemDirect": true, "blockQuic": true,
 		"ruleSets": []fields{{"file": "mixed.json", "enabled": true, "outbound": "direct"}},
 		"rules": []fields{
 			{"id": "drop", "outbound": "block", "enabled": true, "ruleSets": []string{"mixed.json"}, "ports": []string{"8443"}},
@@ -323,6 +323,14 @@ func testMixedRuleGroups(dir, url string, output io.Writer) error {
 	defer func() { active = nil; s.close() }()
 	if s.journal == nil {
 		return errors.New("mixed groups missing live journal")
+	}
+	for _, sample := range []struct{ host, want string }{
+		{"west.invalid", "reject"}, {"other.invalid", "reject"}, {"push.hicloud.com", directTag},
+	} {
+		got := routeDecision(s.proxies.router, adapter.InboundContext{Inbound: "vpn", Destination: M.ParseSocksaddr("192.0.2.1:443"), Source: M.ParseSocksaddr("192.0.2.2:32123"), Network: "udp", Domain: sample.host, IPVersion: 4, Protocol: "quic"})
+		if got != sample.want {
+			return fmt.Errorf("unexpected QUIC route for %s: %s", sample.host, got)
+		}
 	}
 	status, err := awaitResults()
 	if err != nil {

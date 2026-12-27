@@ -70,6 +70,7 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 	}
 	options.ChainContent = ""
 	s.proxies.connections = newConnectionBook(nodes, options)
+	s.proxies.observeUsage(s.running.Instance().TrafficManager())
 	s.nodes = newController(options, len(nodes))
 	s.nodes.state.Selected, s.nodes.state.Active = selected, s.proxies.initial
 	s.nodes.engine = s.proxies

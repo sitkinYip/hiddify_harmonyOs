@@ -26,23 +26,31 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/header"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	rules "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing-tun"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+const downloadSize = 256 << 10
+const uploadSize = 128 << 10
 
 func testHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/generate_204":
 		w.WriteHeader(204)
 	case "/__down":
+		if r.URL.Query().Get("bytes") == "1048576" {
+			_, _ = w.Write(make([]byte, 1<<20))
+			return
+		}
 		if r.URL.Query().Get("bytes") != "262144" {
 			w.WriteHeader(400)
 			return
 		}
 		_, _ = w.Write(make([]byte, downloadSize))
 	case "/__up":
-		if n, err := io.Copy(io.Discard, r.Body); err != nil || n != uploadSize {
+		if n, err := io.Copy(io.Discard, r.Body); err != nil || n != uploadSize && n != 1<<20 {
 			w.WriteHeader(400)
 			return
 		}
@@ -244,6 +252,22 @@ func testProfileFilter() error {
 }
 
 func testController() error {
+	// Simulate a sleeping UI, then reconcile the manager's bounded snapshot.
+	counts := newNodeCounters(2)
+	row := &trafficcontrol.TrackerMetadata{Upload: new(atomic.Int64), Download: new(atomic.Int64)}
+	row.Upload.Store(3)
+	row.Download.Store(5)
+	for n := 0; n < 4000; n++ {
+		id := min(n, 2999)
+		if n >= 3000 {
+			id = n - 1000
+		}
+		row.ID[0], row.ID[1] = byte(id), byte(id>>8)
+		counts.add(row, id%2)
+	}
+	if got := counts.snapshot(); got[0] != 12000 || got[1] != 12000 || len(counts.seen) > 2048 {
+		return errors.New("node totals lost background connections or counted closed flows twice")
+	}
 	if err := testProfileFilter(); err != nil {
 		return err
 	}
@@ -323,15 +347,53 @@ func testController() error {
 			return errors.New("local HTTPS transfer failed")
 		}
 	}
-	if !command(`{"op":"speed","index":0}`).Testing {
+	if !command(`{"op":"speed","index":0,"speed":{"direction":"both","size":1}}`).Testing {
 		return errors.New("speed command failed")
 	}
 	state, err = awaitResults()
 	if err != nil || state.Downloads[0] != -1 || state.Uploads[0] != -1 || state.Downloads[1] != 0 || state.Active != 2 {
 		return errors.New("transfer status failed")
 	}
-	fmt.Fprintln(output, "Automatic recovery, settings, route matching and local HTTPS transfers passed")
+	if err := testManualTransfers(s, target.URL); err != nil {
+		return err
+	}
+	fmt.Fprintln(output, "Automatic recovery, settings, route matching, queued manual speeds and local HTTPS transfers passed")
 	return testHandover()
+}
+
+func testManualTransfers(s *session, target string) error {
+	s.nodes.transferURL = target
+	for _, q := range []string{
+		`{"op":"speed","speed":{"direction":"upload","size":2,"mask":"001"}}`,
+		`{"op":"speed","speed":{"direction":"unknown","size":1,"mask":"001"}}`,
+		`{"op":"speed","speed":{"direction":"download","size":1,"fastest":[1,1]}}`,
+		`{"op":"speed","speed":{"direction":"download","size":1,"mask":"00"}}`,
+	} {
+		if got := command(q); got.Code != badRequest || got.Testing {
+			return errors.New("manual test accepted an invalid plan")
+		}
+	}
+	for _, q := range []string{
+		`{"op":"speed","speed":{"direction":"download","size":1,"fastest":[2,1]}}`,
+		`{"op":"speed","speed":{"direction":"upload","size":1,"mask":"001"}}`,
+		`{"op":"speed","index":2,"speed":{"direction":"both","size":1}}`,
+	} {
+		started := command(q)
+		if !started.Testing || started.Code != ok || (started.Downloads[2] != -3 && started.Uploads[2] != -3) {
+			return fmt.Errorf("missing speed queue: %+v", started)
+		}
+		r, err := awaitResults()
+		if err != nil || r.Active != 2 || r.Downloads[2] <= 0 || r.Uploads[1] != 0 ||
+			(strings.Contains(q, "download") && r.Uploads[2] != 0) ||
+			(!strings.Contains(q, "download") && r.Uploads[2] <= 0) {
+			return fmt.Errorf("wrong manual transfer results: %+v", r)
+		}
+	}
+	r := command(`{"op":"clearSpeed"}`)
+	if r.Code != ok || r.Downloads[2] != 0 || r.Uploads[2] != 0 || r.Active != 2 || r.Delays[2] < 1 {
+		return fmt.Errorf("clear speed changed route or latency: %+v", r)
+	}
+	return nil
 }
 
 func testDeadline(host, testURL string) error {

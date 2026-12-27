@@ -7,6 +7,8 @@ import { HdyNodeIcon } from './HdyNodeIcon';
 import { nodeLabel } from './NodeRegion';
 import { nodeMaterial } from './Material';
 import { displaySize } from './HdyProfileCard';
+import { HdySpeedTest } from './HdySpeedTest';
+import { SpeedPlan } from '../profiles/SpeedPlan';
 
 function place(address: NodeAddress): string {
   const values: string[] = [];
@@ -19,7 +21,8 @@ function place(address: NodeAddress): string {
 }
 
 function rateText(value: number): string {
-  return value > 0 ? displaySize(value) + '/s' : (value === -2 ? '测速中' : '—');
+  return value > 0 ? displaySize(value) + '/s' : value === -3 ? '排队中' :
+    value === -2 ? '测速中' : value === -1 ? '失败' : '—';
 }
 
 @Component
@@ -33,7 +36,9 @@ export struct HdyNodeInfo {
   @Prop selectServices: boolean = false;
   request: (op: string, index: number, sites: string[]) => Promise<InfoReply> =
     (_op: string, _index: number, _sites: string[]): Promise<InfoReply> => Promise.resolve({ code: 19 } as InfoReply);
-  action: (op: string, index: number) => void = (_op: string, _index: number): void => {};
+  action: (op: string, index: number, plan?: SpeedPlan) => void = (_op: string, _index: number): void => {};
+  @State private speedMode: string = '';
+  private speedIndex: number = -1;
   @State private info: NodeInfo | undefined = undefined;
   @State private errorText: string = '';
   @State private testing: boolean = false;
@@ -123,16 +128,6 @@ export struct HdyNodeInfo {
     return this.info?.index ?? this.index;
   }
 
-  private speed(): void {
-    const member = this.current();
-    this.getUIContext().showAlertDialog({
-      title: '测试节点带宽？',
-      message: '通过此节点从 Cloudflare 下载 256 KiB，上传 128 KiB，另有协议开销。',
-      primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: '开始测速', action: (): void => this.action('speed', member) }
-    });
-  }
-
   // Builder arguments are passed by value. Read live fields inside the
   // builder so a completed probe updates the open sheet in place.
   private value(server: boolean, key: string): string {
@@ -206,7 +201,8 @@ export struct HdyNodeInfo {
       if (op === 'ping') {
         this.action('test', this.current());
       } else {
-        this.speed();
+        this.speedIndex = this.current();
+        this.speedMode = op;
       }
     })
   }
@@ -340,7 +336,15 @@ export struct HdyNodeInfo {
 
   build() {
     Column({ space: 12 }) {
-      if (this.choosing) {
+      if (this.speedMode && this.speedIndex >= 0) {
+        HdySpeedTest({ index: this.speedIndex, count: this.profile.nodes.length, startDirection: this.speedMode,
+          busy: this.view.testing, onClose: (): void => { this.speedMode = ''; },
+          onRun: (plan: SpeedPlan): void => {
+            this.action('speed', this.speedIndex, plan);
+            this.speedMode = '';
+          },
+          onClear: (): void => { this.action('clearSpeed', -1); } })
+      } else if (this.choosing) {
         this.sites()
       } else {
         this.facts()

@@ -515,8 +515,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       step = '读取链式代理';
       const options = await store.nativeSettings(profile, settings);
       this.routeKey = await store.measurementKey(settings);
-      const provider = !!settings.chainStatus && settings.chainStatus !== 'off' &&
-        !!settings.chainMode && settings.chainMode !== 'profile';
+      const provider = (settings.chainStatus === 'off' && !!profile.hints?.enabled.includes('chain')) ||
+        (!!settings.chainStatus && settings.chainStatus !== 'off' && !!settings.chainMode && settings.chainMode !== 'profile');
       if (this.phase !== Signal.Starting) {
         return;
       }

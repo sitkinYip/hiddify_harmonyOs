@@ -3,8 +3,13 @@ import core from 'libhiddify.so';
 import { AUTO_NODE, Measurements, noMeasurements, ProfileStore, VpnProfile } from './ProfileStore';
 import { AppSettings, chainProvider } from '../settings/SettingsStore';
 import { VpnController } from '../vpn/VpnController';
+import { SpeedPlan } from './SpeedPlan';
 
 export interface NodeView {
+  usage?: number[];
+  invalid?: number[];
+  freshDownloads?: number[];
+  freshUploads?: number[];
   values: Measurements;
   sleeping?: number[];
   excluded?: number[];
@@ -19,6 +24,7 @@ export function idleView(values: Measurements = noMeasurements()): NodeView {
 }
 
 interface Request {
+  speed?: SpeedPlan;
   op: string;
   index: number;
   content?: string;
@@ -27,6 +33,8 @@ interface Request {
 }
 
 interface Reply extends Measurements {
+  usage?: number[];
+  invalid?: number[];
   code: number;
   sleeping?: number[];
   excluded?: number[];
@@ -219,11 +227,11 @@ export class NodeSession {
     }
   }
 
-  private async request(op: string, index: number, config?: AppSettings): Promise<string> {
+  private async request(op: string, index: number, config?: AppSettings, plan?: SpeedPlan): Promise<string> {
     if (this.online) {
-      return this.controller.nodeCommand(op, index);
+      return plan ? this.controller.nodeCommand(op, index, JSON.stringify(plan)) : this.controller.nodeCommand(op, index);
     }
-    const query: Request = { op: op, index: index };
+    const query: Request = { op: op, index: index, speed: plan };
     if (op === 'test' || op === 'speed') {
       const generation = this.epoch;
       if (!config) {
@@ -231,7 +239,8 @@ export class NodeSession {
       }
       const key = await this.store.measurementKey(config);
       const active = await this.store.active();
-      if (generation !== this.epoch || active.id !== this.profile?.id) {
+      if (generation !== this.epoch || active.id !== this.profile?.id ||
+        (active.updatedAt !== undefined && active.updatedAt !== this.profile.updatedAt)) {
         throw new Error(failure(22));
       }
       query.content = active.content;
@@ -284,6 +293,8 @@ export class NodeSession {
     const distributed = this.online && result.selected === -1 && result.distributed === true;
     const recent = result.recent ?? -1;
     this.view = { values: data, active: this.online && !distributed ? result.active : -1,
+      usage: result.usage ?? this.view.usage, invalid: result.invalid ?? this.view.invalid,
+      freshDownloads: result.downloads, freshUploads: result.uploads,
       sleeping: this.online ? result.sleeping ?? [] : [], excluded: this.online ? result.excluded ?? [] : this.excluded,
       distributed: distributed, testing: result.testing,
       recent: distributed && Number.isInteger(recent) && recent >= 0 && recent < count ? recent : -1 };
@@ -299,7 +310,39 @@ export class NodeSession {
     }
   }
 
-  async run(op: string, index: number, config: AppSettings): Promise<void> {
+  private async clearSpeed(profile: VpnProfile, generation: number): Promise<void> {
+    if (this.view.testing) {
+      throw new Error(failure(23));
+    }
+    // Clear the UI process's last offline results too, so a later latency
+    // test cannot bring those speeds back into the merged view.
+    const query = JSON.stringify({ op: 'clearSpeed', index: -1 });
+    const task: Promise<string> = core.command(query);
+    const reply = JSON.parse(await task) as Reply;
+    if (reply.code !== 0) {
+      throw new Error(failure(reply.code));
+    }
+    if (this.online) {
+      const live = JSON.parse(await this.controller.nodeCommand('clearSpeed', -1)) as Reply;
+      if (live.code !== 0) {
+        throw new Error(failure(live.code));
+      }
+    }
+    if (generation !== this.epoch) {
+      throw new Error(failure(22));
+    }
+    const empty: Measurements = { delays: this.stable.delays, downloads: [], uploads: [] };
+    this.last = '';
+    this.stable = empty;
+    const current = this.view;
+    this.view = { values: empty, active: current.active, testing: false, freshDownloads: [], freshUploads: [],
+      usage: current.usage, invalid: current.invalid, sleeping: current.sleeping, excluded: current.excluded,
+      distributed: current.distributed, recent: current.recent };
+    this.update(this.view, '');
+    await this.store.clearSpeeds(profile);
+  }
+
+  async run(op: string, index: number, config: AppSettings, plan?: SpeedPlan): Promise<void> {
     const profile = this.profile;
     if (!profile || this.busy || this.loading) {
       throw new Error(failure(23));
@@ -308,6 +351,10 @@ export class NodeSession {
     this.busy = true;
     const generation = ++this.epoch;
     try {
+      if (op === 'clearSpeed') {
+        await this.clearSpeed(profile, generation);
+        return;
+      }
       // Live commands are validated by the running core. The editor's saved
       // configuration applies only to the next start and to offline tests.
       if (!this.online) {
@@ -315,6 +362,7 @@ export class NodeSession {
           throw new Error(failure(19));
         }
         const chain = config.chainStatus !== undefined && config.chainStatus !== 'off';
+        const subscriptionExit = !chain && profile.hints?.enabled.includes('chain');
         const mode = config.chainMode ?? 'profile';
         const service = chain && mode !== 'profile';
         if (service && (op === 'test' || op === 'speed')) {
@@ -328,7 +376,7 @@ export class NodeSession {
           if (this.excluded.includes(index)) {
             throw new Error('请先调整保留节点的筛选条件');
           }
-          if (service && config.chainStatus === 'extra_security' && index === -1) {
+          if ((subscriptionExit || (service && config.chainStatus === 'extra_security')) && index === -1) {
             throw new Error('使用服务商作为出口时，请先手动选择主节点');
           }
           const name = index === -1 ? AUTO_NODE : profile.nodes[index];
@@ -344,9 +392,10 @@ export class NodeSession {
       }
       let raw: string;
       try {
-        raw = await this.request(op, index, config);
+        raw = await this.request(op, index, config, plan);
       } catch (reason) {
-        throw new Error(failure((reason as Error).message === failure(26) ? 26 : 24));
+        const message = (reason as Error).message;
+        throw new Error(message === failure(22) || message === failure(26) ? message : failure(24));
       }
       if (generation !== this.epoch) {
         throw new Error(failure(22));

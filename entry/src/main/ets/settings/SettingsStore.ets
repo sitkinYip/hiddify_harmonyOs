@@ -123,6 +123,7 @@ export interface AppSettings {
   directDnsStrategy?: string;
   cnDirect?: boolean;
   blockAds?: boolean;
+  blockQuic?: boolean;
   ruleSets?: RuleSet[];
   ruleUpdateHours?: number;
   testUrl: string;
@@ -222,7 +223,7 @@ export function defaultSettings(): AppSettings {
     appMode: 'all', apps: [], mtu: 1500, ipv6: true, bypassLan: false,
     final: 'proxy', rules: [], dns: 'cloudflare', directDns: 'alidns', splitDns: false,
     fakeDns: false, dnsStrategy: 'auto', directDnsStrategy: 'auto',
-    cnDirect: false, blockAds: false, ruleSets: [], ruleUpdateHours: 120,
+    cnDirect: false, blockAds: false, blockQuic: true, ruleSets: [], ruleUpdateHours: 120,
     testUrl: 'https://cp.cloudflare.com/generate_204',
     timeoutMs: 5000, intervalSec: 600, toleranceMs: 50, concurrency: 4,
     quickItems: ['ipv6', 'apps', 'lan', 'rules']
@@ -285,6 +286,9 @@ export function copySettings(config: AppSettings): AppSettings {
   }
   if (config.systemDirect !== undefined) {
     result.systemDirect = config.systemDirect;
+  }
+  if (config.blockQuic !== undefined) {
+    result.blockQuic = config.blockQuic;
   }
   if (config.ruleOrder) {
     result.ruleOrder = config.ruleOrder.slice();
@@ -677,7 +681,7 @@ function validateRouting(config: AppSettings): string {
     !DNS_STRATEGIES.includes(normalizeDnsStrategy(config.directDnsStrategy))) {
     return '请选择有效的 DNS 解析优先级';
   }
-  if ([config.cnDirect, config.blockAds, config.systemDirect, config.splitDns, config.fakeDns].some(
+  if ([config.cnDirect, config.blockAds, config.systemDirect, config.splitDns, config.fakeDns, config.blockQuic].some(
     (v: boolean | undefined): boolean => v !== undefined && typeof v !== 'boolean')) {
     return '请检查分流开关';
   }

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -30,9 +32,15 @@ func (a *autoOutbound) trackMember(conn any, tag string, onClose N.CloseHandlerF
 	if !found {
 		return onClose
 	}
-	id := tracker.Metadata().ID
+	meta := tracker.Metadata()
+	id := meta.ID
 	a.assigned.Store(id, tag)
-	return N.AppendClose(onClose, func(error) { a.assigned.Delete(id) })
+	return N.AppendClose(onClose, func(error) {
+		if _, ok := a.assigned.LoadAndDelete(id); ok {
+			total, _ := a.used.LoadOrStore(tag, new(atomic.Int64))
+			total.(*atomic.Int64).Add(meta.Upload.Load() + meta.Download.Load())
+		}
+	})
 }
 
 type connectionRow struct {
@@ -71,10 +79,131 @@ type connectionSample struct {
 // The only state retained between samples is counters and a timestamp.
 // The lowercased profile labels are local search keys, not response fields.
 type connectionBook struct {
+	manager  *trafficcontrol.Manager
+	usage    *nodeCounters
 	previous map[uuid.UUID]connectionSample
 	labels   map[string]string
 	before   string
 	after    string
+}
+
+// The traffic manager only retains the latest 1,000 closed connections.
+// Listen while the UI sleeps and reconcile dropped events on status reads.
+// Retain bounded IDs only, never the destinations or tracker metadata.
+type nodeCounters struct {
+	mu    sync.Mutex
+	seen  map[uuid.UUID]bool
+	ring  [2048]uuid.UUID
+	next  int
+	bytes []int64
+}
+
+func newNodeCounters(n int) *nodeCounters {
+	return &nodeCounters{seen: make(map[uuid.UUID]bool), bytes: make([]int64, n)}
+}
+
+func (c *nodeCounters) add(row *trafficcontrol.TrackerMetadata, i int) {
+	if i < 0 || i >= len(c.bytes) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen[row.ID] {
+		return
+	}
+	delete(c.seen, c.ring[c.next])
+	c.ring[c.next] = row.ID
+	c.next = (c.next + 1) % len(c.ring)
+	c.seen[row.ID] = true
+	c.bytes[i] += row.Upload.Load() + row.Download.Load()
+}
+
+func (c *nodeCounters) snapshot() []int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.bytes)
+}
+
+func (p *proxySet) usageIndex(tag string) int {
+	if p.provider != nil && tag == p.provider.Tag() {
+		return p.initial
+	}
+	if suffix, ok := strings.CutPrefix(tag, proxyPrefix); ok {
+		if i, err := strconv.Atoi(suffix); err == nil && i >= 0 && i < len(p.out) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *proxySet) observeUsage(manager *trafficcontrol.Manager) {
+	if manager == nil {
+		return
+	}
+	c := newNodeCounters(len(p.out))
+	p.connections.manager = manager
+	p.connections.usage = c
+	events, done, err := manager.SubscribeEvents()
+	if err != nil {
+		return
+	}
+	// Closing the daemon's scope closes the manager observer and done.
+	go func() {
+		defer manager.UnSubscribeEvents(events)
+		for {
+			select {
+			case <-done:
+				return
+			case event := <-events:
+				if row := event.Metadata; event.Type == trafficcontrol.ConnectionEventClosed && row != nil {
+					c.add(row, p.usageIndex(row.Outbound))
+				}
+			}
+		}
+	}()
+}
+
+// The embedded core runs without a public Clash API. Read only the local
+// manager's numeric counters. An automatic group resolves after a tracker
+// was created, so use the member recorded by that exact connection.
+func (p *proxySet) nodeUsage() []int64 {
+	b := &p.connections
+	if b.manager == nil {
+		return nil
+	}
+	for _, row := range b.manager.ClosedConnections() {
+		b.usage.add(row, p.usageIndex(row.Outbound))
+	}
+	totals := b.usage.snapshot()
+	groups := make(map[string]*autoOutbound)
+	if p.balance != nil {
+		groups[balanceTag] = p.balance
+	}
+	for _, pool := range p.rulePools {
+		if pool.live != nil {
+			groups[pool.target] = pool.live
+		}
+	}
+	for _, group := range groups {
+		group.used.Range(func(tag, count any) bool {
+			if i := p.usageIndex(tag.(string)); i >= 0 {
+				totals[i] += count.(*atomic.Int64).Load()
+			}
+			return true
+		})
+	}
+	for _, row := range b.manager.Connections() {
+		tag := row.Outbound
+		if group := groups[tag]; group != nil {
+			if chosen, found := group.assigned.Load(row.ID); found {
+				tag = chosen.(string)
+			}
+		}
+		if i := p.usageIndex(tag); i >= 0 {
+			totals[i] += row.Upload.Load() + row.Download.Load()
+		}
+	}
+	return totals
 }
 
 func nodeRef(index int) string {

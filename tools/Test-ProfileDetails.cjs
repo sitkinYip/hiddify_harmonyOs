@@ -101,6 +101,61 @@ assert.equal(new ProfileDocument('not a list').rows.length, 0);
 assert.equal(new ProfileDocument('x'.repeat(1024 * 1024 + 1)).rows.length, 0);
 console.log('PASS URI editing, CRLF preservation, raw fallback and safe large-document handling');
 
+// Keep the graph intact across clean-up, duplicate, append and share. Exercising
+// the portable document cannot read a cached endpoint login or provider URL.
+const clean = new ProfileDocument(JSON.stringify({
+  route: { final: 'proxy' }, outbounds: [
+    {type:'selector',tag:'proxy',outbounds:['A','B','old'],default:'B'},
+    {type:'socks',tag:'A',server:'a.invalid',server_port:1080},
+    {tag:'B',server_port:1080,server:'a.invalid',type:'socks'},
+    {type:'hinvalid',tag:'old'},
+    {type:'trojan',tag:'main',server:'m.invalid',server_port:443,detour:'B',tls:{enabled:true}},
+    {type:'trojan',tag:'weak',server:'m.invalid',server_port:443,tls:{enabled:true,insecure:true}},
+    {type:'trojan',tag:'pinned',server:'m.invalid',server_port:443,tls:{enabled:true,insecure:true,certificate_sha256:['pin']}},
+    null
+  ], endpoints:[{type:'wireguard',tag:'ep',peers:[]}]
+}));
+assert.deepEqual([...clean.duplicates], [[2,1]]);
+assert.deepEqual(clean.unsafe,[1,2,5]);
+assert.deepEqual(clean.unreadable,[3,7]);
+const removed = clean.removals(true,true,true);
+assert.deepEqual(removed.sort(),[2,3,5,7]);
+const after = JSON.parse(clean.remove(removed,true));
+assert.deepEqual(after.outbounds[0].outbounds,['A']);
+assert.equal(after.outbounds[0].default,'A');
+assert.equal(after.outbounds[2].detour,'A');
+assert.equal(after.endpoints[0].tag,'ep');
+const savedNode = JSON.parse(clean.single(clean.rows.find(row=>row.name==='main')));
+assert.deepEqual(savedNode.outbounds.map(item=>item.tag),['main','B']);
+assert.equal(savedNode.route,undefined);
+assert.equal(savedNode.endpoints,undefined);
+const isolated = new ProfileDocument(JSON.stringify(savedNode));
+const merged = JSON.parse(isolated.append(isolated));
+assert.deepEqual(merged.outbounds.map(item=>item.tag),['main','B','main (2)','B (2)']);
+assert.equal(merged.outbounds[2].detour,'B (2)');
+assert.equal(merged.outbounds[0].detour,'B');
+assert.equal(JSON.parse(isolated.duplicate(isolated.rows[0])).outbounds[1].tag,'main (2)');
+const ep = clean.rows.find(row=>row.name==='ep');
+assert.equal(JSON.parse(clean.single(ep)).endpoints[0].tag,'ep');
+assert.equal(JSON.parse(clean.replace(ep.index,ep.text.replace('"ep"','"ep2"'))).endpoints[0].tag,'ep2');
+const oneGroup = new ProfileDocument(JSON.stringify({outbounds:[a,{type:'selector',tag:'s',outbounds:['A']}]}));
+assert.deepEqual(oneGroup.removals(false,true,false),[]);
+const detourGroup = new ProfileDocument(JSON.stringify({
+  proxies:[{...clash,name:'main','dialer-proxy':'alternates'},clash,{...clash,name:'other'}],
+  'proxy-groups':[{name:'alternates',type:'select',proxies:['first','DIRECT']}]
+}));
+const oneClash = JSON.parse(detourGroup.single({...detourGroup.rows[0]}));
+assert.deepEqual(oneClash.proxies.map(n=>n.name),['main','first']);
+assert.deepEqual(oneClash['proxy-groups'][0].proxies,['first','DIRECT']);
+const cleanPin = new ProfileDocument(JSON.stringify({outbounds:[{
+  type:'trojan',tag:'tls',tls:{enabled:true,insecure:true,certificate_sha256:[],certificate_public_key_sha256:['pin']}
+},{type:'fallback',outbounds:['tls']},null]}));
+assert.deepEqual(cleanPin.unreadable,[2]);
+assert.deepEqual(cleanPin.unsafe,[]);
+assert.equal(JSON.parse(cleanPin.replace(2,JSON.stringify(a))).outbounds[2].tag,'A');
+assert.equal(new ProfileDocument(lines.append(lines)).rows.length,6);
+console.log('PASS import, dependency-aware cleanup, endpoint and node-only export, collision-free append');
+
 const { PROTOCOLS, SCHEMA } = kits['./ProtocolSchema'];
 const samples = [];
 assert.equal(PROTOCOLS.length, 11);
@@ -124,9 +179,19 @@ function create(protocol, format) {
 }
 for (const format of ['json', 'link', 'clash']) {
   const choices = new ProtocolDraft(format).protocols();
-  assert.deepEqual(choices, PROTOCOLS.filter(name => format !== 'clash' || name !== 'snell'));
+  assert.deepEqual(choices, PROTOCOLS.filter(name => format !== 'clash' || name !== 'snell')
+    .concat(format === 'json' ? ['wireguard', 'openvpn-client', 'sstp-client'] : []));
   for (const protocol of choices) {
     const entry = create(protocol, format);
+    if (protocol === 'wireguard') {
+      entry.set('private_key', 'fake');
+      entry.set('address', '10.0.0.1/32');
+      entry.set('peers', '[{"address":"peer.invalid"}]');
+      const parsed = JSON.parse(entry.render());
+      assert.deepEqual(parsed.address, ['10.0.0.1/32']);
+      assert.equal(parsed.peers[0].address, 'peer.invalid');
+      continue;
+    }
     const result = entry.render();
     const profile = format === 'json' ? '{"outbounds":[' + result + ']}' :
       format === 'clash' ? '{"proxies":[' + result + ']}' : result;
@@ -150,7 +215,7 @@ for (const format of ['json', 'link', 'clash']) {
     assert.ok(updated.items('基本').some(f => f.key === 'server'));
   }
 }
-console.log('PASS create, edit and reopen 11 JSON, 11 link and 10 Clash JSON protocols');
+console.log('PASS create, edit and reopen 14 JSON, 11 link and 10 Clash JSON protocols');
 
 const originalOutbound = {
   type: 'vless', tag: '初始', server: 'test.invalid', server_port: 443, uuid: credentials.uuid,
@@ -183,7 +248,7 @@ draft.set('__proto__.injected', 'x');
 draft.set('detour', 'x');
 const updatedDraft = JSON.parse(draft.render());
 assert.deepEqual(updatedDraft, {
-  ...originalOutbound,
+  ...originalOutbound, detour: 'x',
   tls: { enabled: true, server_name: 'new.invalid', alpn: ['h2', 'http/1.1'], future: 3,
     utls: { enabled: true, fingerprint: 'chrome' }, reality: { enabled: true, public_key: 'example' } },
   transport: { type: 'ws', headers: { Host: ['new.invalid'] }, path: '/after' },
@@ -308,8 +373,8 @@ if (process.argv.includes('--core')) {
 // Use the same actions called by the ArkUI header, without opening a native window.
 const detail = fs.readFileSync(path.join(__dirname,
   '../entry/src/main/ets/components/HdyProfileDetails.ets'), 'utf8');
-const methods = ['setContent', 'filter', 'hours', 'auth', 'changed', 'save', 'nodeChanged',
-  'editNode', 'applyDraft', 'back', 'confirmUnlock', 'nodeSource'].map(name => {
+const methods = ['setContent', 'undo', 'filter', 'hours', 'auth', 'changed', 'save', 'nodeChanged',
+  'editNode', 'applyDraft', 'back', 'confirmUnlock', 'nodeSource', 'append', 'nodeMenu', 'cleanup', 'cleaning'].map(name => {
     const match = detail.match(new RegExp('^  private (?:async )?' + name + '\\([\\s\\S]*?^  }', 'm'));
     assert.ok(match, name);
     return match[0];
@@ -319,20 +384,58 @@ const actions = ts.transpileModule('export class Actions {\n' + methods.join('\n
 }).outputText;
 async function testingActions() {
   const ui = {};
-  const DetailPage = { Profile: 0, Share: 1, Raw: 2, Nodes: 3, Node: 4, Filter: 5 };
+  const DetailPage = { Profile: 0, Share: 1, Raw: 2, Nodes: 3, Node: 4, Filter: 5, NodeShare: 6, Clean: 7 };
   const { emptyFilter, normalizedFilter } = load('ProfileFilter');
+  let scans = [{ text: uri }], pastes = [JSON.stringify({ outbounds: [b] })];
+  const protectedContent = value => value.includes('henc://');
+  const core = {
+    async readPaste() { return pastes; },
+    async command(data) {
+      const request = JSON.parse(data);
+      assert.equal(request.op,'editDocument');
+      assert.equal(request.content,uri);
+      return JSON.stringify({code:0,document:JSON.stringify({outbounds:[a]})});
+    }
+  };
+  const { appendNodes } = load('EditorImport', {
+    'libhiddify.so': {default:core}, './ProfileDocument': {ProfileDocument},
+    './Subscription': {checkSize() {}, unwrapImport:value=>value, protectedContent}
+  });
   new Function('exports', 'DetailPage', 'ProfileDocument', 'MAX_INTERVAL_HOURS', 'authError',
-    'normalizedFilter', 'emptyFilter', 'ProtocolDraft', actions)(
-    ui, DetailPage, ProfileDocument, 8760, () => '', normalizedFilter, emptyFilter, ProtocolDraft);
+    'normalizedFilter', 'emptyFilter', 'ProtocolDraft', 'core', 'scanProfile', 'profileText', 'appendNodes',
+    'protectedContent', actions)(ui, DetailPage, ProfileDocument, 8760, () => '', normalizedFilter, emptyFilter,
+      ProtocolDraft, core, async () => scans, values => values[0], appendNodes, protectedContent);
   const saved = [];
   const form = Object.assign(new ui.Actions(), {
     label: 'profile', profile: { name: 'profile', intervalHours: 0, hasAuth: true },
     original, enabledUpdate: true, interval: '0', usingAuth: true, editAuth: false,
-    rules: emptyFilter(), originalRules: JSON.stringify(emptyFilter()),
+    rules: emptyFilter(), originalRules: JSON.stringify(emptyFilter()), hintKeys: [],
     move(page) { this.page = page; }, hint(message) { this.last = message; },
     discard(done) { this.confirm = done; }, async onSave(...args) { saved.push(args); return true; }
   });
   form.setContent(original);
+  // An ArkUI builder can retain its first primitive arguments across taps.
+  // The checkbox and row must both read the current component state.
+  const problem = detail.slice(detail.indexOf('  problem('), detail.indexOf('  cleanPage('));
+  assert.match(problem, /Checkbox\(\).select\(this.cleaning\(key\)\)/);
+  const onTap = problem.match(/\.onClick\(\(\): void => \{([\s\S]*?)\n    \}\)/);
+  const toggle = new Function('key', onTap[1]).bind(form);
+  for (const key of ['copies', 'unsafe', 'unreadable']) {
+    const before = !!form.cleaning(key);
+    toggle(key);
+    assert.equal(form.cleaning(key), !before);
+    toggle(key);
+    assert.equal(form.cleaning(key), before);
+  }
+  form.converted = false;
+  form.setContent(JSON.stringify({outbounds: [a]}));
+  form.converted = true;
+  form.setContent(JSON.stringify({outbounds: [a,b]}));
+  form.undo();
+  assert.equal(form.converted, true);
+  form.undo();
+  assert.equal(form.converted, false);
+  assert.equal(form.content, original);
   form.editNode(form.nodeRows[0]);
   form.applyDraft();
   assert.equal(form.page, DetailPage.Nodes);
@@ -349,6 +452,37 @@ async function testingActions() {
   form.applyDraft();
   assert.equal(form.page, DetailPage.Nodes);
   assert.equal(form.nodeRows.length, 4);
+  assert.equal(form.undoAvailable, true);
+  form.undo();
+  assert.equal(form.content, original);
+  assert.equal(form.undoAvailable, false);
+  form.active = true;
+  form.getUIContext = () => ({ getHostContext() { return {}; } });
+  await form.append(false);
+  assert.equal(form.nodeRows.length,4);
+  form.undo();
+  await form.append(true);
+  assert.equal(form.nodeRows.length,4);
+  form.undo();
+  scans = [];
+  await form.append(true);
+  pastes = ['henc://protected'];
+  await form.append(false);
+  assert.equal(form.content,original);
+  form.cleanCopies = true;
+  form.cleanup();
+  assert.equal(form.nodeRows.length,1);
+  form.undo();
+  form.nodeMenu('copy',form.nodeRows[0]);
+  assert.equal(form.nodeRows.length,4);
+  form.undo();
+  form.nodeMenu('share',form.nodeRows[0]);
+  assert.deepEqual(JSON.parse(form.shareBody),{outbounds:[a]});
+  form.back();
+  assert.equal(form.shareBody,'');
+  assert.equal(form.page,DetailPage.Nodes);
+  assert.equal(form.content,original);
+  console.log('PASS editor scan, paste, cancellation, restricted input, clean, copy, share and undo');
   form.setContent(original);
   form.editNode(form.nodeRows[0]);
   form.nodeForm.set('tag', 'unsaved');
@@ -364,11 +498,17 @@ async function testingActions() {
   assert.equal(saved.length, 0);
   form.interval = '48';
   await form.save();
-  assert.deepEqual(saved.pop(), ['renamed', original, 48, undefined, emptyFilter()]);
+  assert.deepEqual(saved.pop(), ['renamed', original, 48, undefined, emptyFilter(), undefined]);
   form.usingAuth = false;
   form.enabledUpdate = false;
   await form.save();
-  assert.deepEqual(saved.pop(), ['renamed', original, -1, { username: '', password: '' }, emptyFilter()]);
+  assert.deepEqual(saved.pop(), ['renamed', original, -1, { username: '', password: '' }, emptyFilter(), undefined]);
+  form.profile.hints = {enabled: []};
+  form.hintKeys = ['keepTop'];
+  await form.save();
+  assert.deepEqual(saved.pop()[5], ['keepTop']);
+  form.hintKeys = [];
+  delete form.profile.hints;
   console.log('PASS unmodified nodes, draft discard, interval limits and credential retention/removal');
   form.page = DetailPage.Filter;
   form.ruleDraft = { ...emptyFilter(), keepNames: ['US,CA', 'US,CA'], dropDuplicates: true };

@@ -26,6 +26,8 @@ type settings struct {
 	RuleOrder                              []string
 	RuleChoices                            []ruleChoice
 	SystemDirect                           bool
+	BlockQuic, ProfileTest                 bool
+	IPInfoURL                              string
 	pools                                  map[string]*rulePool
 	DNS                                    string
 	DirectDNS, RuleDir                     string
@@ -92,7 +94,14 @@ func readSettings(raw string) (settings, bool) {
 		return settings{}, false
 	}
 	u, err := url.Parse(s.TestURL)
-	if err != nil || len(s.TestURL) > 2048 || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+	if s.IPInfoURL != "" {
+		ip, e := url.Parse(s.IPInfoURL)
+		if e != nil || ip.Scheme != "https" || ip.User != nil || ip.Hostname() == "" || ip.Fragment != "" || len(s.IPInfoURL) > 2048 {
+			return settings{}, false
+		}
+	}
+	if err != nil || len(s.TestURL) > 2048 || (u.Scheme != "https" && !(s.ProfileTest && u.Scheme == "http")) ||
+		u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
 		s.MTU < 1280 || s.MTU > 1500 || s.TimeoutMs < 1000 || s.TimeoutMs > 30000 ||
 		s.IntervalSec < 30 || s.IntervalSec > 86400 || s.ToleranceMs < 0 || s.ToleranceMs > 10000 ||
 		s.Concurrency < 1 || s.Concurrency > 16 || len(s.Rules) > 128 ||
@@ -281,6 +290,9 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 			return nil, badRequest
 		}
 		dns["servers"], dns["rules"] = s.dnsPolicy(servers, policy.dns)
+		if s.BlockQuic {
+			policy.rejectProxyQUIC(s.Final == "proxy")
+		}
 		rules = append(rules, policy.sniffRules()...)
 		rules = append(rules, policy.routes...)
 	}

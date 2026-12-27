@@ -1,6 +1,7 @@
 import { common, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { picker } from '@kit.CoreFileKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { detectBarcode, scanBarcode, scanCore } from '@kit.ScanKit';
 import { BAD_LINK, readProfileFiles } from './ProfileFiles';
@@ -10,6 +11,7 @@ export interface ProfileInput {
   text: string;
   error?: string;
   fileName?: string;
+  subscriptionLink?: boolean;
 }
 
 const IMPORT_SCHEME = /^(hiddify|v2ray|v2rayn|v2rayng|clash|clashmeta|sing-box):\/\//i;
@@ -78,6 +80,17 @@ export function normalizeProfileLink(input: string): string {
   return (existing < 0 ? target : target.substring(0, existing)) + '#' + fragment;
 }
 
+export function wrappedSubscription(input: string): boolean {
+  if (!IMPORT_SCHEME.test(input.trim())) {
+    return false;
+  }
+  try {
+    return SUBSCRIPTION.test(normalizeProfileLink(input));
+  } catch {
+    return false;
+  }
+}
+
 export async function scanProfile(context: common.UIAbilityContext, album: boolean): Promise<ProfileInput[]> {
   if (!canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
     throw new Error('当前设备不支持扫码，请使用粘贴或文件导入');
@@ -105,17 +118,74 @@ export async function scanProfile(context: common.UIAbilityContext, album: boole
   return scanned([scan]);
 }
 
+// Some document providers expose only a file descriptor or a MIME type that
+// the URI decoder doesn't recognize. Feed the first frame to Scan Kit in
+// memory without ever writing subscription QR images to the cache.
+async function scanFrame(uri: string): Promise<scanBarcode.ScanResult[]> {
+  try {
+    const file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+    try {
+      const stat = await fileIo.stat(file.fd);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > 16 * 1024 * 1024) {
+        return [];
+      }
+      const source = image.createImageSource(file.fd);
+      try {
+        const size = (await source.getImageInfo(0)).size;
+        if (size.width < 16 || size.height < 16 || size.width * size.height > 32000000) {
+          return [];
+        }
+        const scale = Math.min(1, 2048 / Math.max(size.width, size.height));
+        const width = Math.floor(size.width * scale / 2) * 2;
+        const height = Math.floor(size.height * scale / 2) * 2;
+        if (width < 16 || height < 16) {
+          return [];
+        }
+        const pixel = await source.createPixelMapUsingAllocator({
+          index: 0, desiredSize: { width: width, height: height },
+          desiredPixelFormat: image.PixelMapFormat.RGBA_8888, editable: true
+        });
+        try {
+          await pixel.convertPixelFormat(image.PixelMapFormat.NV21);
+          const actual = await pixel.getImageInfo();
+          if (actual.size.width !== width || actual.size.height !== height ||
+            pixel.getPixelBytesNumber() !== width * height * 3 / 2) {
+            return [];
+          }
+          const buffer = new ArrayBuffer(width * height * 3 / 2);
+          await pixel.readPixelsToBuffer(buffer);
+          const result = await detectBarcode.decodeImage({
+            byteBuffer: buffer, width: width, height: height, format: detectBarcode.ImageFormat.NV21
+          }, { scanTypes: [scanCore.ScanType.QR_CODE], enableMultiMode: true });
+          return result.scanResults;
+        } finally {
+          await pixel.release();
+        }
+      } finally {
+        await source.release();
+      }
+    } finally {
+      await fileIo.close(file);
+    }
+  } catch {
+    throw new Error('未识别到二维码');
+  }
+}
+
 async function readImage(uri: string): Promise<ProfileInput[]> {
   if (!canIUse('SystemCapability.Multimedia.Scan.ScanBarcode')) {
     throw new Error('当前设备不支持扫码');
   }
-  let scans: scanBarcode.ScanResult[];
+  let scans: scanBarcode.ScanResult[] = [];
   try {
     scans = await detectBarcode.decode({ uri: uri }, {
       scanTypes: [scanCore.ScanType.QR_CODE], enableMultiMode: true
     });
   } catch {
-    throw new Error('未识别到二维码');
+    // Try the granted descriptor below.
+  }
+  if (!scans.length && /\.(gif|bmp|webp)(?:$|[?#])/i.test(uri)) {
+    scans = await scanFrame(uri);
   }
   return scanned(scans);
 }
@@ -128,7 +198,11 @@ function scanned(scans: scanBarcode.ScanResult[]): ProfileInput[] {
       const text = normalizeProfileLink(scan.originalValue ?? '');
       if (text && !seen.has(text)) {
         seen.add(text);
-        result.push({ name: '', text: text });
+        const item: ProfileInput = { name: '', text: text };
+        if (wrappedSubscription(scan.originalValue ?? '')) {
+          item.subscriptionLink = true;
+        }
+        result.push(item);
       }
     } catch {
       if (scans.length === 1) {
@@ -148,7 +222,8 @@ export async function pickProfiles(context: common.UIAbilityContext): Promise<Pr
   try {
     files = await new picker.DocumentViewPicker(context).select({
       maxSelectNumber: 16,
-      fileSuffixFilters: ['配置文件|.txt,.json,.yaml,.yml,.conf,.ovpn,.zip', '二维码|.png,.jpeg,.jpg', '所有文件|.*']
+      fileSuffixFilters: ['配置文件|.txt,.json,.yaml,.yml,.conf,.ovpn,.zip',
+        '二维码|.png,.jpeg,.jpg,.bmp,.gif,.webp', '所有文件|.*']
     });
   } catch {
     throw new Error('无法打开文件选择器');
@@ -211,7 +286,11 @@ export async function consumeIncoming(previewRoute: (link: string) => void): Pro
   for (const uri of incoming) {
     if (IMPORT_SCHEME.test(uri)) {
       try {
-        result.push({ name: '', text: normalizeProfileLink(uri) });
+        const item: ProfileInput = { name: '', text: normalizeProfileLink(uri) };
+        if (SUBSCRIPTION.test(item.text)) {
+          item.subscriptionLink = true;
+        }
+        result.push(item);
       } catch {
         if (incoming.length === 1) {
           throw new Error(BAD_LINK);

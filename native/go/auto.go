@@ -134,6 +134,7 @@ type autoOutbound struct {
 	recentMu   sync.Mutex   // order concurrent TUN assignments and resets, never held across a dial
 	lastMember int          // original node index + 1, zero until a flow is assigned
 	assigned   sync.Map     // live traffic manager UUID -> selected member tag
+	used       sync.Map     // member tag -> completed routed bytes (*atomic.Int64)
 }
 
 func registerAuto(ctx context.Context) bool {

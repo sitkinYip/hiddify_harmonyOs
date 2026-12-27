@@ -29,6 +29,7 @@ func coldOptions(s settings) settings {
 	s.AdsRevision, s.CNRevision, s.Final = "", "", ""
 	s.Rules, s.RuleSets, s.BestIndex, s.preferred = nil, nil, -1, ""
 	s.RuleOrder, s.SystemDirect, s.pools = nil, false, nil
+	s.BlockQuic = false
 	return s
 }
 

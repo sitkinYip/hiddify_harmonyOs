@@ -10,6 +10,7 @@ export struct HdyProfileShare {
   @Prop name: string;
   @Prop source: string;
   @Prop content: string;
+  @Prop nodeOnly: boolean = false;
   @State private link: boolean = true;
   @State private television: boolean = false;
   @State private bitmap: image.PixelMap | undefined = undefined;
@@ -163,7 +164,8 @@ export struct HdyProfileShare {
           .borderRadius(22)
           .backgroundColor(Color.White)
         }
-        Text(this.link ? '链接可能包含订阅凭据，请只分享给信任的人。' :
+        Text(this.nodeOnly ? '分享内容包含节点及其依赖，可能含密码和密钥。请只发给信任的人。' :
+          this.link ? '链接可能包含订阅凭据，请只分享给信任的人。' :
           '配置可能包含节点密码和密钥，请妥善保管。')
           .fontSize(14)
           .fontColor($r('app.color.ui_secondary'))

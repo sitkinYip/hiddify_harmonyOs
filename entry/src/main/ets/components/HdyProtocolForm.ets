@@ -2,11 +2,15 @@ import { ProtocolDraft } from '../profiles/ProtocolDraft';
 import { ProtocolField } from '../profiles/ProtocolSchema';
 
 const TITLES: Record<string, string> = {
+  'wireguard': 'WireGuard', 'openvpn-client': 'OpenVPN', 'sstp-client': 'SSTP',
   'vless': 'VLESS', 'vmess': 'VMess', 'trojan': 'Trojan', 'shadowsocks': 'Shadowsocks', 'hysteria2': 'Hysteria 2',
   'tuic': 'TUIC', 'anytls': 'AnyTLS', 'hysteria': 'Hysteria', 'snell': 'Snell', 'socks': 'SOCKS', 'http': 'HTTP'
 };
 
 const LABELS: Record<string, string> = {
+  'detour': '前置节点名称', 'address': '接口地址', 'private_key': '私钥', 'peers': '对端',
+  'servers': '服务器列表', 'workers': '工作线程', 'mtu': 'MTU', 'auth_methods': '认证方式',
+  'data_ciphers': '数据加密方式', 'eap_tls': 'EAP-TLS',
   'tag': '名称', 'name': '名称', 'server': '服务器', 'server_port': '端口', 'port': '端口', 'version': '版本',
   'uuid': 'UUID', 'username': '用户名', 'password': '密码', 'psk': '预共享密钥', 'userkey': '用户密钥',
   'method': '加密方式', 'cipher': '加密方式', 'security': '加密方式', 'scy': '加密方式', 'encryption': '加密',
@@ -93,7 +97,7 @@ function placeholder(field: ProtocolField): string {
 }
 
 function inputType(field: ProtocolField): InputType {
-  if (/(password|auth[-_]?str|auth|uuid|psk|userkey|token|secrets)$/.test(field.key)) {
+  if (/(password|auth[-_]?str|auth|uuid|psk|userkey|token|secrets|private_key)$/.test(field.key)) {
     return InputType.Password;
   }
   return field.kind === 'number' ? InputType.Number : InputType.Normal;

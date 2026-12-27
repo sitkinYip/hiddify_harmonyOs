@@ -245,13 +245,14 @@ func describeNode(index int, row option.Outbound, hidden bool) (nodeMeta, string
 }
 
 type inspectionTarget struct {
-	outbound adapter.Outbound
-	hop      adapter.Outbound
-	endToEnd bool
-	dns      adapter.DNSRouter
-	host     string
-	testURL  string
-	timeout  time.Duration
+	outbound  adapter.Outbound
+	hop       adapter.Outbound
+	endToEnd  bool
+	dns       adapter.DNSRouter
+	host      string
+	testURL   string
+	ipInfoURL string
+	timeout   time.Duration
 }
 
 func checksExit(op string, sites []string) bool {
@@ -287,7 +288,8 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 	}
 	meta, host := describeNode(index, row, hidden)
 	target := inspectionTarget{outbound: p.out[index], dns: p.dns, host: host, testURL: options.TestURL,
-		timeout: time.Duration(options.TimeoutMs) * time.Millisecond}
+		ipInfoURL: options.IPInfoURL,
+		timeout:   time.Duration(options.TimeoutMs) * time.Millisecond}
 	manager := s.running.Instance().Box().Outbound()
 	if hopTag != "" {
 		// An extra-security exit is reachable only through the selected
@@ -513,6 +515,27 @@ func (state *inspectionState) run(ctx context.Context, gen uint64, op string, si
 	release := adapter.AcquireOutbound(target.outbound)
 	defer release()
 	var measured nodeAddress
+	// ipinfo-url is optional and scoped to the selected profile. Never send
+	// a direct request or send the node's server address to this endpoint.
+	if op == "locate" && target.ipInfoURL != "" {
+		test, cancel := context.WithTimeout(ctx, target.timeout)
+		info, _, lookupErr := ipinfo.NewCustomIpApiProvider(target.ipInfoURL).GetIPInfo(test, target.outbound)
+		cancel()
+		if lookupErr == nil && info != nil {
+			ip, parseErr := netip.ParseAddr(info.IP)
+			if parseErr == nil && ip.Zone() == "" && countryField(info.CountryCode) != "" {
+				meta.Exit = nodeAddress{IP: ip.Unmap().String(), Country: countryField(info.CountryCode),
+					Region: locationField(info.Region), City: locationField(info.City), Org: locationField(info.Org)}
+				if info.ASN > 0 {
+					meta.Exit.ASN = "AS" + strconv.Itoa(info.ASN)
+				}
+				if target.host != "" {
+					meta.Server = target.lookupServer(ctx, meta.Exit)
+				}
+				return
+			}
+		}
+	}
 	err := hcore.HarmonyCheckServices(ctx, target.outbound, sites, func(report *hcore.ServiceCheckReport) error {
 		if ctx.Err() != nil {
 			return ctx.Err()

@@ -8,8 +8,28 @@ const BASICS: string[] = ['tag', 'name', 'server', 'server_port', 'port', 'uuid'
   'alter_id', 'alterId', 'packet_encoding', 'q.flow', 'q.encryption', 'q.scy', 'q.aid', 'q.v', 'q.version',
   'q.auth', 'auth-str', 'q.packetEncoding', 'q.userkey', 'plugin', 'plugin_opts', 'plugin-opts',
   'up_mbps', 'down_mbps', 'q.upmbps', 'q.downmbps', 'up', 'down', 'congestion_control', 'q.congestion_control',
-  'network', 'udp'];
+  'network', 'udp', 'address', 'private_key', 'peers', 'servers', 'auth_methods', 'data_ciphers'];
 const MANDATORY_TLS: string[] = ['tuic', 'anytls', 'hysteria', 'hysteria2'];
+const ENDPOINTS: string[] = ['wireguard', 'openvpn-client', 'sstp-client'];
+
+function endpointFields(type: string): ProtocolField[] {
+  const tag: ProtocolField = { key: 'tag', kind: 'text' };
+  if (type === 'wireguard') {
+    return [tag, { key: 'address', kind: 'list' }, { key: 'private_key', kind: 'text' },
+      { key: 'peers', kind: 'json' }, { key: 'mtu', kind: 'number', min: 576, max: 65535 },
+      { key: 'workers', kind: 'number', min: 0, max: 64 }];
+  }
+  const fields: ProtocolField[] = [tag, { key: 'server', kind: 'text' },
+    { key: 'server_port', kind: 'number', min: 1, max: 65535 }, { key: 'username', kind: 'text' },
+    { key: 'password', kind: 'text' }, { key: 'tls', kind: 'json' }, { key: 'detour', kind: 'text' }];
+  if (type === 'openvpn-client') {
+    fields.push({ key: 'servers', kind: 'json' }, { key: 'network', kind: 'text', options: ['udp', 'tcp'] },
+      { key: 'data_ciphers', kind: 'list' });
+  } else {
+    fields.push({ key: 'auth_methods', kind: 'list' }, { key: 'eap_tls', kind: 'json' });
+  }
+  return fields;
+}
 const DURATION = /^(\d+(\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h|d)$/;
 
 function section(field: ProtocolField): string {
@@ -246,6 +266,9 @@ export class ProtocolDraft {
   }
 
   protocols(): string[] {
+    if (this.format === 'json') {
+      return PROTOCOLS.concat(ENDPOINTS);
+    }
     // Hiddify 6.2.1's clash2singbox converter has no Snell mapping.
     return PROTOCOLS.filter((name: string): boolean => this.format !== 'clash' || name !== 'snell');
   }
@@ -302,6 +325,9 @@ export class ProtocolDraft {
 
   private initialize(): void {
     const protocol = this.kind;
+    if (protocol === 'wireguard') {
+      return;
+    }
     this.set(this.portKey(), protocol === 'socks' ? '1080' : (protocol === 'http' ? '8080' : '443'));
     if (protocol === 'snell') {
       this.set(this.link ? 'q.version' : 'version', '4');
@@ -328,6 +354,10 @@ export class ProtocolDraft {
   }
 
   private refresh(): void {
+    if (ENDPOINTS.includes(this.kind)) {
+      this.fields = endpointFields(this.kind);
+      return;
+    }
     if (this.link) {
       this.fields = this.link.fields;
       return;
@@ -349,6 +379,7 @@ export class ProtocolDraft {
         }
       }
     }
+    fields.push({ key: 'detour', kind: 'text' });
     this.fields = fields.filter((f: ProtocolField): boolean =>
       !(this.kind === 'anytls' && f.key === 'tcp_fast_open'));
   }
@@ -432,6 +463,15 @@ export class ProtocolDraft {
       (!this.name || this.name.length > 128 || /[\x00-\x1f\x7f@]|:\/\//.test(this.name))) {
       throw new Error('请填写有效的节点名称');
     }
+    if (this.kind === 'wireguard') {
+      if (!this.value('private_key') || !this.value('address') || !this.value('peers')) {
+        throw new Error('请填写私钥、接口地址和对端');
+      }
+      return;
+    }
+    if (this.kind === 'openvpn-client' && !this.value('server') && this.value('servers')) {
+      return;
+    }
     const host = this.value('server').trim().replace(/^\[|\]$/g, '');
     if (!host || /[\s\/@?#\\[\]]/.test(host) || (host.includes(':') && !/^[\da-f:.]+$/i.test(host))) {
       throw new Error('请检查服务器地址');
@@ -439,7 +479,7 @@ export class ProtocolDraft {
     const port = this.value(this.portKey()).trim();
     const ranges = this.value('server_ports').trim();
     const hopping = ['hysteria', 'hysteria2'].includes(this.kind);
-    if (!isPort(port) && !(hopping && ((!port && ranges) ||
+    if (!isPort(port) && !(ENDPOINTS.includes(this.kind) && !port) && !(hopping && ((!port && ranges) ||
       (this.link && port.split(',').every((p: string): boolean => validPortRange(p)))))) {
       throw new Error('端口范围为 1–65535');
     }

@@ -5,12 +5,14 @@ import core from 'libhiddify.so';
 import { AppSettings, chainProvider, databaseName, effectiveSettings, loadSettings, RuleSet } from '../settings/SettingsStore';
 import { ensureRules } from '../settings/RuleFiles';
 import { ruleVersions, RuleVersions } from '../settings/BuiltinRules';
-import { checkSize, profileSource, protectedContent, readSubscription, Subscription, unwrapImport, Usage } from './Subscription';
-import { failureStart, MAX_INTERVAL_HOURS } from './ProfileSchedule';
+import { checkSize, mayBeHttpProxy, profileSource, protectedContent, readSubscription, Subscription,
+  unwrapImport, Usage } from './Subscription';
+import { failureStart, isStale, MAX_INTERVAL_HOURS } from './ProfileSchedule';
 import { filterChoices, FilterOptions, nativeBody, normalizedFilter, ProfileFilter } from './ProfileFilter';
 import { NodeOmissions, nodeOmissions, parseFailure, profileFailure } from './ProfileReport';
 import { chosenMember, DEFAULT_KEEP, KeepKinds, keepMatches, KeepRuntime, KeepTop, keepOverride, keepSettings } from './KeepTop';
 import { nodeRegion } from '../components/NodeRegion';
+import { acceptedHints, applyProfileHints, ProfileHints, ProfileRuntime } from './ProfileOverrides';
 
 export const AUTO_NODE = '#hdy-auto#';
 
@@ -40,7 +42,7 @@ const PROBE_FIELDS: string[] = [
   'chainStatus', 'chainProfileId', 'chainNode', 'dns', 'ipv6', 'mtu', 'bypassLan', 'appMode', 'apps', 'final',
   'tlsFragment', 'tlsFragmentPackets', 'tlsFragmentSize', 'tlsFragmentSleep', 'tlsMixedSniCase',
   'tlsPadding', 'tlsPaddingSize', 'testUrl', 'timeoutMs', 'intervalSec', 'toleranceMs', 'concurrency',
-  'autoMode', 'balancerStrategy', 'transferCheck', 'uploadBytes', 'downloadBytes'
+  'autoMode', 'balancerStrategy', 'transferCheck', 'uploadBytes', 'downloadBytes', 'blockQuic'
 ];
 
 export function bestNode(delays: number[]): number {
@@ -58,6 +60,7 @@ export function noMeasurements(): Measurements {
 }
 
 export interface VpnProfile extends Usage {
+  hints?: ProfileHints;
   hasVpnLogin?: boolean;
   needsLogin?: boolean;
   keepTop?: KeepTop;
@@ -80,6 +83,7 @@ export interface VpnProfile extends Usage {
   protectedConfig?: boolean;
   // Returned only by writes. Not carried across sessions in the database.
   contentChanged?: boolean;
+  downloadNotice?: string;
 }
 
 export interface ProfileDetail {
@@ -130,6 +134,7 @@ function authHeader(source: string, auth?: ProfileAuth): string {
 // Extend the existing encrypted JSON field. Legacy rows still hold just Usage.
 // Keep credentials out of VpnProfile, sharing, validation errors and URLs.
 interface StoredUsage extends Usage {
+  hints?: ProfileHints;
   hasVpnLogin?: boolean;
   needsLogin?: boolean;
   vpnLogins?: VpnLogin[];
@@ -200,6 +205,7 @@ function retainLogins(profile: VpnProfile, parsed: ParsedNodes, saved?: StoredPr
 
 function storedUsage(profile: VpnProfile, authorization: string, logins?: VpnLogin[]): string {
   const data: StoredUsage = {
+    hints: profile.hints,
     hasVpnLogin: profile.hasVpnLogin, needsLogin: profile.needsLogin, vpnLogins: logins,
     upload: profile.upload, download: profile.download, total: profile.total, expire: profile.expire,
     pinned: profile.pinned, intervalHours: profile.intervalHours, serverHours: profile.serverHours,
@@ -221,6 +227,8 @@ function selectedNode(parsed: ParsedNodes, previous: string, keep?: KeepTop): st
 }
 
 export interface SessionProfile {
+  updatedAt?: number;
+  hints?: ProfileHints;
   hasVpnLogin?: boolean;
   keepTop?: KeepRuntime;
   protectedConfig?: boolean;
@@ -329,6 +337,8 @@ async function openStore(context: common.Context): Promise<relationalStore.RdbSt
     // measurements were introduced. Results belong to one revision only.
     await store.executeSql('CREATE TABLE IF NOT EXISTS measurements (' +
       'profile TEXT PRIMARY KEY, revision INTEGER NOT NULL, tested INTEGER NOT NULL, data TEXT NOT NULL)');
+    await store.executeSql('CREATE TABLE IF NOT EXISTS node_history (' +
+      'profile TEXT NOT NULL, node TEXT NOT NULL, picked INTEGER NOT NULL, PRIMARY KEY(profile, node))');
     return store;
   } catch {
     throw new Error('配置库初始化失败');
@@ -345,6 +355,7 @@ function summary(row: relationalStore.ResultSet): VpnProfile {
       selected: row.getString(3),
       updatedAt: row.getLong(4),
       remote: row.getLong(5) === 1,
+      hints: usage.hints,
       pinned: usage.pinned ?? false, intervalHours: usage.intervalHours ?? -1, serverHours: usage.serverHours ?? 0,
       failedSince: usage.failedSince ?? 0, lastAttempt: usage.lastAttempt ?? 0, lastFailure: usage.lastFailure ?? '',
       hasAuth: !!usage.authorization, protectedConfig: usage.protectedConfig ?? false,
@@ -376,7 +387,7 @@ async function reveal(content: string, password: string): Promise<string> {
     throw new Error(WRONG_PASSWORD);
   }
   checkSize(plain);
-  if (profileSource(plain)) {
+  if (profileSource(plain) && !mayBeHttpProxy(plain)) {
     throw new Error('加密内容是订阅链接，请向服务商索取可直接导入的配置');
   }
   return plain;
@@ -389,6 +400,9 @@ async function readNodes(sub: Subscription, filter?: ProfileFilter, password?: s
   try {
     return await parseSummary(nativeBody(sub.content, filter), !!filter);
   } catch (reason) {
+    if (sub.proxyFailure) {
+      throw new Error(sub.proxyFailure);
+    }
     if (protectedContent(sub.content)) {
       throw new Error(NEED_PASSWORD);
     }
@@ -469,6 +483,9 @@ export class ProfileStore {
           active = { id: rows.getString(0), content: vpnBody(rows.getString(1), usage), selected: rows.getString(2),
             protectedConfig: usage.protectedConfig || protectedContent(rows.getString(1)),
             nodes: JSON.parse(rows.getString(3)) as string[], bestIndex: -1 };
+          if (usage.hints) {
+            active.hints = usage.hints;
+          }
           if (usage.hasVpnLogin) {
             active.hasVpnLogin = true;
           }
@@ -476,6 +493,7 @@ export class ProfileStore {
             active.keepTop = keepSettings(usage.keepTop, usage.keepHeader);
           }
           revision = rows.getLong(4);
+          active.updatedAt = revision;
         }
       } finally {
         rows.close();
@@ -503,6 +521,9 @@ export class ProfileStore {
   // serialized value must never enter a Want, log, or the settings database.
   async nativeSettings(profile: SessionProfile, settings: AppSettings): Promise<string> {
     const config = effectiveSettings(settings);
+    if (profile.hints) {
+      applyProfileHints(config as ProfileRuntime, profile.hints);
+    }
     await ensureRules(this.context, config);
     const refs = await ruleVersions(this.context, config);
     const options = runtimeOptions(config, refs);
@@ -681,6 +702,58 @@ export class ProfileStore {
     }
   }
 
+  async clearSpeeds(profile: VpnProfile): Promise<void> {
+    const store = await this.database();
+    const args: relationalStore.ValueType[] = [profile.id, profile.updatedAt];
+    try {
+      const rows = await store.queryByStep('SELECT data FROM measurements WHERE profile=? AND revision=?', args);
+      let old: string;
+      try {
+        if (!rows.goToNextRow()) {
+          return;
+        }
+        old = rows.getString(0);
+      } finally {
+        rows.close();
+      }
+      const cached = JSON.parse(old) as CachedMeasurements;
+      cached.values.downloads = [];
+      cached.values.uploads = [];
+      await store.executeSql('UPDATE measurements SET data=? WHERE profile=? AND revision=? AND data=?',
+        [JSON.stringify(cached), profile.id, profile.updatedAt, old]);
+    } catch {
+      throw new Error('无法清除带宽测速结果');
+    }
+  }
+
+  async nodeHistory(profile: VpnProfile): Promise<number[]> {
+    const store = await this.database();
+    const history = new Map<string, number>();
+    try {
+      const rows = await store.queryByStep('SELECT node, picked FROM node_history WHERE profile=? ' +
+        'ORDER BY picked DESC LIMIT 4096', [profile.id]);
+      try {
+        while (rows.goToNextRow()) {
+          history.set(rows.getString(0), rows.getLong(1));
+        }
+      } finally {
+        rows.close();
+      }
+    } catch {
+      throw new Error('无法读取节点使用记录');
+    }
+    return profile.nodes.map((name: string): number => history.get(name) ?? 0);
+  }
+
+  async clearNodeHistory(): Promise<void> {
+    const store = await this.database();
+    try {
+      await store.executeSql('DELETE FROM node_history');
+    } catch {
+      throw new Error('无法清除节点使用记录');
+    }
+  }
+
   private async stored(id: string): Promise<StoredProfile> {
     const store = await this.database();
     try {
@@ -820,8 +893,22 @@ export class ProfileStore {
     }
   }
 
+  async saveLocalNode(parent: VpnProfile, name: string, content: string): Promise<VpnProfile> {
+    const current = await this.stored(parent.id);
+    if (current.profile.protectedConfig || parent.protectedConfig || current.profile.updatedAt !== parent.updatedAt ||
+      protectedContent(content)) {
+      throw new Error('配置不可用，请重新打开');
+    }
+    checkSize(content);
+    // Never run subscription detection or download a link when saving a node.
+    const sub: Subscription = { source: '', title: '', content, usage: { upload: 0, download: 0, total: 0, expire: 0 } };
+    const parsed = await readNodes(sub);
+    const label = await this.copyName(name.trim() || '本地节点');
+    return this.save(sub, parsed, label, '', false, undefined, name);
+  }
+
   async edit(id: string, name: string, content: string, intervalHours: number, expectedUpdatedAt: number,
-    auth?: ProfileAuth, filter?: ProfileFilter): Promise<void> {
+    auth?: ProfileAuth, filter?: ProfileFilter, enabledHints?: string[]): Promise<void> {
     const label = name.trim();
     if (!label || label.length > 100 || /[\x00-\x1f\x7f]/.test(label)) {
       throw new Error('请填写配置名称，最多 100 字');
@@ -842,9 +929,16 @@ export class ProfileStore {
       throw new Error('受保护的配置无法修改内容');
     }
     const changes: relationalStore.ValuesBucket = { label: label };
+    if (profile.hints && enabledHints && JSON.stringify(enabledHints) !== JSON.stringify(profile.hints.enabled)) {
+      if (enabledHints.includes('chain') && profile.selected === AUTO_NODE) {
+        throw new Error(MANUAL_REQUIRED);
+      }
+      profile.hints.enabled = enabledHints.slice();
+      changes['updated'] = Math.max(Date.now(), profile.updatedAt + 1);
+    }
     if (!profile.protectedConfig && (body !== saved.content || filterChanged)) {
       checkSize(body);
-      if (!body || body.includes('\0') || profileSource(body)) {
+      if (!body || body.includes('\0') || (profileSource(body) && !mayBeHttpProxy(body))) {
         throw new Error('请填写配置内容，不能填写订阅链接');
       }
       const parsed = await parseSummary(nativeBody(body, next), !!next);
@@ -888,12 +982,18 @@ export class ProfileStore {
   }
 
   async importProfile(input: string, name: string, userAgent: string = '', copy: boolean = false,
-    auth?: ProfileAuth, password?: string): Promise<VpnProfile> {
+    auth?: ProfileAuth, password?: string, subscriptionLink: boolean = false): Promise<VpnProfile> {
     const source = profileSource(input);
+    if (subscriptionLink && !source && mayBeHttpProxy(input)) {
+      throw new Error('请检查订阅链接');
+    }
     const id = source && !copy ? await this.findSource(input) : '';
     const saved = id ? await this.stored(id) : undefined;
     const authorization = auth ? authHeader(source, auth) : saved?.authorization ?? '';
-    const sub = await readSubscription(input, userAgent, authorization, this.context);
+    // Never let a failed refresh or an explicitly wrapped subscription turn
+    // the saved subscription URL into a different, local profile.
+    const sub = await readSubscription(input, userAgent, authorization, this.context,
+      !saved && !subscriptionLink && !password && /^https?:\/\//i.test(input.trim()));
     const filter = saved?.profile.filter;
     const parsed = await readNodes(sub, filter, password);
     let label = name.trim().slice(0, 100);
@@ -930,11 +1030,11 @@ export class ProfileStore {
   }
 
   private async save(sub: Subscription, parsed: ParsedNodes, label: string, authorization: string, activate: boolean,
-    saved?: StoredProfile): Promise<VpnProfile> {
+    saved?: StoredProfile, preferred: string = ''): Promise<VpnProfile> {
     const nodes = parsed.nodes;
     const previous = saved?.profile;
-    let initial = previous?.selected ?? '';
-    if (!previous && nodes.length > 1) {
+    let initial = previous?.selected ?? preferred;
+    if (!previous && activate && nodes.length > 1) {
       const settings = await loadSettings(this.context);
       if (settings.chainStatus !== 'extra_security' || (settings.chainMode ?? 'profile') === 'profile') {
         initial = AUTO_NODE;
@@ -945,6 +1045,7 @@ export class ProfileStore {
       id: previous?.id ?? util.generateRandomUUID(), name: label || previous?.name || sub.title || '本地配置',
       nodes: nodes, selected: selectedNode(parsed, initial, previous?.keepTop), omissions: parsed.omissions,
       updatedAt: now, remote: sub.source.length > 0, pinned: previous?.pinned ?? false,
+      hints: acceptedHints(sub.hints, previous?.hints),
       intervalHours: previous?.intervalHours ?? (sub.source ? 0 : -1), serverHours: sub.serverHours ?? 0,
       lastAttempt: sub.source ? now : 0, failedSince: 0, lastFailure: '', hasAuth: authorization.length > 0,
       keepHeader: sub.keepHeader, keepTop: previous?.keepTop ? keepOverride(previous.keepTop, sub.keepHeader) : undefined,
@@ -967,10 +1068,13 @@ export class ProfileStore {
         await store.executeSql('INSERT INTO profiles (' + FIELDS +
           ', source, body, chosen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [profile.id, profile.name, JSON.stringify(nodes), profile.selected, now, profile.remote ? 1 : 0,
-            usage, sub.source, sub.content, now]);
+            usage, sub.source, sub.content, activate ? now : 0]);
       } catch {
         throw new Error('配置未保存，请重试');
       }
+    }
+    if (sub.downloadNotice) {
+      profile.downloadNotice = sub.downloadNotice;
     }
     return profile;
   }
@@ -1036,6 +1140,10 @@ export class ProfileStore {
       (node !== AUTO_NODE && !current.nodes.includes(node))) {
       throw new Error('所选节点已失效，请重新选择');
     }
+    if (node === AUTO_NODE && current.hints?.enabled.includes('chain') &&
+      (await loadSettings(this.context)).chainStatus === 'off') {
+      throw new Error(MANUAL_REQUIRED);
+    }
     const store = await this.database();
     try {
       const target = new relationalStore.RdbPredicates('profiles');
@@ -1043,8 +1151,57 @@ export class ProfileStore {
       if (await store.update({ selected: node, chosen: Date.now() }, target) !== 1) {
         throw new Error('Selection changed');
       }
+      if (node !== AUTO_NODE && node !== current.selected && expected === undefined) {
+        try {
+          await store.executeSql('INSERT OR REPLACE INTO node_history (profile,node,picked) ' +
+            'SELECT id, selected, ? FROM profiles WHERE id=? AND selected=? AND updated=?',
+            [Date.now(), id, node, current.updatedAt]);
+        } catch {
+          // A history write must never roll back a successfully applied selection.
+        }
+      }
     } catch {
       throw new Error('无法保存所选节点');
+    }
+  }
+
+  async removeFailed(selected: VpnProfile[]): Promise<void> {
+    if (!selected.length) {
+      return;
+    }
+    const settings = await loadSettings(this.context);
+    const all = await this.list();
+    const now = Date.now();
+    const checks: string[] = [];
+    const bindings: relationalStore.ValueType[] = [];
+    for (const item of selected) {
+      const row = all.find(p => p.id === item.id);
+      if (!row || !isStale(row, now) || row.updatedAt !== item.updatedAt || row.id === all[0].id ||
+        row.id === settings.chainProfileId || item.failedSince !== row.failedSince) {
+        throw new Error('配置已更新，请重新打开后编辑');
+      }
+      const saved = await this.stored(item.id);
+      if (saved.profile.updatedAt !== row.updatedAt || saved.profile.failedSince !== row.failedSince) {
+        throw new Error('配置已更新，请重新打开后编辑');
+      }
+      checks.push('(id=? AND updated=? AND usage=?)');
+      bindings.push(row.id, row.updatedAt, saved.rawUsage);
+    }
+    const db = await this.database();
+    try {
+      // One statement also protects against a selection made after the dialog opened.
+      await db.executeSql('DELETE FROM profiles WHERE remote=1 AND id<>(SELECT id FROM profiles' + ORDER +
+        ' LIMIT 1) AND (' + checks.join(' OR ') + ')', bindings);
+      const ids = selected.map(row => row.id);
+      const scope = ' WHERE profile IN (' + ids.map(() => '?').join(',') +
+        ') AND profile NOT IN (SELECT id FROM profiles)';
+      await db.executeSql('DELETE FROM measurements' + scope, ids);
+      await db.executeSql('DELETE FROM node_history' + scope, ids);
+      if ((await this.list()).some(row => selected.some(p => p.id === row.id))) {
+        throw new Error('配置已更新，请重新打开后编辑');
+      }
+    } catch {
+      throw new Error('无法删除配置');
     }
   }
 
@@ -1052,6 +1209,7 @@ export class ProfileStore {
     const store = await this.database();
     try {
       await store.executeSql('DELETE FROM measurements WHERE profile=?', [id]);
+      await store.executeSql('DELETE FROM node_history WHERE profile=?', [id]);
       await store.executeSql('DELETE FROM profiles WHERE id=?', [id]);
     } catch {
       throw new Error('无法删除配置');

@@ -30,7 +30,11 @@ compile('ProfileReport')(report);
 const schedule = {};
 compile('ProfileSchedule')(schedule, () => ({}), Date);
 const settings = {};
-compile('../settings/SettingsStore')(settings, () => ({}), Date);
+const ark = {url: {URL: {parseURL: input => new URL(input)}}, util: {generateRandomUUID:randomUUID,
+  TextEncoder: {create: () => ({encodeInto: s => new TextEncoder().encode(s)})}}};
+compile('../settings/SettingsStore')(settings, id => id === '@kit.ArkTS' ? ark : {}, Date);
+const overrides = {};
+compile('ProfileOverrides')(overrides, id => id === '@kit.ArkTS' ? ark : settings, Date);
 
 const url = 'https://profiles.invalid/list?token=PRIVATE_TOKEN';
 const names = ['East', "West's node"];
@@ -113,6 +117,13 @@ function fixture() {
     }
   };
   const core = {
+    async command(raw) {
+      const command = JSON.parse(raw);
+      if (command.op !== 'profileFetch' || !api.fallback) throw Error('unsupported command');
+      const request = JSON.parse(command.content);
+      api.lastBackup = request;
+      return JSON.stringify({code: 0, fetch:api.fallback});
+    },
     async unlock(body, password) {
       return password === 'TEST_PASSWORD' && body.startsWith('henc://') ? 'PRIVATE_LOCAL' : '';
     },
@@ -138,6 +149,9 @@ function fixture() {
           filtered: parsed.nodes.length - nodes.length });
       }
       switch (body) {
+        case 'http://user:pass@server.invalid:8080#Demo':
+        case 'https://server.invalid:443?sni=example.invalid#Demo':
+          return JSON.stringify({code:0,nodes:['Demo']});
         case 'PRIVATE_VPN':
         case 'PRIVATE_VPN_CHANGED':
           return JSON.stringify({code:0,nodes:names,vpn:[{protocol:'sstp-client',name:'local.invalid',
@@ -182,6 +196,7 @@ function fixture() {
       './KeepTop': keep,
       '../components/NodeRegion': nodeRegion,
       './ProfileIdentity': { subscriptionHwid: async () => api.testHwid ?? '' },
+      './ProfileOverrides': overrides,
       '@kit.NetworkKit': { http }, 'libhiddify.so': { default: core }, './Subscription': subscription
     };
     const resolve = id => {
@@ -239,6 +254,47 @@ function persisted({ contentChanged, ...summary }) {
 }
 
 async function main() {
+  await check('manual node history and clearing speeds are isolated from profiles and pings', async app => {
+    const current = await app.ui.importProfile('PRIVATE_ORIGINAL', 'Current');
+    const other = await app.ui.importProfile('PRIVATE_UPDATED', 'Other');
+    await app.ui.select(current.id, names[1]);
+    const restarted = app.process().profiles;
+    const history = await restarted.nodeHistory(current);
+    assert.equal(history[0],0);
+    assert.ok(history[1] > 0);
+    assert.ok((await restarted.nodeHistory(other)).every(t => t === 0));
+    const values = {delays:[11,99],downloads:[1234,5000],uploads:[1800,3000]};
+    await restarted.remember(current, values, 'local');
+    await restarted.remember(other, values, 'local');
+    await restarted.clearSpeeds(current);
+    assert.deepEqual(await app.ui.measurements(current.id,current.updatedAt,'local'),
+      {delays:values.delays,uploads:[],downloads:[]});
+    assert.deepEqual(await app.ui.measurements(other.id,other.updatedAt,'local'),values);
+    assert.deepEqual(await app.ui.nodeHistory(current),history);
+    await app.ui.select(other.id, other.nodes[1]);
+    assert.ok((await restarted.nodeHistory(other))[1] > 0);
+    await app.ui.clearNodeHistory();
+    assert.ok((await restarted.nodeHistory(current)).every(t => t === 0));
+    assert.ok((await restarted.nodeHistory(other)).every(t => t === 0));
+    await app.ui.select(current.id, names[1]);
+    assert.equal((await restarted.active()).selected,names[1]);
+    await app.ui.select(current.id,names[0]);
+    await app.ui.remove(current.id);
+    assert.equal(app.db.prepare('SELECT count(*) AS n FROM node_history').get().n,0);
+    assert.equal((await restarted.active()).id,other.id);
+  });
+  await check('save only the chosen node as a local copy without changing the active subscription', async app => {
+    const source = await app.ui.importProfile('PRIVATE_ORIGINAL', 'Primary');
+    const node = source.nodes[1];
+    const saved = await app.ui.saveLocalNode(source, node, 'PRIVATE_ORIGINAL');
+    assert.equal(saved.remote, false);
+    assert.equal(saved.selected, node);
+    assert.equal((await app.extension.active()).id, source.id);
+    assert.equal((await app.ui.detail(saved.id)).source, '');
+    await assert.rejects(app.ui.saveLocalNode(source, node, 'henc://PRIVATE_SEALED'));
+    await assert.rejects(app.ui.saveLocalNode({...source, updatedAt: 0}, node, 'PRIVATE_ORIGINAL'));
+    assert.equal((await app.ui.list()).length, 2);
+  });
   await check('Keep Top cannot leave selected node outside hand or kind filters; refresh falls back safely', async app => {
     const original = await app.ui.importProfile('PRIVATE_FLAGS', 'Synthetic');
     const kinds = await app.ui.keepKinds(original);
@@ -475,6 +531,104 @@ async function main() {
     await fails(sub.readSubscription('https://user:PRIVATE_PASS@profiles.invalid'), /检查订阅链接/);
   });
 
+  await check('single HTTP proxy and subscription distinction, no credential probing', async app => {
+    const ambiguous = 'https://server.invalid:443?sni=example.invalid#Demo';
+    const credentials = 'http://user:pass@server.invalid:8080#Demo';
+    for (const link of [credentials, ambiguous, 'http://h:80/', 'https://[2001:db8::1]:443/?allow-insecure=0']) {
+      assert.ok(app.sub.mayBeHttpProxy(link));
+    }
+    for (const link of ['https://h', 'http://h:0', 'http://h:80/path', 'https://h:443?token=X',
+      'https://h:65536', 'https://h:443?tls=1&key=X', 'https://h:77?%ZZ']) {
+      assert.equal(app.sub.mayBeHttpProxy(link), false);
+    }
+    assert.equal((await app.ui.importProfile(credentials, '')).remote, false);
+    assert.equal(app.requests.length, 0);
+    app.expectedRequests = 7;
+    app.replies.push(response('', {}, 407),response('', {}, 407),response('', {}, 403),
+      response('<html>login</html>'),response('PRIVATE_ORIGINAL'),response('', {}, 407),response(''));
+    const proxy = await app.ui.importProfile(ambiguous, '');
+    assert.equal(proxy.remote, false);
+    assert.match(proxy.downloadNotice, /HTTP 代理/);
+    await app.ui.edit(proxy.id, 'Proxy', ambiguous, -1, proxy.updatedAt);
+    await fails(app.ui.importProfile(ambiguous, '', '', false, undefined, undefined, true), /HTTP 407/);
+    await fails(app.ui.importProfile(ambiguous, ''), /HTTP 403/);
+    await fails(app.ui.importProfile(ambiguous, ''), /网页/);
+    const sub = await app.ui.importProfile(ambiguous, '');
+    assert.equal(sub.remote, true);
+    await fails(app.ui.refresh(sub.id), /HTTP 407/);
+    await fails(app.ui.importProfile(ambiguous, ''), /有效内容/);
+    assert.equal((await app.ui.detail(sub.id)).content, 'PRIVATE_ORIGINAL');
+  });
+
+  await check('core fallback and provider metadata reach the same validated profile path', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(transportError, transportError, transportError);
+    const test = 'https://check.invalid/204';
+    app.fallback = {status:200, problem:0, body:'PRIVATE_ORIGINAL', via:'fragment',
+      header:{'connection-test-url':test, 'fragment':'tlshello,4-6,1-4', 'block-quic':'false'}};
+    const sub = await app.sub.readSubscription(url);
+    assert.equal(sub.hints.test, test);
+    assert.equal(sub.hints.quicOff, true);
+    assert.equal(sub.hints.size, '4-6');
+    assert.equal(sub.downloadNotice, '已用分片连接下载');
+    assert.equal(app.lastBackup.source, url);
+    assert.equal(app.lastBackup.auth, '');
+    app.fallback = {status:0, problem:2};
+    await fails(app.ui.importProfile('https://server.invalid:443?sni=example.invalid#Demo', ''), /域名/);
+    app.fallback = {status:401, problem:0, header:{'www-authenticate':'Basic realm="local"'}};
+    await fails(app.ui.importProfile(url, ''), /用户名和密码/);
+    assert.equal((await app.ui.list()).length, 0);
+  });
+
+  await check('subscription grants follow the exact destination and stay scoped to the session', async app => {
+    const headers = {'connection-test-url':'https://test.invalid/old', 'ipinfo-url':'https://geo.invalid/old',
+      'extra-security':'warp', fragment:'tlshello,4-8,2-4', 'block-quic':'false'};
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL', headers),
+      response('PRIVATE_UPDATED', {...headers, 'connection-test-url':'https://test.invalid/new',
+        'ipinfo-url':'https://geo.invalid/new', 'extra-security':'psiphon'}));
+    const p = await app.ui.importProfile(url, 'Sample');
+    const cfg = app.settings = settings.defaultSettings();
+    const before = JSON.stringify(cfg);
+    const runtime = async () => JSON.parse(await app.extension.nativeSettings(await app.extension.active(), cfg));
+    assert.equal((await runtime()).ipInfoUrl, undefined);
+    const save = () => app.ui.edit(p.id, p.name, 'PRIVATE_ORIGINAL', p.intervalHours, p.updatedAt,
+      undefined, undefined, ['test','ip','chain','fragment','quic']);
+    await fails(save(), /手动选择/);
+    await app.ui.select(p.id, names[0]);
+    await save();
+    const live = await runtime();
+    assert.equal(live.ipInfoUrl, headers['ipinfo-url']);
+    assert.equal(live.testUrl, headers['connection-test-url']);
+    assert.equal(live.blockQuic, false);
+    assert.equal(live.tlsFragmentSize, '4-8');
+    assert.equal(live.chainStatus, 'extra_security');
+    assert.equal(live.chainMode, 'warp_auto');
+    assert.equal(JSON.stringify(cfg), before);
+    const refreshed = await app.ui.refresh(p.id);
+    assert.deepEqual(refreshed.hints.enabled, ['fragment','quic']);
+    assert.equal((await runtime()).ipInfoUrl, undefined);
+    assert.equal(overrides.subscriptionOrigin('https://example.invalid:9443/a?token=private'),
+      'https://example.invalid:9443');
+    assert.equal(overrides.subscriptionOrigin('https://user@example.invalid/'), '');
+    assert.equal(overrides.parseProfileHints({'ipinfo-url':'http://geo.invalid/', fragment:'tlshello,9999,10'}), undefined);
+  });
+
+  await check('stale cleanup cannot delete the active profile, a chain hop or newer data', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(...Array.from({length:3}, () => response('PRIVATE_ORIGINAL')));
+    for (const suffix of ['A','B','C']) await app.ui.importProfile(url + suffix, suffix);
+    app.db.exec("UPDATE profiles SET usage=json_set(usage,'$.failedSince',1) WHERE remote=1");
+    const [active, other, stale] = await app.ui.list();
+    app.settings = {chainProfileId:other.id};
+    await fails(app.ui.removeFailed([active]), /配置已更新/);
+    await fails(app.ui.removeFailed([other]), /配置已更新/);
+    await fails(app.ui.removeFailed([{...stale, updatedAt:0}]), /配置已更新/);
+    assert.equal((await app.ui.list()).length, 3);
+    await app.ui.removeFailed([stale]);
+    assert.deepEqual((await app.ui.list()).map(p => p.id), [active.id, other.id]);
+  });
+
   await check('download options, header precedence, fragment and host fallback', async app => {
     app.expectedRequests = 3;
     app.replies.push(response('  PRIVATE_ORIGINAL\n', {
@@ -483,7 +637,7 @@ async function main() {
     }), response('PRIVATE_UPDATED'), response('PRIVATE_UPDATED', { 'profile-title': url }));
     const imported = await app.sub.readSubscription('hiddify://import/' + encodeURIComponent(url + '#unused'));
     assert.deepEqual(imported, { source: url, title: '测试配置', content: 'PRIVATE_ORIGINAL', usage, serverHours: 0,
-      keepHeader: undefined });
+      keepHeader: undefined, hints: undefined, downloadNotice: undefined });
     assert.equal((await app.sub.readSubscription(url + '#A%20B')).title, 'A B');
     assert.equal((await app.sub.readSubscription(url)).title, 'profiles.invalid');
     for (const { source, options } of app.requests) {
@@ -640,7 +794,7 @@ async function main() {
     await fails(app.ui.select(remote.id, 'Missing'), /失效/);
     const restarted = app.process().profiles;
     assert.deepEqual(await restarted.active(), { id: remote.id, selected: names[1], content: 'PRIVATE_ORIGINAL',
-      nodes: names, bestIndex: -1, protectedConfig: false });
+      updatedAt: remote.updatedAt, nodes: names, bestIndex: -1, protectedConfig: false });
     const local = await restarted.importProfile('PRIVATE_LOCAL', '');
     assert.equal(local.remote, false);
     await fails(restarted.refresh(local.id), /本地配置/);
@@ -656,9 +810,9 @@ async function main() {
     assert.equal(duplicate.selected, names[1]);
     assert.equal((await app.ui.list()).length, 2);
     assert.equal((await app.extension.active()).id, remote.id);
-    await app.ui.refresh(remote.id);
+    const replacement = await app.ui.refresh(remote.id);
     assert.deepEqual(await app.extension.active(), { id: remote.id, selected: 'South', content: 'PRIVATE_REPLACED',
-      nodes: ['South'], bestIndex: -1, protectedConfig: false });
+      updatedAt: replacement.updatedAt, nodes: ['South'], bestIndex: -1, protectedConfig: false });
     await app.ui.remove(remote.id);
     assert.equal((await app.extension.active()).id, local.id);
     await app.ui.remove(local.id);
@@ -755,7 +909,7 @@ async function main() {
     app.beforeUpdate = () => app.db.prepare('UPDATE profiles SET selected=? WHERE id=?').run(names[1], original.id);
     await fails(app.ui.refresh(original.id), /未保存/);
     assert.deepEqual(await app.extension.active(), { id: original.id, content: 'PRIVATE_ORIGINAL', selected: names[1],
-      nodes: names, bestIndex: -1, protectedConfig: false });
+      updatedAt: original.updatedAt, nodes: names, bestIndex: -1, protectedConfig: false });
   });
 
   await check('server schedule, inline metadata and provider header precedence', async app => {

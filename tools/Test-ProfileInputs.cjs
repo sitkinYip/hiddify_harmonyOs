@@ -10,6 +10,7 @@ const ts = require(path.join(process.env.DEVECO_SDK_HOME,
   'default/openharmony/ets/build-tools/ets-loader/node_modules/typescript'));
 const root = path.join(__dirname, '../entry/src/main');
 const files = new Map(), signals = [];
+let byFrame = false, released = 0;
 let capable = true, photos = [], reads = 0, closes = 0, selected = [], qr = [], cancelled = false;
 const ctx = {};
 const zlib = {
@@ -47,6 +48,22 @@ const fileIo = {
   close() { ++closes; }
 };
 const kits = {
+  '@kit.ImageKit': { image: {
+    PixelMapFormat: {RGBA_8888: 3, NV21: 8},
+    createImageSource() {
+      return {
+        getImageInfo: () => ({size:{width:101,height:103}}),
+        createPixelMapUsingAllocator(opts) {
+          assert.deepEqual(opts.desiredSize, {width:100,height:102});
+          return {convertPixelFormat: n => assert.equal(n,8), getImageInfo: () => ({size:opts.desiredSize}),
+            getPixelBytesNumber: () => 15300,
+            readPixelsToBuffer: buffer => assert.equal(buffer.byteLength,15300),
+            release: () => { released++; }};
+        },
+        release: () => { released++; }
+      };
+    }
+  } },
   '@kit.BasicServicesKit': { zlib },
   '@kit.ArkTS': { util: { TextDecoder: { create: () => ({
     decodeToString: bytes => new TextDecoder().decode(bytes)
@@ -63,8 +80,12 @@ const kits = {
       if (cancelled) throw { code: 1000500002 };
       return { originalValue: qr[0] };
     } },
-    detectBarcode: { decode({ uri }) {
+    detectBarcode: { ImageFormat:{NV21:0}, decodeImage(input) {
+      assert.equal(input.format,0); assert.equal(input.byteBuffer.byteLength,15300);
+      return {scanResults: qr.map(originalValue => ({originalValue}))};
+    }, decode({ uri }) {
       assert.ok(uri.startsWith('file://'));
+      if (byFrame) throw Error('format not supported by URI decoder');
       return qr.map(originalValue => ({ originalValue }));
     } }
   },
@@ -92,7 +113,7 @@ const { scanProfile, normalizeProfileLink: normalize, receiveProfileWant: incomi
   pickProfiles: pick } = load('ProfileInputs');
 const source = 'https://profiles.invalid/demo?query=a%2Bb+xyz&flag=1';
 const encoded = encodeURIComponent(source);
-const single = text => [{ name: '', text }];
+const single = text => [{ name: '', text, subscriptionLink: true }];
 
 // A regular ZIP: local file headers, central directory and end record.
 function zip(members) {
@@ -193,6 +214,22 @@ async function run() {
   console.log('PASS camera, gallery, duplicates, unsupported devices, cancellation and image file opens');
 
   const doc = 'file://docs/storage/Users/currentUser/Download/';
+  for (const type of ['com.microsoft.bmp','general.gif','com.sitkinyip.hiddify.webp']) {
+    assert.ok(links.some(link => link.type === type && link.linkFeature === 'FileOpen'));
+  }
+  qr = ['hiddify://import/' + source];
+  selected = ['QR.BMP', 'QR.gif', 'QR.WebP'].map(f => doc + f);
+  assert.deepEqual((await pick(ctx)).map(item => [item.fileName,item.text,item.subscriptionLink]),
+    ['QR.BMP','QR.gif','QR.WebP'].map(name => [name, source, true]));
+  console.log('PASS BMP, GIF, WebP picker and wrapped QR sources');
+  byFrame = true;
+  selected.forEach(uri => files.set(uri,Buffer.alloc(100)));
+  assert.equal((await pick(ctx)).filter(r => r.text === source).length,3);
+  assert.equal(released,6);
+  assert.equal(reads,closes);
+  byFrame = false;
+  console.log('PASS Image Kit first-frame path, NV21 bytes and handle release');
+  selected = [];
   const file = doc + 'Demo%20Profile.txt';
   files.set(file, Buffer.from('\ufeff' + source + '\n'));
   incoming({ action, uri: file });

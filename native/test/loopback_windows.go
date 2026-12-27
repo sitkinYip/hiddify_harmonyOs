@@ -320,6 +320,10 @@ func run() error {
 }
 
 func main() {
+	if err := testProfileFetch(); err != nil {
+		fmt.Fprintln(output, err)
+		os.Exit(1)
+	}
 	if err := testBlocker(); err != nil {
 		fmt.Fprintln(output, err)
 		os.Exit(1)

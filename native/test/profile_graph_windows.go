@@ -41,6 +41,29 @@ func testProfileGraph() error {
  {"type":"direct","tag":"direct"}]}`, exit.Addr().(*net.TCPAddr).Port, entry.Addr().(*net.TCPAddr).Port)
 	cfg, _ := readSettings("")
 	cfg.TestURL = target.URL + "/generate_204"
+	shared := editDocument(request{Content: body, Query: "Chain"})
+	if shared.Code != ok || !strings.Contains(shared.Document, "§hide§Entry") ||
+		strings.Contains(shared.Document, "Site") || strings.Contains(shared.Document, `"type":"direct"`) {
+		return errors.New("single node included unrelated config or lost a required detour")
+	}
+	if nodes, code := parseNodes(shared.Document); code != ok || len(nodes) != 1 || nodes[0].Tag != "Chain" {
+		return fmt.Errorf("single node is not a usable profile %d", code)
+	}
+	if editDocument(request{Content: vpnLoginPrefix + body}).Document != "" ||
+		editDocument(request{Content: body, Query: "unknown"}).Document != "" {
+		return errors.New("editor accepted a private frame or unknown node")
+	}
+	for _, req := range []request{
+		{Content: "proxies:\n  - {name: local, type: socks5, server: 127.0.0.1, port: 1080}\n", ID: "yaml"},
+		{Content: "socks://127.0.0.1:1080#local"},
+		{Content: `{"outbounds":[{"protocol":"socks","tag":"local","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}`},
+	} {
+		doc := editDocument(req)
+		if nodes, code := parseNodes(doc.Document); code != ok || len(nodes) == 0 {
+			return fmt.Errorf("editor round trip %s %d/%d", req.ID, doc.Code, code)
+		}
+	}
+	fmt.Fprintln(output, "Editor: single node dependency closure, private input rejection, Clash YAML, Xray and URI conversions passed")
 	for i, input := range []string{body, filterPrefix + `{"keepNames":["Chain"]}` + "\n" + body} {
 		nodes, code := parseNodes(input)
 		if code != ok || len(nodes) != 2-i || nodes[0].Tag != []string{"Site", "Chain"}[i] {

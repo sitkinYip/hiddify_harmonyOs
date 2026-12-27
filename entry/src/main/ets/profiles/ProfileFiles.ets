@@ -188,7 +188,7 @@ export async function readProfileFiles(uris: string[], normalize: (text: string)
     const fileName = displayName(uri);
     const name = fileName.replace(/\.[^.]+$/, '').substring(0, 80);
     try {
-      if (/\.(png|jpe?g)$/i.test(fileName) || uri.startsWith('file://media/Photo/')) {
+      if (/\.(png|jpe?g|bmp|gif|webp)$/i.test(fileName) || uri.startsWith('file://media/Photo/')) {
         const codes = await readImage(uri);
         for (let index = 0; index < codes.length; ++index) {
           const code = codes[index];
@@ -212,6 +212,9 @@ export async function readProfileFiles(uris: string[], normalize: (text: string)
         throw new Error(READ_ERROR);
       }
       const input: ProfileInput = { name: name, text: text };
+      if (/^https?:\/\//i.test(text) && !/^https?:\/\//i.test(content)) {
+        input.subscriptionLink = true;
+      }
       if (reportEach) {
         input.fileName = fileName;
       }

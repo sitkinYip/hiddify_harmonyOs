@@ -61,6 +61,67 @@ async function check(name, run) {
   console.log('PASS', name);
 }
 async function main() {
+  const plans = {};
+  const code = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/profiles/SpeedPlan.ets'), 'utf8');
+  new Function('exports', ts.transpileModule(code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText)(plans);
+  const {planSpeed, signalBars, isUnreadable, compareSpeeds} = plans;
+  const candidates = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10];
+  const delays = [500, -1, 11, 50, 0, 1, 400, 11, 85, 500, 65000];
+  assert.deepEqual(planSpeed(-1, 11, candidates, delays, 'both', 50, 5),
+    {count:5,total:500,plan:{direction:'both',size:50,fastest:[2,7,3,8,6]}});
+  assert.equal(planSpeed(-1, 11, candidates, [], 'upload', 1, 5).count, 0);
+  for (const limit of [0,10,20,50]) {
+    for (const size of [1,5,10,50]) {
+      const plan = planSpeed(-1, 11, candidates, delays, 'download', size, limit);
+      assert.equal(plan.plan.mask, '11111011111');
+      assert.equal(plan.total, 10 * size);
+      assert.equal(planSpeed(1, 11, [], [], 'both', size, limit).total, 2 * size);
+    }
+  }
+  assert.equal(signalBars(299), 3);
+  assert.equal(signalBars(300), 2);
+  assert.equal(signalBars(800), 1);
+  assert.equal(signalBars(-1), 0);
+  assert.equal(isUnreadable('http', [], 0), false);
+  assert.equal(isUnreadable('Invalid: unsupported option', [], 0), true);
+  assert.equal(isUnreadable('vmess', [1], 1), true);
+  assert.ok(compareSpeeds(0, 1, [100, 500], [100, 0]) < 0);
+  assert.ok(compareSpeeds(0, 1, [100, 500], [100, 500]) > 0);
+  console.log('PASS fastest answered, cached speed ties, transfer amounts, signal and invalid config filters');
+  await check('a refreshed subscription cannot spend the previous node’s transfer budget', async (app, session) => {
+    app.store.active = async () => ({ ...profile, updatedAt: 2, content: 'NEW' });
+    await assert.rejects(session.run('speed', 1, {}, {direction:'both',size:50}), /已取消/);
+    assert.equal(app.offline.length, 0);
+  });
+  await check('speed plan, queued and active state, clearing preserves pings and cancels stale speeds', async (app,session) => {
+    const plan = {direction:'both',size:1,mask:'11'};
+    app.replies.push(response({testing:true,downloads:[-2,-3],uploads:[-3,-3]}),
+      response({downloads:[70,50],uploads:[15,65],delays:[9,20]}));
+    await session.run('speed',-1,{},plan);
+    assert.deepEqual(app.offline[0].speed, plan);
+    assert.deepEqual(app.views.at(-1).values.downloads,[-2,-3]);
+    assert.deepEqual(app.views.at(-1).values.uploads,[-3,-3]);
+    assert.equal(app.writes.length, 0);
+    await app.tick();
+    app.replies.push(response({}));
+    app.store.clearSpeeds = async p => { assert.equal(p.id, 'one'); app.cleared = true; };
+    await session.run('clearSpeed',-1,{});
+    assert.equal(app.cleared,true);
+    assert.deepEqual(app.views.at(-1).values, {delays:[9,20],downloads:[],uploads:[]});
+    session.connect(true);
+    app.replies.push(response({testing:true,usage:[1200,200],invalid:[1],downloads:[-2,-3]}));
+    await session.run('speed',-1,{},plan);
+    assert.deepEqual(app.live.at(-1),['speed',-1,JSON.stringify(plan)]);
+    assert.deepEqual(app.views.at(-1).usage,[1200,200]);
+    assert.deepEqual(app.views.at(-1).invalid,[1]);
+    await assert.rejects(session.run('clearSpeed', -1, {}), /正在测速/);
+    app.replies.push(response({}), response({}), response({}));
+    await app.tick();
+    await session.run('clearSpeed', -1, {});
+    assert.deepEqual(app.live.at(-1),['clearSpeed',-1]);
+  });
   await check('Keep Top uses only the live core, wake does not change selection or persist sleeping state', async (app, session) => {
     await assert.rejects(session.run('wake',1,{}), /断开/);
     assert.deepEqual(app.offline, []);
