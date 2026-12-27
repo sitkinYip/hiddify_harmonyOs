@@ -1,5 +1,10 @@
 import { AppSettings, autoModeLabel, RouteRule, QUICK_ITEMS, copySettings, resetNetworkSettings, newRule, validateSettings,
-  defaultIdentity, SubscriptionIdentity, copyRule, showKillSwitchQuick } from './SettingsStore';
+  defaultIdentity, SubscriptionIdentity, copyRule, showKillSwitchQuick, routingKeys, removeStaleChoices } from './SettingsStore';
+import { editableRule, FILE_LABELS, routeItems, RouteItem, RULE_ACTIONS, RULE_ACTION_NAMES, setRouteEnabled, parseProxyExpression,
+  routeFilters, resetRoutes } from './RouteModel';
+import { isBuiltinName } from './RuleExchange';
+import { HdyRuleGroup } from './RuleGroupsEditor';
+import { HdyRouteTransfer } from './RouteTransfer';
 import { HdyKillSwitch, KILL_ROSE } from './KillSwitchEditor';
 import { HdyRuleSetsEditor } from './RuleSetsEditor';
 import { HdyRuleLibraryEditor } from './RuleLibraryEditor';
@@ -20,7 +25,7 @@ export function parentSection(section: string, quick: boolean = false): string {
   if (section === 'chainProfile' || section === 'chainNode') {
     return 'chain';
   }
-  if (section === 'rule' || section === 'sets' || section === 'library' || (!quick && section === 'apps')) {
+  if (['rule', 'sets', 'library', 'group', 'exchange'].includes(section) || (!quick && section === 'apps')) {
     return 'routing';
   }
   if (section === 'test') {
@@ -34,7 +39,10 @@ export struct SettingsPage {
   @Prop config: AppSettings;
   @Prop profiles: VpnProfile[] = [];
   @Prop quick: boolean = false;
+  @Prop routeLink: string = '';
   @Prop connected: boolean = false;
+  @Prop showOldStores: boolean = false;
+  onRemoveOldStores?: () => void;
   @Link section: string;
   onSave: (data: AppSettings, identity?: SubscriptionIdentity) => Promise<boolean> =
     async (_data: AppSettings): Promise<boolean> => false;
@@ -44,7 +52,9 @@ export struct SettingsPage {
   onLogs?: () => void;
   onClose?: () => void;
   @State private editing: RouteRule = newRule();
-  @State private orderPreview: RouteRule[] = [];
+  @State private orderPreview: RouteItem[] = [];
+  @State private groupFilter: string = '';
+  private duplicateKey: string = '';
   @State private errorText: string = '';
   @State private pending: boolean = false;
   private selfBundle: string = '';
@@ -54,6 +64,7 @@ export struct SettingsPage {
   }
 
   private navigate(next: string): void {
+    this.routeLink = '';
     this.errorText = '';
     this.getUIContext().animateTo({ duration: 205, curve: Curve.EaseOut }, (): void => {
       this.section = next;
@@ -148,42 +159,52 @@ export struct SettingsPage {
     });
   }
 
-  private edit(rule: RouteRule, duplicate: boolean = false): void {
+  private edit(rule: RouteRule, duplicate: string = ''): void {
     this.editing = copyRule(rule);
+    this.duplicateKey = duplicate;
     if (duplicate) {
       this.editing.id = newRule().id;
+      this.editing.enabled = false;
       this.editing.name = this.editing.name.slice(0, 75) + ' 副本';
     }
     this.navigate('rule');
   }
 
   private commitRule(rule: RouteRule): void {
+    if (isBuiltinName(rule.name)) {
+      this.errorText = '此名称已由内置规则使用，请换一个名称';
+      return;
+    }
     const next = copySettings(this.config);
     const index = next.rules.findIndex((item: RouteRule): boolean => item.id === rule.id);
     if (index === -1) {
+      next.ruleOrder = routingKeys(next);
+      next.ruleOrder.splice(next.ruleOrder.indexOf(this.duplicateKey) + 1, 0, 'rule:' + rule.id);
       next.rules.push(rule);
     } else {
       next.rules[index] = rule;
     }
+    removeStaleChoices(next);
     this.publish(next, true);
   }
 
   private move(from: number, to: number): void {
+    const order = routingKeys(this.config);
     if (this.pending || from === to || from < 0 || to < 0 ||
-      from >= this.config.rules.length || to >= this.config.rules.length) {
+      from >= order.length || to >= order.length) {
       return;
     }
     const next = copySettings(this.config);
-    const item = next.rules.splice(from, 1)[0];
-    next.rules.splice(to, 0, item);
+    order.splice(to, 0, order.splice(from, 1)[0]);
+    next.ruleOrder = order;
     // ArkUI requires the drag target order synchronously inside onMove.
     // Until the write completes, keep the old persisted order for rollback.
-    this.orderPreview = next.rules;
+    this.orderPreview = routeItems(next);
     this.persist(next, false);
   }
 
   private ruleIndex(id: string): number {
-    return this.config.rules.findIndex((rule: RouteRule): boolean => rule.id === id);
+    return routingKeys(this.config).indexOf(id);
   }
 
   private shift(id: string, delta: number): void {
@@ -201,6 +222,8 @@ export struct SettingsPage {
         action: (): void => {
           const next = copySettings(this.config);
           next.rules = next.rules.filter((rule: RouteRule): boolean => rule.id !== id);
+          next.ruleOrder = routingKeys(next);
+          removeStaleChoices(next);
           this.publish(next);
         }
       }
@@ -220,6 +243,8 @@ export struct SettingsPage {
       case 'auto': return '自动选择';
       case 'test': return '连接测试';
       case 'routing': return '路由';
+      case 'group': return '规则节点组';
+      case 'exchange': return '导入与导出';
       case 'apps': return '分应用路由';
       case 'rule': return this.config.rules.some((rule: RouteRule): boolean =>
         rule.id === this.editing.id) ? '编辑规则' : '添加规则';
@@ -254,7 +279,7 @@ export struct SettingsPage {
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.ui_text'))
         .layoutWeight(1)
-      if (this.section === 'routing' && this.config.rules.length > 0) {
+      if (this.section === 'routing') {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.plus')).fontSize('23vp').fontColor([$r('app.color.ui_accent')])
         }
@@ -264,6 +289,15 @@ export struct SettingsPage {
         .accessibilityText('添加规则')
         .id('hdy-rule-plus')
         .onClick((): void => this.edit(newRule()))
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.more')).fontSize('21vp').fontColor([$r('app.color.ui_text')])
+        }
+        .width(44).height(44).backgroundColor(Color.Transparent)
+        .accessibilityText('路由操作').id('hdy-route-more')
+        .bindMenu([
+          { value: '导入与导出', action: (): void => this.navigate('exchange') },
+          { value: '恢复默认规则', action: (): void => this.resetRules() }
+        ])
       } else if (this.section === '' && this.quick) {
         Button('自定义')
           .fontSize(14)
@@ -400,19 +434,100 @@ export struct SettingsPage {
       .margin({ left: 4, top: 8, bottom: 12 })
   }
 
-  private toggleRule(id: string, enabled: boolean): void {
-    const next = copySettings(this.config);
-    const index = this.ruleIndex(id);
-    if (index >= 0 && next.rules[index].enabled !== enabled) {
-      next.rules[index].enabled = enabled;
-      this.publish(next);
+  private resetRules(): void {
+    this.getUIContext().showAlertDialog({
+      title: '恢复默认规则？',
+      message: '将删除自定义路由和节点组，保留已下载的规则集并停用。局域网和国内流量将直连。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '恢复', fontColor: $r('app.color.ui_error'),
+        action: (): void => this.publish(resetRoutes(this.config)) }
+    });
+  }
+
+  private toggleId(key: string): string {
+    switch (key) {
+      case 'builtin:blockAds': return 'hdy-setting-ads';
+      case 'builtin:bypassRegion': return 'hdy-setting-cn';
+      case 'builtin:bypassLan': return 'hdy-setting-lan';
+      case 'builtin:systemDirect': return 'hdy-setting-system';
+      default: return 'hdy-route-switch-' + this.ruleIndex(key);
     }
   }
 
-  private summaryText(rule: RouteRule): string {
-    const parts = [EGRESS_NAMES[EGRESS.indexOf(rule.outbound)]];
+  private toggleRule(key: string, enabled: boolean): void {
+    const next = copySettings(this.config);
+    setRouteEnabled(next, key, enabled);
+    this.publish(next);
+  }
+
+  // A ForEach row can survive edits to conditions hidden by its summary.
+  // Re-read by stable key so opening or copying it never restores old data.
+  private openItem(key: string, duplicate: boolean = false): void {
+    const item = routeItems(this.config).find(row => row.key === key);
+    if (!item) {
+      return;
+    }
+    if (duplicate) {
+      this.edit(editableRule(item), item.key);
+      return;
+    }
+    if (item.rule) {
+      this.edit(item.rule);
+    } else if (item.set) {
+      this.navigate('sets');
+    } else {
+      const source = editableRule(item);
+      const matches = source.ipCidrs.concat(source.domainSuffixes);
+      if (item.key === 'builtin:blockAds') {
+        matches.push(...FILE_LABELS.slice(3));
+      } else if (item.key === 'builtin:bypassRegion') {
+        matches.push(...FILE_LABELS.slice(0, 3));
+      }
+      this.getUIContext().showAlertDialog({
+        title: item.name,
+        message: RULE_ACTION_NAMES[RULE_ACTIONS.indexOf(source.outbound)] + ' · 内置规则\n' + matches.join('\n'),
+        primaryButton: { value: '关闭', action: (): void => {} },
+        secondaryButton: { value: '复制为自定义规则', action: (): void => this.openItem(key, true) }
+      });
+    }
+  }
+
+  private groupSummary(filter: string): string {
+    if (this.config.chainStatus === 'extra_security') {
+      return '落地代理已启用，使用主代理';
+    }
+    const choice = this.config.ruleChoices?.find(c => c.profile === this.profiles[0]?.id && c.filter === filter);
+    switch (choice?.mode) {
+      case 'node': return this.profiles[0]?.nodes.includes(choice.node) ? choice.node : '原节点已移除，使用默认策略';
+      case 'balance': return '负载均衡';
+      case 'auto': return '自动选择';
+      default: return '默认策略';
+    }
+  }
+
+  private summaryText(item: RouteItem): string {
+    if (item.set) {
+      return '规则集 · ' + RULE_ACTION_NAMES[RULE_ACTIONS.indexOf(item.set.outbound)];
+    }
+    if (!item.rule) {
+      switch (item.key) {
+        case 'builtin:bypassLan': return '本地网络直连';
+        case 'builtin:systemDirect': return '华为账号、推送和系统更新';
+        case 'builtin:bypassRegion': return this.config.killSwitch && !this.config.killSwitchCustomRouting ?
+          '断网保护已暂停国内直连' : '大陆域名和 IP · 开启时启用 DNS 分流';
+        default: return '拒绝广告域名';
+      }
+    }
+    const rule = item.rule;
+    const parts = [RULE_ACTION_NAMES[RULE_ACTIONS.indexOf(rule.outbound)]];
+    if (rule.proxyFilter) {
+      parts.push(parseProxyExpression(rule.proxyFilter).text);
+    }
     if (rule.network !== 'all') {
       parts.push(rule.network.toUpperCase());
+    }
+    if (rule.ruleSets?.length) {
+      parts.push(rule.ruleSets.length + ' 个规则集');
     }
     const matches = rule.domains.concat(rule.domainSuffixes, rule.domainKeywords, rule.ipCidrs, rule.ports,
       rule.domainRegexes ?? [], rule.sourceIPCidrs ?? [], rule.sourcePorts ?? [], rule.protocols ?? []);
@@ -423,7 +538,7 @@ export struct SettingsPage {
   }
 
   @Builder
-  ruleRow(rule: RouteRule) {
+  ruleRow(rule: RouteItem) {
     Row({ space: 8 }) {
       SymbolGlyph($r('sys.symbol.line_3_horizontal'))
         .fontSize('18vp')
@@ -445,7 +560,7 @@ export struct SettingsPage {
       .alignItems(HorizontalAlign.Start)
       .constraintSize({ minHeight: 44 })
       .justifyContent(FlexAlign.Center)
-      .onClick((): void => this.edit(rule))
+      .onClick((): void => this.openItem(rule.key))
       Row() {
         Toggle({ type: ToggleType.Switch, isOn: rule.enabled })
           .selectedColor($r('app.color.ui_accent'))
@@ -453,9 +568,9 @@ export struct SettingsPage {
           .focusable(false)
           .hitTestBehavior(HitTestMode.None)
       }
-      .height(46)
+      .height(46).id(this.toggleId(rule.key))
       .accessibilityText(rule.enabled ? '停用规则' : '启用规则')
-      .onClick((): void => this.toggleRule(rule.id, !rule.enabled))
+      .onClick((): void => this.toggleRule(rule.key, !rule.enabled))
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.more')).fontSize('21vp').fontColor([$r('app.color.ui_text')])
       }
@@ -463,13 +578,14 @@ export struct SettingsPage {
       .backgroundColor(Color.Transparent)
       .width(44)
       .height(44)
+      .id('hdy-rule-more-' + this.ruleIndex(rule.key))
       .bindMenu([
-        { value: '编辑', action: (): void => this.edit(rule) },
-        { value: '上移', enabled: this.ruleIndex(rule.id) > 0, action: (): void => this.shift(rule.id, -1) },
-        { value: '下移', enabled: this.ruleIndex(rule.id) + 1 < this.config.rules.length,
-          action: (): void => this.shift(rule.id, 1) },
-        { value: '复制', action: (): void => this.edit(rule, true) },
-        { value: '删除', action: (): void => this.remove(rule.id) }
+        { value: rule.rule || rule.set ? '编辑' : '查看', action: (): void => this.openItem(rule.key) },
+        { value: '上移', enabled: this.ruleIndex(rule.key) > 0, action: (): void => this.shift(rule.key, -1) },
+        { value: '下移', enabled: this.ruleIndex(rule.key) + 1 < routingKeys(this.config).length,
+          action: (): void => this.shift(rule.key, 1) },
+        { value: '复制', action: (): void => this.openItem(rule.key, true) },
+        { value: '删除', enabled: !!rule.rule, action: (): void => this.remove(rule.key.slice(5)) }
       ])
     }
     .width('100%')
@@ -483,15 +599,6 @@ export struct SettingsPage {
       ListItem() {
         Column() {
           this.appRoute()
-          HdySetting({ label: '国内直连', icon: $r('sys.symbol.network_acceleration'),
-            summary: this.config.killSwitch && !this.config.killSwitchCustomRouting ?
-              '断网保护已暂停国内直连。可在保护设置中允许自定义分流。' :
-              '中国大陆域名和 IP 直连，开启时同步启用 DNS 分流',
-            switchRow: true, checked: this.config.cnDirect ?? false,
-            onSwitch: (next: boolean): void => this.changeSwitch('china', next) }).id('hdy-setting-cn')
-          HdySetting({ label: '拦截广告', icon: $r('sys.symbol.lock'),
-            switchRow: true, checked: this.config.blockAds ?? false,
-            onSwitch: (next: boolean): void => this.changeSwitch('ads', next) }).id('hdy-setting-ads')
           HdySetting({ label: '内置规则库', icon: $r('sys.symbol.arrow_clockwise'),
             summary: !this.config.ruleUpdateHours ? '手动更新' :
               (this.config.ruleUpdateHours === 24 ? '每天更新' : '每 ' + this.config.ruleUpdateHours / 24 + ' 天更新'),
@@ -499,7 +606,6 @@ export struct SettingsPage {
           HdySetting({ label: '自定义规则集', icon: $r('sys.symbol.doc_text'),
             summary: this.config.ruleSets?.length ? this.config.ruleSets.length + ' 个自定义规则集' : '导入 JSON 或 SRS',
             onOpen: (): void => this.navigate('sets') }).id('hdy-setting-sets')
-          this.lanRoute()
           Divider().color($r('app.color.ui_divider')).margin({ top: 10 })
           this.caption('路由规则')
           if (this.config.rules.length === 0) {
@@ -521,15 +627,27 @@ export struct SettingsPage {
         }
         .width('100%')
       }
-      ForEach(this.orderPreview.length > 0 ? this.orderPreview : this.config.rules, (rule: RouteRule) => {
+      ForEach(this.orderPreview.length > 0 ? this.orderPreview : routeItems(this.config), (rule: RouteItem) => {
         ListItem() {
           this.ruleRow(rule)
         }
-      }, (rule: RouteRule): string => rule.id + (rule.enabled ? '1' : '0') + rule.name + this.summaryText(rule))
+      }, (rule: RouteItem): string => rule.key + (rule.enabled ? '1' : '0') + rule.name + this.summaryText(rule))
       .onMove((from: number, to: number): void => this.move(from, to))
       ListItem() {
         Column() {
           Divider().color($r('app.color.ui_divider')).margin({ top: 10 })
+          if (this.profiles.length > 0 && routeFilters(this.config).length) {
+            this.caption('规则节点组')
+            ForEach(routeFilters(this.config), (filter: string, index: number) => {
+              HdySetting({ label: parseProxyExpression(filter).text, icon: $r('sys.symbol.network_acceleration'),
+                summary: this.groupSummary(filter),
+                onOpen: (): void => {
+                  this.groupFilter = filter;
+                  this.navigate('group');
+                } }).id('hdy-rule-group-' + index)
+            }, (filter: string): string => filter + ':' + this.groupSummary(filter))
+            Divider().color($r('app.color.ui_divider')).margin({ top: 10 })
+          }
           this.outboundChoice()
         }
         .width('100%')
@@ -586,6 +704,11 @@ export struct SettingsPage {
       switchRow: true, checked: this.config.haptics ?? false,
       onSwitch: (next: boolean): void => this.changeSwitch('haptics', next) })
       .id('hdy-setting-haptics')
+    if (!this.quick && this.showOldStores) {
+      HdySetting({ label: '删除旧加密库', icon: $r('sys.symbol.trash'), iconTint: KILL_ROSE,
+        onOpen: (): void => { this.onRemoveOldStores?.(); } })
+        .id('hdy-setting-remove-old')
+    }
   }
 
   @Builder
@@ -704,7 +827,17 @@ export struct SettingsPage {
           onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)
       } else if (this.section === 'rule') {
-        HdyRuleEditor({ initial: this.editing, onCommit: (rule: RouteRule): void => this.commitRule(rule) })
+        HdyRuleEditor({ initial: this.editing, sets: this.config.ruleSets ?? [],
+          nodes: this.profiles[0]?.nodes ?? [], chained: this.config.chainStatus === 'extra_security',
+          onCommit: (rule: RouteRule): void => this.commitRule(rule) })
+          .layoutWeight(1)
+      } else if (this.section === 'group' && this.profiles.length > 0) {
+        HdyRuleGroup({ config: this.config, profile: this.profiles[0], filter: this.groupFilter,
+          onCommit: (next: AppSettings): void => this.publish(next, true) })
+          .layoutWeight(1)
+      } else if (this.section === 'exchange') {
+        HdyRouteTransfer({ config: this.config, selfBundle: this.selfBundle, onSave: this.onSave, link: this.routeLink,
+          onDone: (): void => this.back() })
           .layoutWeight(1)
       } else if (this.section === 'apps') {
         HdyAppsEditor({ config: this.config, selfBundle: this.selfBundle,

@@ -9,6 +9,18 @@
       "value": "#EFEEF6"
     },
     {
+      "name": "ui_modal_surface",
+      "value": "#F5FAF8FF"
+    },
+    {
+      "name": "ui_modal_mask",
+      "value": "#5912182D"
+    },
+    {
+      "name": "ui_modal_edge",
+      "value": "#CCFFFFFF"
+    },
+    {
       "name": "ui_text",
       "value": "#1B1B21"
     },

@@ -19,6 +19,7 @@ function load(file, imports) {
   return exports;
 }
 const settings = load('settings/SettingsStore', {
+  '@kit.CoreFileKit': {},
   '@kit.AbilityKit': {}, '@kit.ArkTS': {util:{generateRandomUUID:()=>'example-rule'}}, '@kit.ArkData': {}
 });
 const api = load('profiles/NetworkChecks', {'../settings/SettingsStore':settings});

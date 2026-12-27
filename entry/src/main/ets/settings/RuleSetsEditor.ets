@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { AppSettings, RuleSet, copySettings, validTarget } from './SettingsStore';
+import { AppSettings, RuleSet, copySettings, validTarget, referenceRevision, routingKeys } from './SettingsStore';
 import { HdyChoice, HdyField, HdySetting, EGRESS, EGRESS_NAMES } from './SettingsWidgets';
 import { discardRules, importRules, pickRuleFile } from './RuleFiles';
 
@@ -91,19 +91,33 @@ export struct HdyRuleSetsEditor {
           staged = await importRules(ctx, name, outbound, uri, url);
           staged.enabled = old?.enabled ?? true;
           if (old) {
+            referenceRevision(next, old.file, staged.file);
             sets[index] = staged;
           } else {
             sets.push(staged);
+            next.ruleOrder?.unshift('set:' + staged.file);
           }
         }
       } else if (operation === 'toggle') {
         old.enabled = !old.enabled;
       } else if (operation === 'delete') {
+        if (next.rules.some(rule => rule.ruleSets?.includes(file))) {
+          throw new Error('请先在引用此规则集的规则中取消勾选');
+        }
+        next.ruleOrder = next.ruleOrder?.filter((key: string): boolean => key !== 'set:' + file);
         sets.splice(index, 1);
       } else {
         const destination = operation === 'up' ? index - 1 : index + 1;
         if (destination < 0 || destination >= sets.length) {
           return;
+        }
+        if (next.ruleOrder) {
+          const order = routingKeys(next);
+          const a = order.indexOf('set:' + file);
+          const b = order.indexOf('set:' + sets[destination].file);
+          order[a] = order[b];
+          order[b] = 'set:' + file;
+          next.ruleOrder = order;
         }
         sets.splice(index, 1);
         sets.splice(destination, 0, old);

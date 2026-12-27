@@ -31,12 +31,22 @@ Copy-Item -LiteralPath "$PSScriptRoot\bandwidth_windows.go" -Destination "$dest\
 Copy-Item -LiteralPath "$PSScriptRoot\chain_windows.go" -Destination "$dest\chain_fixture.go" -Force
 Copy-Item -LiteralPath "$PSScriptRoot\provider_windows.go" -Destination "$dest\provider_fixture.go" -Force
 $files = @("$dest\loopback.go", "$dest\control.go", "$dest\bandwidth.go", "$dest\chain_fixture.go", "$dest\provider_fixture.go")
-foreach ($name in 'routing','coverage','management','fake_dns','policy','udp','metadata','connections','routeprobe','keeptop','checks') {
+Copy-Item -LiteralPath "$native\journal.go","$PSScriptRoot\journal_windows.go" -Destination $dest -Force
+$files += "$dest\journal.go", "$dest\journal_windows.go"
+foreach ($name in 'routing','coverage','management','fake_dns','policy','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers') {
     Copy-Item -LiteralPath "$PSScriptRoot\${name}_windows.go" -Destination "$dest\${name}_fixture.go" -Force
     $files += "$dest\${name}_fixture.go"
 }
 foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','subscription.go','settings.go','routing.go','rulesets.go','policy_dns.go','management.go','chain.go','provider.go','probes.go','command.go','auto.go','reload.go','metadata.go','connections.go','routeprobe.go','keeptop.go','checks.go') {
     Copy-Item -LiteralPath "$native\$name" -Destination "$dest\$name" -Force
+    $files += "$dest\$name"
+}
+Copy-Item -LiteralPath "$native\routegroups.go" -Destination "$dest\routegroups.go" -Force
+$files += "$dest\routegroups.go"
+Copy-Item -LiteralPath "$PSScriptRoot\profile_graph_windows.go" -Destination $dest -Force
+$files += "$dest\profile_graph_windows.go"
+foreach ($name in 'profile_graph.go','vpn_login.go') {
+    Copy-Item -LiteralPath "$native\$name" -Destination $dest -Force
     $files += "$dest\$name"
 }
 Push-Location -LiteralPath $core
@@ -49,7 +59,7 @@ try {
     Copy-Item -LiteralPath "$native\identity.go","$PSScriptRoot\identity_windows_test.go" -Destination $dest -Force
     go test -mod=readonly -trimpath -buildvcs=false -count=1 -v "$dest\identity.go" "$dest\identity_windows_test.go"
     if ($LASTEXITCODE) { throw 'Installation identity tests failed.' }
-    $tags = ((Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }) -split '=')[1].Trim()
+    $tags = ((Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }) -split '=')[1].Trim() + ',with_openvpn,with_sstp'
     $overlay = & "$root\tools\Core-Overlay.ps1" -Core $core -OutDir $dest
     go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags -o "$dest\loopback.exe" @files
     if ($LASTEXITCODE) { throw 'Host test build failed.' }

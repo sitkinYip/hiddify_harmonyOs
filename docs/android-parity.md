@@ -1,13 +1,13 @@
 # Hiddify Android v6.2.1 → HarmonyOS 功能对照清单
 
-2026-12-26 复核。基准为 [GitHub 通用版 Android 手机端 v6.2.1](https://github.com/hiddify/hiddify-app/releases/tag/v6.2.1)（预发布，App [51df8c8](https://github.com/hiddify/hiddify-app/tree/51df8c8fff8b2fc1b7a7d40cf83c8da3a3cc66f5)）。该标签锁定的 [Core bb574df](https://github.com/hiddify/hiddify-core/tree/bb574df75ae6f703420e1748657eecc2e9fff9ce) 与本项目一致。
+2026-12-27 复核。基准为 [GitHub 通用版 Android 手机端 v6.2.1](https://github.com/hiddify/hiddify-app/releases/tag/v6.2.1)（预发布，App [51df8c8](https://github.com/hiddify/hiddify-app/tree/51df8c8fff8b2fc1b7a7d40cf83c8da3a3cc66f5)）。该标签锁定的 [Core bb574df](https://github.com/hiddify/hiddify-core/tree/bb574df75ae6f703420e1748657eecc2e9fff9ce) 与本项目一致。
 
 本次按[手机页面入口](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/core/router/go_router/routing_config_notifier.dart)、平台条件和核心调用核对当前 ArkUI、ArkTS、Go 工作区，结合[已有真机及离线记录](proxy.md#验证记录)。未安装 Android APK 逐屏实测。按意外直连风险、日常使用频率和功能依赖排序，同级从上往下做。编号对应待办组，包含部分实现和待验证的项目。
 
 | 优先级 | 待办组数 | 优先解决的问题 |
 | --- | ---: | --- |
 | P0 | 0 | 原 3 组已实现并完成[关键路径真机复测](proxy.md#断网保护连接中应用设置与导入结果)，保留平台边界说明 |
-| P1 | 4 | 04–09 已接入。10–13 为分应用名单、规则分组与排序、订阅结构与独立端点、核心日志与诊断包 |
+| P1 | 0 | 04–13 已接入。分应用、规则组、端点和诊断包的[验收记录](proxy.md#分应用名单规则组端点和诊断包)区分真机、受控对端和脚本测试 |
 | P2 | 11 | 测速和编辑是否方便、复杂分流和链式代理能否按需配置 |
 | P3 | 7 | 高级网络能力、其他协议、外观与系统集成 |
 
@@ -31,15 +31,15 @@ Android 的[阻断服务](https://github.com/hiddify/hiddify-app/blob/v6.2.1/and
 | 07 | [路由试算](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/connections/widget/route_test_card.dart) | **已接入**。[活动连接中的试算卡片](../entry/src/main/ets/components/HdyRouteTest.ets)接收域名、IP、端口或链接，可指定包名及 TCP / UDP。展示 DNS 回答、解析服务器、命中规则、拒绝原因和出站链。试算可触发 DNS 查询，嗅探结果需用真实连接复核 |
 | 08 | [泄漏检查](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/leak_test/widget/leak_test_page.dart)与[断开时网络检查](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/network-check.md) | **已接入**。[首页盾牌](../entry/src/main/ets/components/HdyLeakTest.ets)可对比直连、IPv4 / IPv6、DNS、STUN 和分流例外，提供服务选择、浏览器检测入口、时区提示和 BT 客户端检测。断开时按需检查 HTTP、两类 DNS、TLS、QUIC 和 IPv6。检测触发和第三方请求范围见[说明](proxy.md#路由试算与泄漏检查) |
 | 09 | [大订阅 Keep Top](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/proxy/keep_top) | **已接入**。[每份订阅](../entry/src/main/ets/components/HdyKeepTop.ets)可保留最快 N 个、有响应、手选或全部节点，支持地区、延迟上限、协议、传输、REALITY、快速筛选和够数即停。用户和订阅均未指定时[默认保留 5 个](https://github.com/hiddify/hiddify-app/blob/v6.2.1/lib/features/profile/data/profile_parser.dart#L822-L831)。[核心](../native/go/keeptop.go)负责休眠、复测、补位、固定和唤醒 |
-| 10 | [分应用名单](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/app_based_routing/overview) | **部分**。已有名称和包名搜索、图标勾选、自定义应用。补「仅代理」和「绕过」分别保存名单、停用后恢复、按地区推荐和排除、导入导出已选包名及清空。导入应用目录与导入选中名单分开 |
-| 11 | [规则分组与排序](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/route_rules) | **部分**。现有规则、自定义规则集和内置规则按[固定层次](advanced-routing.md)匹配。补混合排序、规则内引用规则集、按名称筛选节点组、各组独立选节点、规则整套导入导出及重置。按包名匹配单条连接依赖系统提供来源 |
-| 12 | [订阅结构与独立端点](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/profiles.md) | **部分**。当前提取 11 类独立出站。先补带依赖的出站、可用的组和端点引用、独立 WireGuard、OpenVPN、SSTP，以及凭据提示、证书确认和更新后保留用户选择。能在文件选择器选中 .ovpn 不代表能连接 |
-| 13 | [核心日志与诊断包](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/logs-and-diagnostics.md) | **部分**。已有最近 150 条本次运行事件，可筛选、暂停、清空。补核心日志、来源和级别、容量、单条复制、限时跟踪、启动后查看上次异常及本地脱敏导出。外发报告另行决定 |
+| 10 | [分应用名单](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/app_based_routing/overview) | **已接入**。[仅代理与绕过](../entry/src/main/ets/settings/AppRouting.ets)分别保存手选和排除，支持停用恢复、按地区推荐、每日刷新、本地匹配、导入导出和清空。安装目录使用[本机快照](proxy.md#应用清单) |
+| 11 | [规则分组与排序](https://github.com/hiddify/hiddify-app/tree/v6.2.1/lib/features/route_rules) | **已接入**。[混合排序、规则集引用和规则节点组](advanced-routing.md#匹配顺序)，支持按订阅固定节点、自动或均衡、规则整套导入导出及重置。无法保证识别来源的进程和包名条件会明确拒绝导入 |
+| 12 | [订阅结构与独立端点](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/profiles.md) | **已接入**。[订阅依赖图](../native/go/profile_graph.go)保留可用的组、出站和隐藏转接。独立 WireGuard、OpenVPN、SSTP 客户端支持导入，登录和证书确认按端点隔离。保留仍有效的用户选择，凭据不随分享导出 |
+| 13 | [核心日志与诊断包](https://github.com/hiddify/hiddify-app/blob/v6.2.1/docs/logs-and-diagnostics.md) | **已接入**。[日志页](../entry/src/main/ets/components/HdyLog.ets)提供来源、级别、容量、搜索、暂停、单条复制、清空、10 分钟跟踪和上次异常提示。[本地诊断包](proxy.md#日志与诊断)只记录结构化摘要，无自动外发 |
 
 **实现依赖**
 
 - 06 由[进程内流量管理器](../native/go/connections.go)返回逐连接数据，保持外部 Clash API 关闭。真机和回环覆盖范围见[记录](proxy.md#连接健康出口和活动连接实测)。
-- 12 需要同时检查[构建标签](../tools/Build-Core.ps1#L42-L57)和解析入口。鸿蒙只取 [CORE_TAGS](https://github.com/hiddify/hiddify-core/blob/v6.2.1/Makefile#L18-L41)，OpenVPN、SSTP 等在另列的 PROTOCOL_TAGS 中，WireGuard 则已有构建标签但缺独立端点接入。
+- 12 使用[构建脚本](../tools/Build-Core.ps1)在发布版 CORE_TAGS 上增加 with_openvpn 和 with_sstp。WireGuard 使用原有标签。客户端端点与组的解析、组装、转接和认证分别验证，其他协议范围仍见 26。
 
 ## P2　提升节点管理、配置兼容和网络控制
 

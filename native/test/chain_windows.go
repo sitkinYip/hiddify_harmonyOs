@@ -133,9 +133,13 @@ func checkChain(mode string, shared bool, target string) error {
 		return errors.New("offline scan did not start")
 	}
 	offline, err := awaitResults()
-	if err != nil || len(offline.Delays) != expected+2 || offline.Delays[expected] <= 0 ||
+	if err != nil {
+		return fmt.Errorf("offline chain scan: %w", err)
+	}
+	if len(offline.Delays) != expected+2 || offline.Delays[expected] <= 0 ||
 		offline.Delays[expected+1] != -1 || hits.Load() == 0 {
-		return errors.New("offline scan used the wrong chain")
+		return fmt.Errorf("offline chain: expected member %d, delays %v, first hop reached %d times",
+			expected, offline.Delays, hits.Load())
 	}
 	s, code := openWithSettings(1, body, autoTag, os.TempDir(), options())
 	if code != ok {

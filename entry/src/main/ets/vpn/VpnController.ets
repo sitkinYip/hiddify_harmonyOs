@@ -1,12 +1,12 @@
 import { ApplicationStateChangeCallback, common, Want } from '@kit.AbilityKit';
-import { util } from '@kit.ArkTS';
+import { process, util } from '@kit.ArkTS';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HttpsProbe, TunnelStats } from './HttpsProbe';
 import { NodeClient } from './NodeCommands';
 import { holdOwner, releaseOwner } from './VpnOwner';
-import { COMMAND, Signal, STATUS, listen, notify, unlisten, vpnWant } from './VpnChannel';
+import { COMMAND, Signal, STATUS, listen, notify, unlisten, validVpnId, vpnWant } from './VpnChannel';
 
 export enum VpnState {
   Idle,
@@ -37,6 +37,9 @@ function observeAuthorization(receive: (granted: boolean) => void): void {
 }
 
 export class VpnController {
+  onVpnLogin?: (raw: string, session: string) => void;
+  private loginSession: string = '';
+  private loginRetry: string = '';
   private nodes: NodeClient = new NodeClient();
   private app?: common.ApplicationContext;
   private foreground: boolean = true;
@@ -56,6 +59,7 @@ export class VpnController {
   private session: string = '';
   private subscriber?: commonEventManager.CommonEventSubscriber;
   private authorization?: (granted: boolean) => void;
+  private ownerChallenge: string = '';
   private probe?: HttpsProbe;
   private checkingStart: boolean = false;
   private providerPending: boolean = false;
@@ -104,6 +108,7 @@ export class VpnController {
   }
 
   detach(): void {
+    this.cancelLoginRetry();
     this.restartSession = '';
     this.generation++;
     try {
@@ -132,6 +137,7 @@ export class VpnController {
       return;
     }
     const session = util.generateRandomUUID();
+    this.cancelLoginRetry();
     this.session = session;
     this.change(VpnState.Starting);
     this.deadline = setTimeout(() => this.requestStop('等待 VPN 授权超时，请重试'), 180000);
@@ -163,6 +169,7 @@ export class VpnController {
   }
 
   disconnect(): Promise<void> {
+    this.cancelLoginRetry();
     this.restartSession = '';
     this.queued = '';
     this.requestStop('');
@@ -179,8 +186,46 @@ export class VpnController {
     return this.state === VpnState.Reloading ? this.session : this.connectedSession();
   }
 
+  private cancelLoginRetry(): void {
+    this.loginSession = '';
+    this.loginRetry = '';
+  }
+
+  // Only a confirmed prompt from this exact attempt can resume it. A
+  // rejected TLS/login handshake cannot finish the check that normally
+  // flushes queued settings, so replace its core on the current TUN now.
+  retryLogin(session: string): boolean {
+    if (!session || session !== this.loginSession || !this.subscriber) {
+      return false;
+    }
+    if (this.state === VpnState.Stopping) {
+      this.loginRetry = session;
+      return true;
+    }
+    if (this.state === VpnState.Failed && !this.session) {
+      this.cancelLoginRetry();
+      this.connect();
+      return true;
+    }
+    if (this.session !== session || this.state === VpnState.Unconfirmed) {
+      return false;
+    }
+    this.cancelLoginRetry();
+    if ((this.state === VpnState.Starting || this.state === VpnState.Reloading) &&
+      this.checkingStart && !this.awaitingBlock) {
+      this.queued = '';
+      this.startReload();
+      this.waitingReload = true;
+      notify(this.bundle, COMMAND, session, Signal.Reload, 'replace');
+    } else {
+      this.reload(true);
+    }
+    return true;
+  }
+
   restart(session: string, replaceTunnel: boolean = false): void {
     if (session && this.settingsSession() === session) {
+      this.cancelLoginRetry();
       if (this.guard && !replaceTunnel) {
         this.reload(true);
         return;
@@ -278,6 +323,16 @@ export class VpnController {
       return;
     }
     const phase = message.code;
+    if (phase === Signal.RequestOwner) {
+      // Only a live connect() after holdOwner() may answer. A re-attached
+      // page or a late authorization following cancellation has no claim.
+      if (this.foreground && this.session && this.state === VpnState.Starting && this.authorization &&
+        awaitingAuthorization === this.authorization && validVpnId(id)) {
+        this.ownerChallenge = id;
+        notify(this.bundle, COMMAND, id, Signal.ConfirmOwner, this.session + ':' + process.pid);
+      }
+      return;
+    }
     const ready = phase === Signal.Ready || phase === Signal.AutoReady || phase === Signal.Verified;
     // A recreated UI adopts only an already active session, never a late
     // authorization from a cancelled request. Recheck its data path below.
@@ -296,6 +351,12 @@ export class VpnController {
       this.nodes.receive(message.parameters?.['detail'] as string);
     } else if (phase === Signal.Network) {
       this.networkChanged(Number(message.parameters?.['detail']));
+    } else if (phase === Signal.VpnLogin) {
+      if (this.state === VpnState.Starting || this.state === VpnState.Connected || this.state === VpnState.Reloading ||
+        this.state === VpnState.Blocked || (this.state === VpnState.Stopping && this.stopReason !== '')) {
+        this.loginSession = id;
+        this.onVpnLogin?.(message.parameters?.['detail'] as string, id);
+      }
     } else if (phase === Signal.Stats) {
       if (this.state !== VpnState.Stopping && this.state !== VpnState.Unconfirmed) {
         this.updateStats(message.parameters?.['detail'] as string);
@@ -304,7 +365,7 @@ export class VpnController {
       this.probe?.reply(Number(message.parameters?.['detail']));
     } else if (phase === Signal.Closed) {
       const detail = message.parameters?.['detail'] as string;
-      this.finish(this.stopReason || (typeof detail === 'string' ? detail : ''));
+      this.finish(this.stopReason || (typeof detail === 'string' ? detail : ''), !!detail && !!this.stopReason);
     } else if (phase === Signal.Closing) {
       this.waitForClose();
     } else if (this.state === VpnState.Stopping) {
@@ -331,9 +392,13 @@ export class VpnController {
     } else if ((this.state === VpnState.Starting || this.state === VpnState.Reloading) &&
       !this.checkingStart && !this.awaitingBlock && !this.waitingReload) {
       if (phase === Signal.Awaiting) {
+        const challenge = message.parameters?.['detail'] as string | undefined;
+        if (challenge && (challenge !== this.ownerChallenge || !this.foreground)) {
+          return;
+        }
         this.releaseObserver();
         this.armStartTimeout();
-        notify(this.bundle, COMMAND, id, Signal.Activate);
+        notify(this.bundle, COMMAND, id, Signal.Activate, typeof challenge === 'string' ? challenge : '');
       } else if (phase === Signal.Starting) {
         this.providerProgress(message.parameters?.['detail'] as string);
       } else if (ready) {
@@ -541,8 +606,12 @@ export class VpnController {
       return;
     }
     this.stopReason = reason;
+    const failedCheck = !!reason && this.checkingStart &&
+      (this.state === VpnState.Starting || this.state === VpnState.Reloading);
     this.waitForClose();
-    notify(this.bundle, COMMAND, this.session, Signal.Stop);
+    // Fault returns an explicit failure on Closed. A normal system teardown
+    // or revocation returns an empty detail and cannot authorize a retry.
+    notify(this.bundle, COMMAND, this.session, failedCheck ? Signal.Fault : Signal.Stop, reason ? 'checkLogin' : '');
   }
 
   private waitForClose(): void {
@@ -559,13 +628,16 @@ export class VpnController {
     this.deadline = setTimeout(() => this.finish(this.stopReason), 3500);
   }
 
-  private async finish(reason: string): Promise<void> {
+  private async finish(reason: string, failedCheck: boolean = false): Promise<void> {
     if (!this.session) {
       return;
     }
     const generation = this.generation;
     const want = vpnWant(this.bundle, this.session);
     const closing = this.session;
+    if (!failedCheck) {
+      this.cancelLoginRetry();
+    }
     if (this.state !== VpnState.Stopping) {
       this.change(VpnState.Stopping);
     }
@@ -573,11 +645,16 @@ export class VpnController {
     const stopError = await this.stopExtension(want);
     reason = reason || stopError;
     if (generation === this.generation) {
+      if (stopError) {
+        this.cancelLoginRetry();
+      }
       const resume = this.restartSession === closing && !reason;
       this.restartSession = '';
       this.change(reason ? VpnState.Failed : VpnState.Idle, reason);
       if (resume && generation === this.generation && this.state === VpnState.Idle) {
         await this.connect();
+      } else if (this.loginRetry === closing && generation === this.generation && this.state === VpnState.Failed) {
+        this.retryLogin(closing);
       }
     }
   }
@@ -621,6 +698,7 @@ export class VpnController {
     this.providerPending = false;
     this.waitingReload = false;
     this.awaitingBlock = false;
+    this.ownerChallenge = '';
     this.guard = false;
     this.queued = '';
     this.routeKey = '';

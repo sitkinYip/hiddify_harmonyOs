@@ -118,6 +118,17 @@ function fixture() {
     },
     async digest(input) { return createHash('sha256').update(input).digest('base64'); },
     async parse(body) {
+      if (body.startsWith('#!hdy-local-vpn-v1 ')) {
+        const [header, ...raw] = body.split('\n');
+        const rows = JSON.parse(header.slice(header.indexOf(' ') + 1));
+        const parsed = JSON.parse(await this.parse(raw.join('\n')));
+        for (const hint of parsed.vpn ?? []) {
+          if (rows.some(row => row.key === hint.key && row.revision === hint.revision && row.username)) {
+            delete hint.missing;
+          }
+        }
+        return JSON.stringify(parsed);
+      }
       if (body.startsWith('#!hdy-local-profile-filter-v1 ')) {
         const [header, raw] = body.split('\n');
         const filter = JSON.parse(header.slice(header.indexOf(' ') + 1));
@@ -127,6 +138,10 @@ function fixture() {
           filtered: parsed.nodes.length - nodes.length });
       }
       switch (body) {
+        case 'PRIVATE_VPN':
+        case 'PRIVATE_VPN_CHANGED':
+          return JSON.stringify({code:0,nodes:names,vpn:[{protocol:'sstp-client',name:'local.invalid',
+            key:'a'.repeat(64),revision:(body === 'PRIVATE_VPN' ? 'b' : 'c').repeat(64),missing:true}]});
         case 'PRIVATE_FLAGS': return JSON.stringify({code:0,nodes:['🇫🇷 X','A🇦🇹🇩🇪','DE'],types:['socks','vless','socks'],
           transports:['','grpc',''],security:['','reality','']});
         case 'henc://PRIVATE_SEALED':
@@ -159,7 +174,8 @@ function fixture() {
       '../settings/RuleFiles': { ensureRules: async () => {} },
       '../settings/BuiltinRules': { ruleVersions: async () =>
         ({ cnRevision: api.cnRevision ?? '', adsRevision: api.adsRevision ?? '' }) },
-      '../settings/SettingsStore': { ...settings, loadSettings: async () => api.settings ?? {} },
+      '../settings/SettingsStore': { ...settings, databaseName: async (ctx, name) => name,
+        loadSettings: async () => api.settings ?? {} },
       './ProfileSchedule': schedule,
       './ProfileReport': report,
       './ProfileFilter': filter,
@@ -394,7 +410,44 @@ async function main() {
     assert.throws(() => f.normalizedFilter({ ...f.emptyFilter(), keepNames: ['x'.repeat(129)] }), /128/);
     assert.throws(() => f.normalizedFilter({ ...f.emptyFilter(), dropCountries: ['\n#FR'] }), /筛选/);
     await fails(app.ui.importProfile('#!hdy-local-profile-filter-v1 {}\nPRIVATE_FLAGS',''), /保留/);
+    await fails(app.ui.importProfile('#!hdy-local-vpn-v1 []\nPRIVATE_FLAGS',''), /保留/);
     assert.equal((await app.ui.list()).length, 2);
+  });
+
+  await check('endpoint login, trust pin, stale dialog, subscription refresh and export isolation', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(response('PRIVATE_VPN'), response('PRIVATE_VPN'), response('PRIVATE_VPN_CHANGED'));
+    const profile = await app.ui.importProfile(url, 'VPN');
+    await app.ui.select(profile.id, names[1]);
+    const prompt = await app.ui.vpnPrompt(profile.id);
+    assert.equal(prompt.name, 'local.invalid');
+    assert.equal(prompt.protocol, 'sstp-client');
+    await fails(app.ui.saveVpnLogin(prompt, '', 'secret'), /凭据/);
+    await app.ui.saveVpnLogin(prompt, 'PRIVATE_LOGIN', 'PRIVATE_SECRET');
+    await fails(app.ui.saveVpnLogin(prompt, 'user', 'other'), /配置已更新/);
+    assert.equal(await app.ui.vpnPrompt(profile.id), undefined);
+    const failed = {key:prompt.key,profile:profile.id,protocol:prompt.protocol,changed:true,fingerprint:'bad'};
+    assert.equal(await app.ui.vpnPrompt(profile.id, failed), undefined);
+    failed.fingerprint = 'FC:'.repeat(31) + 'FC';
+    assert.equal(await app.ui.vpnPrompt(profile.id, {...failed,profile:randomUUID()}), undefined);
+    assert.equal(await app.ui.vpnPrompt(profile.id, {...failed,profile:undefined}), undefined);
+    const options = await app.extension.nativeSettings(await app.extension.active(), {chainStatus:'off'});
+    assert.equal(JSON.parse(options).mainProfileId, profile.id);
+    const trust = await app.ui.vpnPrompt(profile.id, failed);
+    assert.ok(trust.changed);
+    await app.ui.saveVpnLogin(trust, '', '');
+    const same = await app.ui.refresh(profile.id);
+    assert.equal(same.selected, names[1]);
+    const current = await app.extension.active();
+    assert.equal(current.hasVpnLogin, true);
+    assert.ok(current.content.includes('PRIVATE_SECRET') && current.content.includes(failed.fingerprint));
+    for (const view of [same, await app.ui.detail(profile.id), await app.ui.list(), app.requests]) {
+      assert.doesNotMatch(JSON.stringify(view), /PRIVATE_(LOGIN|SECRET)|FC:FC:FC/);
+    }
+    const changed = await app.ui.refresh(profile.id);
+    assert.equal(changed.selected, names[1]);
+    assert.equal(changed.needsLogin, true);
+    assert.equal((await app.extension.active()).content, 'PRIVATE_VPN_CHANGED');
   });
 
   await check('8 MiB is measured in UTF-8 bytes for pasted and downloaded data', async app => {

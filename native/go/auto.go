@@ -141,9 +141,12 @@ func registerAuto(ctx context.Context) bool {
 	if !valid {
 		return false
 	}
-	outbound.Register(registry, C.TypeBalancer, func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, opts option.BalancerOutboundOptions) (adapter.Outbound, error) {
+	outbound.Register(registry, C.TypeBalancer, func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, opts option.BalancerOutboundOptions) (adapter.Outbound, error) {
+		if tag != balanceTag && !strings.HasPrefix(tag, ruleTagPrefix) {
+			return balancer.NewLoadBalance(ctx, router, logger, tag, opts)
+		}
 		connections := service.FromContext[adapter.ConnectionManager](ctx)
-		if connections == nil || tag != balanceTag || len(opts.Outbounds) < 2 {
+		if connections == nil || len(opts.Outbounds) < 2 {
 			return nil, errors.New("invalid automatic group")
 		}
 		return &autoOutbound{

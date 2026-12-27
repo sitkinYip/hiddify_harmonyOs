@@ -34,7 +34,14 @@ export enum Signal {
   Blocked,
   Fault,
   RulesUpdated,
-  Guarding
+  Guarding,
+  VpnLogin,
+  RequestOwner,
+  ConfirmOwner
+}
+
+export function validVpnId(id: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 }
 
 export function vpnWant(bundle: string, session: string): Want {

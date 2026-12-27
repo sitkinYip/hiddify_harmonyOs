@@ -239,7 +239,7 @@ export struct HdyCustomApps {
       .width('100%')
       .layoutWeight(1)
     }
-    .padding({ left: 20, right: 20, top: 4, bottom: 20 })
+    .padding({ left: 20, right: 20, top: 16, bottom: 20 })
     .width('100%')
     .height('100%')
     .enabled(!this.busy)

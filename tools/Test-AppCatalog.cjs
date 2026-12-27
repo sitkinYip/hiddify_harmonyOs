@@ -187,6 +187,7 @@ function fixture() {
     }
   };
   state.api = load('AppCatalog', {
+    './SettingsStore': {databaseName: async (ctx, name) => name},
     '@kit.AbilityKit': {},
     '@kit.ArkTS': { util: { Base64Helper: class {
       decodeSync(text) { return Buffer.from(text, 'base64'); }

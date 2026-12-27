@@ -56,6 +56,7 @@ function fixture() {
     '@kit.AbilityKit': { bundleManager: { async getBundleNameByUid(uid) { names.push(uid); return f.name(uid); } } },
     '@kit.ArkTS': { process: { uid: 501 }, util: { generateRandomUUID: id } },
     '@kit.ArkData': {},
+    '@kit.CoreFileKit': {},
     '@kit.NetworkKit': { connection: {
       ProtocolType: { PROTO_TYPE_TCP: 6, PROTO_TYPE_UDP: 17 },
       async getConnectOwnerUid(protocol, local, remote) {

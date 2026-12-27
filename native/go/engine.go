@@ -64,6 +64,7 @@ const (
 )
 
 type session struct {
+	journal      *logWriter
 	directCheck  checkJob
 	inspection   inspectionState
 	cancel       context.CancelFunc
@@ -76,6 +77,9 @@ type session struct {
 }
 
 func (s *session) close() error {
+	if s.journal != nil {
+		defer s.journal.stop()
+	}
 	s.directCheck.stop()
 	s.inspection.close()
 	if s.releaseRules != nil {

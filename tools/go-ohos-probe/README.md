@@ -4,6 +4,8 @@
 
 ## 取得基线
 
+这里的探针保留上游原始标签。应用构建和 Windows 回环另加 `with_openvpn,with_sstp`，并通过 [Core-Overlay.ps1](../Core-Overlay.ps1) 接入日志、规则组和其他适配代码。WireGuard 客户端使用上游 ClientBind，由进程的拨号器创建 UDP 套接字，不依赖 Linux 路由监听。改动后须另跑 [Test-Loopback.ps1](../../native/test/Test-Loopback.ps1) 并在真机确认端点收包。探针成功仅验证动态库可以加载和调用。
+
 本机已经准备好源码。新工作区缺少发布版 Core 时执行以下命令。
 
 ```powershell

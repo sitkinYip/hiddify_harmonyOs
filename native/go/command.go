@@ -22,6 +22,10 @@ type request struct {
 }
 
 type status struct {
+	VPN         []vpnHint       `json:"vpn,omitempty"`
+	Journal     *logPage        `json:"journal,omitempty"`
+	Archive     []byte          `json:"archive,omitempty"`
+	Members     []int           `json:"members,omitempty"`
 	Sleeping    []int           `json:"sleeping,omitempty"`
 	Excluded    []int           `json:"excluded,omitempty"`
 	Route       *routeResult    `json:"route,omitempty"`
@@ -65,6 +69,19 @@ func command(raw string) (response status) {
 		return emptyStatus(0).withCode(badRequest)
 	}
 	switch q.Op {
+	case "vpnNeeds":
+		lifecycle.Lock()
+		defer lifecycle.Unlock()
+		if active == nil || active.running == nil || active.proxies == nil {
+			return emptyStatus(0).withCode(notConnected)
+		}
+		r := emptyStatus(0)
+		r.VPN = vpnNeeds(active.running.Instance().Context(), active.proxies.endpoints, active.proxies.logins)
+		return r
+	case "logOpen", "logGet", "logSet", "logClear", "logArchive", "logDismiss":
+		return journalCommand(q)
+	case "ruleMatches":
+		return rulePreview(q)
 	case "routeTest":
 		return routeCommand(q)
 	case "directStart", "directStatus", "directCancel", "networkCheck", "leakCheck", "torrentCheck", "checkStatus", "checkCancel":

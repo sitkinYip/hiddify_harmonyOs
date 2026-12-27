@@ -41,7 +41,7 @@ try {
     if ($LASTEXITCODE -or !$modules -or ($modules -match '^[-+U]')) { throw 'Check pinned submodules.' }
     $tagLine = Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }
     if (!$tagLine -or $tagLine -notmatch '^CORE_TAGS=[a-zA-Z0-9_,]+$') { throw 'Check CORE_TAGS.' }
-    $tags = $tagLine.Split('=')[1]
+    $tags = $tagLine.Split('=')[1] + ',with_openvpn,with_sstp'
     foreach ($arch in $arches) {
         $env:GOARCH = $arch
         $abi = if ($arch -eq 'arm64') { 'arm64-v8a' } else { 'x86_64' }

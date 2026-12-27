@@ -1,6 +1,7 @@
 import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
 import { vibrator } from '@kit.SensorServiceKit';
-import { HdyLog, SessionEvent } from '../components/HdyLog';
+import { HdyLog } from '../components/HdyLog';
+import { appKind, exitLabel, LogReply, SessionEvent } from '../profiles/Journal';
 import { uiMaterial } from '@kit.ArkUI';
 import { nodeMaterial, USE_FLAT_PANELS } from '../components/Material';
 import { pasteError, profileText } from '../profiles/ProfilePaste';
@@ -18,10 +19,13 @@ import { HdyNodeIcon } from '../components/HdyNodeIcon';
 import { nodeLabel } from '../components/NodeRegion';
 import { HdyProfileCard, displaySize } from '../components/HdyProfileCard';
 import { requestNotice } from '../notifications/TunnelNotice';
-import { AppSettings, autoModeLabel, defaultSettings, loadSettings, saveSettings, SubscriptionIdentity,
+import { AppSettings, autoModeLabel, databaseName, defaultSettings, loadSettings, saveSettings, SETTINGS_UNAVAILABLE,
+  startSeparateStores, hasOldStores, removeOldStores, SubscriptionIdentity,
   AUTO_MODES, MODE_LABELS, copySettings, hasCustomInterval, defaultCheckInterval, needsTransferConsent,
   transferBudget, validateSettings, validateChainSelection } from '../settings/SettingsStore';
 import { SettingsPage, parentSection } from '../settings/SettingsPage';
+import { scheduledAppLists } from '../settings/AppRecommendations';
+import { suggestionsDue } from '../settings/AppRouting';
 import { discardRules, ensureRules } from '../settings/RuleFiles';
 import { RuleSet } from '../settings/SettingsStore';
 import { RuleSchedule } from '../settings/RuleSchedule';
@@ -32,10 +36,12 @@ import { ProtocolDraft } from '../profiles/ProtocolDraft';
 import { HdyImportOptions } from '../components/HdyImportOptions';
 import { actionLabel } from '../components/HdyActions';
 import { CHECK_MS, isDue, isStale } from '../profiles/ProfileSchedule';
-import { consumeIncoming, normalizeProfileLink, pickProfiles, ProfileInput, scanProfile } from '../profiles/ProfileInputs';
+import { consumeIncoming, normalizeProfileLink, pickProfiles, ProfileInput,
+  scanProfile } from '../profiles/ProfileInputs';
 import { displayProfiles, needsRestart, refreshBatch, savedRow, UpdateRow, updateSummary } from '../profiles/ProfileManagement';
 import { importLabel, nodeReport, profileFailure, skippedNodes } from '../profiles/ProfileReport';
-import { AUTO_NODE, bestNode, ProfileAuth, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
+import { AUTO_NODE, bestNode, LoginPrompt, ProfileAuth, ProfileStore, VpnHint, VpnProfile } from '../profiles/ProfileStore';
+import { HdyVpnLogin } from '../components/HdyVpnLogin';
 import { ProfileFilter } from '../profiles/ProfileFilter';
 import { VpnController, VpnState } from '../vpn/VpnController';
 
@@ -66,6 +72,17 @@ struct Index {
   @StorageProp('hdyTop') private insetTop: number = 0;
   @StorageProp('hdyBottom') private insetBottom: number = 0;
   @StorageProp('hdyKeyboard') private keyboard: number = 0;
+  @State private vpnPrompt: LoginPrompt | undefined = undefined;
+  @State private allowSeparateStores: boolean = false;
+  @State private storesReady: boolean = false;
+  @State private oldStores: boolean = false;
+  @State private loginBusy: boolean = false;
+  private loginRequested: boolean = false;
+  private pendingLogin?: VpnHint[];
+  private pendingLoginSession: string = '';
+  private promptSession: string = '';
+  private loginAfterSheet: boolean = false;
+  private readingLogin: boolean = false;
   @StorageProp('hdyLeft') private insetLeft: number = 0;
   @StorageProp('hdyRight') private insetRight: number = 0;
   @StorageProp('hdyDark') private darkMode: boolean = false;
@@ -74,9 +91,11 @@ struct Index {
   @State private config: AppSettings = defaultSettings();
   @State private section: string = '';
   @State private quickSection: string = '';
+  @State private routeLink: string = '';
   @State private nodeView: NodeView = idleView();
   @State private events: SessionEvent[] = [];
   private eventId: number = 0;
+  private logCapacity: number = 1000;
   @State private protocols: string[] = [];
   @State private flags: FlagInfo[] = [];
   @State private infoIndex: number = -1;
@@ -140,6 +159,8 @@ struct Index {
   private unchanged: string[] = [];
   private flashTimer: number = -1;
   private updateTimer: number = -1;
+  private checkingApps: boolean = false;
+  private nextAppAttempt: number = 0;
   private previousTime: number = 0;
   private readonly nodeSurface: uiMaterial.Material | undefined = nodeMaterial();
   private controller: VpnController = new VpnController((state: VpnState, detail: string): void => {
@@ -196,11 +217,40 @@ struct Index {
     }
   }
 
-  private record(text: string, warning: boolean = false): void {
+  private record(text: string, warning: boolean = false, boot: boolean = false): void {
     const event: SessionEvent = {
-      id: ++this.eventId, time: new Date().toTimeString().slice(0, 8), message: text, warning: warning
+      id: ++this.eventId, at: Date.now() * 1000, source: boot ? 4 : 1,
+      message: text, level: warning ? (text.includes('失败') ? 4 : 3) : 2, kind: appKind(text)
     };
-    this.events = [event].concat(this.events.slice(0, 149));
+    this.events = [event].concat(this.events.slice(0, this.logCapacity - 1));
+  }
+
+  private async openJournal(): Promise<void> {
+    try {
+      const last = AppStorage.get<number>('hdyLastExit') ?? 0;
+      AppStorage.setOrCreate<number>('hdyLastExit', 0);
+      const task: Promise<string> = core.command(JSON.stringify({
+        op: 'logOpen', dir: this.inputContext().filesDir, index: last
+      }));
+      const result = JSON.parse(await task) as LogReply;
+      if (!this.active || !result.journal) {
+        return;
+      }
+      this.logCapacity = result.journal.settings.capacity;
+      const title = exitLabel(result.journal.settings.previous);
+      if (title && result.journal.prompt) {
+        this.record(title, true, true);
+        if (this.visible && !this.sheetVisible) {
+          this.getUIContext().showAlertDialog({
+            title: title, message: '可在日志中查看详情并保存脱敏诊断包。',
+            primaryButton: { value: '关闭', action: (): void => {} },
+            secondaryButton: { value: '查看日志', action: (): void => this.showPanel(HdyPanel.Logs) }
+          });
+        }
+      }
+    } catch {
+      this.record('诊断记录暂不可用', true, true);
+    }
   }
 
   private feedback(): void {
@@ -214,6 +264,7 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.controller.onVpnLogin = (raw: string, session: string): void => this.failedLogin(raw, session);
     this.active = true;
     try {
       this.versionName = bundleManager.getBundleInfoForSelfSync(
@@ -221,10 +272,16 @@ struct Index {
     } catch {
       this.versionName = '';
     }
+    this.openJournal();
     this.prepare();
   }
 
   aboutToDisappear(): void {
+    this.controller.onVpnLogin = undefined;
+    this.pendingLogin = undefined;
+    this.pendingLoginSession = '';
+    this.promptSession = '';
+    this.vpnPrompt = undefined;
     this.active = false;
     this.ruleSchedule.stop();
     clearTimeout(this.updateTimer);
@@ -238,6 +295,10 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.vpnPrompt) {
+      this.cancelLogin();
+      return true;
+    }
     if (this.sheetVisible && this.panel === HdyPanel.Nodes && this.nodesController.back()) {
       return true;
     }
@@ -274,11 +335,22 @@ struct Index {
 
   private async prepare(): Promise<void> {
     this.coreStatus = HdyCoreState.Loading;
+    this.storesReady = false;
+    this.allowSeparateStores = false;
     this.vpnDetail = '';
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      this.store = new ProfileStore(context);
+      if (!this.attached) {
+        await this.controller.attach(context);
+        if (!this.active) {
+          return;
+        }
+        this.attached = true;
+      }
+      // Resolve the settings namespace first. A failed startup must not
+      // cache an old profile or catalog handle before the recovery choice.
       this.config = await loadSettings(context);
+      this.store = new ProfileStore(context);
       this.theme(this.config.theme);
       this.session = new NodeSession(context, this.store, this.controller, (view: NodeView, selected: string): void => {
         if (this.active) {
@@ -298,16 +370,19 @@ struct Index {
         }
       }, (message: string): void => this.notifyFailure(message));
       this.session.connect(this.vpnStatus === VpnState.Connected);
-      if (!this.attached) {
-        await this.controller.attach(context);
-        if (!this.active) {
-          return;
-        }
-        this.attached = true;
-      }
       await this.reloadProfiles();
-    } catch {
-      this.vpnDetail = '无法加载配置或 VPN 状态，请重试';
+      this.storesReady = true;
+      this.oldStores = await hasOldStores(context).catch((): boolean => false);
+    } catch (reason) {
+      const inaccessible = (reason as Error)?.message === SETTINGS_UNAVAILABLE;
+      this.vpnDetail = inaccessible ? SETTINGS_UNAVAILABLE : '无法加载配置或 VPN 状态，请重试';
+      if (inaccessible) {
+        try {
+          this.allowSeparateStores = (await databaseName(this.inputContext(), 'settings.db')) === 'settings.db';
+        } catch {
+          this.allowSeparateStores = false;
+        }
+      }
       this.coreStatus = HdyCoreState.Failed;
       return;
     }
@@ -317,7 +392,7 @@ struct Index {
       this.coreStatus = HdyCoreState.Failed;
     }
     this.record(this.coreStatus === HdyCoreState.Ready ? 'Hiddify Core 自检通过' : '核心自检失败',
-      this.coreStatus === HdyCoreState.Failed);
+      this.coreStatus === HdyCoreState.Failed, true);
     this.incoming();
     this.scheduleUpdates(1500);
     if (this.active && this.coreStatus === HdyCoreState.Ready) {
@@ -325,15 +400,90 @@ struct Index {
     }
   }
 
+  private confirmSeparateStores(): void {
+    this.getUIContext().showAlertDialog({
+      title: '另建加密库？',
+      message: '原库会保留。订阅和应用清单需重新导入，设置和规则库恢复默认。若设备刚刚锁定，请先解锁再重试。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '另建加密库', action: async (): Promise<void> => {
+        if (!this.active || !this.allowSeparateStores || this.vpnStatus !== VpnState.Idle) {
+          return;
+        }
+        this.allowSeparateStores = false;
+        this.coreStatus = HdyCoreState.Loading;
+        try {
+          await startSeparateStores(this.inputContext());
+          await this.prepare();
+        } catch {
+          this.coreStatus = HdyCoreState.Failed;
+          this.vpnDetail = '无法另建加密库，请重试';
+        }
+      } }
+    });
+  }
+
+  private confirmRemoveOldStores(): void {
+    this.getUIContext().showAlertDialog({
+      title: '删除旧加密库？',
+      message: '旧库中的订阅、设置、规则库记录和应用清单将永久删除。当前使用的新库不受影响。',
+      primaryButton: { value: '取消', action: (): void => {} },
+      secondaryButton: { value: '删除旧库', fontColor: $r('app.color.ui_error'), action: async (): Promise<void> => {
+        if (!this.active || !this.storesReady || !this.oldStores || this.saving || this.vpnStatus !== VpnState.Idle) {
+          return;
+        }
+        this.saving = true;
+        try {
+          await removeOldStores(this.inputContext());
+          this.oldStores = false;
+          this.toast('已删除旧库');
+        } catch {
+          this.toast('旧库未完全删除，请重试');
+        } finally {
+          this.saving = false;
+        }
+      } }
+    });
+  }
+
   private async reloadProfiles(): Promise<void> {
     if (this.store) {
       this.profiles = await this.store.list();
+      await this.pruneRuleChoices();
       this.protocols = [];
       await this.session?.reset(this.profiles[0]);
     }
   }
 
+  // Profiles and settings live in separate encrypted stores. Remove names
+  // belonging to deleted subscriptions, retrying at startup after interruption.
+  // The active profile's projection is unchanged, so no VPN reload is needed.
+  private async pruneRuleChoices(): Promise<void> {
+    const choices = this.config.ruleChoices;
+    if (!this.active || this.writing || !choices?.length) {
+      return;
+    }
+    const ids = new Set<string>(this.profiles.map(profile => profile.id));
+    const retained = choices.filter(choice => ids.has(choice.profile));
+    if (retained.length === choices.length) {
+      return;
+    }
+    this.writing = true;
+    try {
+      const next = copySettings(this.config);
+      next.ruleChoices = retained;
+      await saveSettings(this.inputContext(), next);
+      this.config = next;
+    } catch {
+      this.record('已删除订阅的节点组选择将在下次启动时清理', true);
+    } finally {
+      this.writing = false;
+    }
+  }
+
   private pageVisibility(): void {
+    if (this.visible && this.pendingLogin) {
+      this.loginIfNeeded(false);
+    }
     this.incoming();
     this.scheduleUpdates(1500);
     if (this.active && this.coreStatus === HdyCoreState.Ready) {
@@ -396,7 +546,7 @@ struct Index {
 
   private networkOptions(value: AppSettings): string {
     const exclude = ['theme', 'haptics', 'quickItems', 'userAgent', 'ruleUpdateHours', 'intervalCustom',
-      'killSwitchHold', 'killSwitchInQuickSettings'];
+      'killSwitchHold', 'killSwitchInQuickSettings', 'appLists'];
     const names = Object.keys(value).filter((key: string) => !exclude.includes(key)).sort();
     const fields = value as Object as Record<string, Object>;
     return JSON.stringify(names.map((key: string) => key + '=' + JSON.stringify(fields[key])));
@@ -646,6 +796,9 @@ struct Index {
   }
 
   private openSetting(section: string): void {
+    if (!this.storesReady) {
+      return;
+    }
     this.sheetVisible = false;
     this.section = section;
     this.tab = 1;
@@ -702,6 +855,118 @@ struct Index {
     return '选择节点，' + prefix + this.activeName() + (mode ? '，自动选择，' + mode : '');
   }
 
+  private failedLogin(raw: string, session: string): void {
+    try {
+      const needs = JSON.parse(raw) as VpnHint[];
+      if (!Array.isArray(needs) || !needs.length || needs.length > 16 || this.vpnPrompt) {
+        return;
+      }
+      this.pendingLogin = needs.filter((item: VpnHint) => /^[0-9a-f]{64}$/.test(item.key) &&
+        ['openvpn-client', 'sstp-client'].includes(item.protocol) && (!!item.missing || !!item.fingerprint));
+      this.pendingLoginSession = session;
+      this.loginIfNeeded(false);
+    } catch {
+      // Never show raw endpoint errors or any data outside the signed app.
+    }
+  }
+
+  private async loginIfNeeded(connect: boolean, retrySession: string = ''): Promise<boolean> {
+    const store = this.store;
+    const current = this.profiles[0];
+    if (!store || !current || !this.visible || this.sheetVisible || this.vpnPrompt || this.readingLogin) {
+      return this.readingLogin || !!this.vpnPrompt;
+    }
+    const profiles = [current];
+    if (this.config.chainStatus !== 'off' && this.config.chainProfileId !== current.id) {
+      const extra = this.profiles.find((item: VpnProfile): boolean => item.id === this.config.chainProfileId);
+      if (extra) {
+        profiles.push(extra);
+      }
+    }
+    const failures = this.pendingLogin;
+    const session = failures?.length ? this.pendingLoginSession : retrySession;
+    this.pendingLogin = undefined;
+    this.pendingLoginSession = '';
+    this.readingLogin = true;
+    try {
+      for (const profile of profiles) {
+        let next: LoginPrompt | undefined = undefined;
+        if (failures?.length) {
+          for (const failed of failures) {
+            next = await store.vpnPrompt(profile.id, failed);
+            if (next) {
+              break;
+            }
+          }
+        } else if (profile.needsLogin) {
+          next = await store.vpnPrompt(profile.id);
+        }
+        if (next && this.active && current.id === this.profiles[0]?.id && !this.sheetVisible) {
+          this.loginRequested = connect || !!failures?.length;
+          this.promptSession = session;
+          this.vpnPrompt = next;
+          return true;
+        }
+      }
+    } catch {
+      this.toast('无法读取节点凭据，请重试');
+      return true;
+    } finally {
+      this.readingLogin = false;
+    }
+    return false;
+  }
+
+  private cancelLogin(): void {
+    if (!this.loginBusy) {
+      this.vpnPrompt = undefined;
+      this.loginRequested = false;
+      this.promptSession = '';
+    }
+  }
+
+  private async submitLogin(user: string, password: string): Promise<void> {
+    const prompt = this.vpnPrompt;
+    const store = this.store;
+    if (!store || !prompt || this.loginBusy || this.saving) {
+      return;
+    }
+    const connect = this.loginRequested;
+    const retrySession = this.promptSession;
+    const currentId = this.profiles[0]?.id;
+    const session = this.controller.settingsSession();
+    this.loginBusy = true;
+    try {
+      await this.session?.cancelOffline();
+      await store.saveVpnLogin(prompt, user, password);
+      this.profiles = await store.list();
+      this.vpnPrompt = undefined;
+      this.loginRequested = false;
+      this.promptSession = '';
+      await this.session?.reset(this.profiles[0]);
+      if (!this.active || this.profiles[0]?.id !== currentId || await this.loginIfNeeded(connect, retrySession)) {
+        return;
+      }
+      if (retrySession) {
+        if (!this.controller.retryLogin(retrySession)) {
+          this.toast('已保存');
+        }
+      } else if (session && this.controller.settingsSession() === session) {
+        this.controller.restart(session);
+      } else if (this.vpnStatus === VpnState.Starting || this.vpnStatus === VpnState.Reloading) {
+        this.controller.reload(true);
+      } else if (connect && (this.vpnStatus === VpnState.Idle || this.vpnStatus === VpnState.Failed)) {
+        await this.toggleVpn();
+      } else {
+        this.toast('已保存');
+      }
+    } catch {
+      this.toast('未能保存节点凭据，请重新打开配置');
+    } finally {
+      this.loginBusy = false;
+    }
+  }
+
   private async toggleVpn(): Promise<void> {
     if ((this.saving && this.vpnStatus !== VpnState.Connected) || this.switching !== -2 || this.vpnStatus === VpnState.Stopping) {
       return;
@@ -727,7 +992,7 @@ struct Index {
     try {
       this.saving = true;
       await this.session?.cancelOffline();
-      if (this.active) {
+      if (this.active && !await this.loginIfNeeded(true)) {
         await this.controller.connect();
       }
     } catch {
@@ -783,6 +1048,9 @@ struct Index {
   }
 
   private showPanel(panel: HdyPanel): void {
+    if (!this.storesReady && panel !== HdyPanel.Logs) {
+      return;
+    }
     if (this.saving && !(this.batchRunning && panel === HdyPanel.Profiles)) {
       return;
     }
@@ -915,13 +1183,17 @@ struct Index {
   // Never replace an open editor or fetch a URL supplied by another application
   // before the user has seen the import and explicitly pressed Add.
   private async incoming(): Promise<void> {
-    if (!this.active || !this.visible || this.sheetVisible || this.saving || this.receiving ||
+    if (!this.active || !this.visible || this.sheetVisible || this.saving || this.receiving || this.vpnPrompt || this.readingLogin ||
       this.coreStatus !== HdyCoreState.Ready || !this.incomingSerial) {
       return;
     }
     this.receiving = true;
     try {
-      const items = await consumeIncoming();
+      const items = await consumeIncoming((link: string): void => {
+        this.showPanel(HdyPanel.Quick);
+        this.routeLink = link;
+        this.quickSection = 'exchange';
+      });
       if (items.length && this.active) {
         this.pendingInputs = this.pendingInputs.concat(items);
       }
@@ -946,6 +1218,9 @@ struct Index {
   }
 
   private notifyFailure(detail: string): void {
+    if (/失败|无法|错误/.test(detail)) {
+      this.record('操作失败', true);
+    }
     this.toast(detail);
   }
 
@@ -1045,6 +1320,9 @@ struct Index {
           this.controller.restart(session);
         }
       }
+      if ((kind === 'remove' || kind === 'prune') && this.config.ruleChoices?.length) {
+        await this.pruneRuleChoices();
+      }
       if (kind !== 'pin') {
         if (kind !== 'keep') {
           this.protocols = [];
@@ -1063,6 +1341,7 @@ struct Index {
       } else if (kind === 'import' || kind === 'select') {
         this.tab = 0;
         this.section = '';
+        this.loginAfterSheet = !!updated[0]?.needsLogin;
         if (!this.importRows.length) {
           this.sheetVisible = false;
           this.clearDraft();
@@ -1078,7 +1357,7 @@ struct Index {
         detail === '解锁失败，请检查密码和应用密钥是否匹配';
       if (kind === 'refresh') {
         this.record('订阅更新失败', true);
-        this.notifyFailure('更新失败，' + detail);
+        this.toast('更新失败，' + detail);
         this.flash(id, true);
         try {
           this.profiles = await this.store.list();
@@ -1296,6 +1575,31 @@ struct Index {
     });
   }
 
+  private async checkAppLists(now: number): Promise<void> {
+    const before = this.config;
+    // Changing which apps are captured requires a new system VPN. Do not
+    // silently tear down a live tunnel to apply a daily list refresh.
+    const current = (): boolean => this.active && this.visible && this.vpnStatus === VpnState.Idle &&
+      this.config === before && !this.saving && !this.writing && !this.sheetVisible && !this.section;
+    if (this.checkingApps || now < this.nextAppAttempt || !current() || !suggestionsDue(before, now)) {
+      return;
+    }
+    this.checkingApps = true;
+    try {
+      const next = await scheduledAppLists(this.inputContext(), before, current);
+      if (next && current() && await this.persistSettings(next)) {
+        this.record('分应用推荐名单已更新');
+      }
+    } catch {
+      if (current()) {
+        this.nextAppAttempt = Date.now() + 3600000;
+        this.record('分应用推荐更新失败，已保留原名单', true);
+      }
+    } finally {
+      this.checkingApps = false;
+    }
+  }
+
   private scheduleUpdates(delay: number = CHECK_MS): void {
     clearTimeout(this.updateTimer);
     if (!this.visible || !this.active || this.coreStatus !== HdyCoreState.Ready) {
@@ -1315,6 +1619,8 @@ struct Index {
       const due = this.profiles.filter((item: VpnProfile): boolean => isDue(item, now));
       if (due.length) {
         this.batchUpdate(due, true);
+      } else {
+        this.checkAppLists(now);
       }
       this.scheduleUpdates();
     }, delay);
@@ -1460,6 +1766,8 @@ struct Index {
     Column({ space: 8 }) {
       TextInput({ text: this.unlockPassword, placeholder: '配置解锁密码' })
         .id('hdy-unlock-password').type(InputType.Password).enableAutoFill(false).height(48).maxLength(1024)
+        .backgroundColor($r('app.color.ui_surface')).fontColor($r('app.color.ui_text'))
+        .placeholderColor($r('app.color.ui_secondary')).borderRadius(14)
         .onChange((value: string): void => { this.unlockPassword = value; })
       Text('解锁后保存可编辑的配置，不保存密码。绑定官方应用密钥的配置可能无法打开。')
         .fontSize(13).fontColor($r('app.color.ui_secondary')).width('100%')
@@ -1845,7 +2153,15 @@ struct Index {
       }
       if (this.panel === HdyPanel.Logs) {
         HdyLog({
-          events: this.events, connected: this.vpnStatus === VpnState.Connected,
+          reportConfig: (): string => JSON.stringify({
+            connected: this.vpnStatus === VpnState.Connected, ipv6: this.config.ipv6,
+            guard: !!this.config.killSwitch, fakeDNS: !!this.config.fakeDns, splitDNS: !!this.config.splitDns,
+            perApp: this.config.appMode !== 'all', hasRules: this.config.rules.length > 0,
+            chained: this.config.chainStatus !== 'off'
+          }),
+          events: this.events, connected: this.vpnStatus === VpnState.Connected, foreground: this.visible,
+          onCapacity: (n: number): void => { this.logCapacity = n; this.events = this.events.slice(0, n); },
+          onToast: (message: string): void => this.toast(message),
           onCheck: (): void => {
             this.record('重新检查隧道');
             this.controller.recheck();
@@ -1929,7 +2245,7 @@ struct Index {
       } else {
         SettingsPage({
           config: this.config, profiles: this.profiles, quick: true, connected: this.vpnStatus === VpnState.Connected,
-          section: $quickSection,
+          section: $quickSection, routeLink: this.routeLink,
           onClose: (): void => { this.sheetVisible = false; },
           onRulesUpdated: (): void => this.rulesUpdated(),
           onSave: (value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> => this.persistSettings(value, identity),
@@ -2007,6 +2323,7 @@ struct Index {
       .height(48)
       .backgroundColor(Color.Transparent)
       .id('hdy-add-profile')
+      .enabled(this.storesReady)
       .accessibilityText('添加配置文件')
       .onClick((): void => this.showPanel(HdyPanel.Add))
     }
@@ -2114,6 +2431,11 @@ struct Index {
           .textAlign(TextAlign.Center)
           .fontColor($r('app.color.ui_error'))
           .padding({ left: 24, right: 24 })
+        if (this.allowSeparateStores && this.vpnStatus === VpnState.Idle) {
+          Button('另建加密库').id('hdy-separate-stores').height(46)
+            .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
+            .onClick((): void => this.confirmSeparateStores())
+        }
         if (this.vpnStatus === VpnState.Connected) {
           Button('重新检查')
             .height(44).fontSize(15).padding({ left: 16, right: 16 })
@@ -2239,6 +2561,7 @@ struct Index {
               .borderRadius(USE_FLAT_PANELS ? 16 : { topLeft: 16, topRight: 16 })
               .backgroundColor($r('app.color.ui_container'))
               .id('hdy-quick')
+              .enabled(this.storesReady)
               .onClick((): void => this.showPanel(HdyPanel.Quick))
             }
           }
@@ -2266,6 +2589,8 @@ struct Index {
     SettingsPage({
       config: this.config, profiles: this.profiles, quick: false, connected: this.vpnStatus === VpnState.Connected,
       section: $section,
+      showOldStores: this.oldStores && this.storesReady && !this.saving && this.vpnStatus === VpnState.Idle,
+      onRemoveOldStores: (): void => this.confirmRemoveOldStores(),
       onLogs: (): void => this.showPanel(HdyPanel.Logs),
       onRulesUpdated: (): void => this.rulesUpdated(),
       onSave: (value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> => this.persistSettings(value, identity),
@@ -2301,13 +2626,15 @@ struct Index {
     .padding({ top: 12, bottom: 14 })
     .accessibilityGroup(true)
     .id('hdy-tab-' + index)
+    .enabled(index === 0 || this.storesReady)
     .accessibilityText((this.tab === index ? '已选，' : '') + name)
     .onClick((): void => {
       this.tab = index;
     })
   }
 
-  build() {
+  @Builder
+  appContent() {
     Column() {
       if (this.leakTest) {
         HdyLeakTest({
@@ -2361,12 +2688,40 @@ struct Index {
       preferType: this.fullPanel() ? SheetType.CONTENT_COVER : SheetType.BOTTOM,
       dragBar: !this.fullPanel(),
       showClose: false,
+      maskColor: $r('app.color.ui_modal_mask'),
       backgroundColor: $r('app.color.ui_background'),
       onDisappear: (): void => {
+        this.routeLink = '';
         this.clearDraft();
         this.session?.display(this.visible, false);
+        if (this.pendingLogin || this.loginAfterSheet) {
+          this.loginAfterSheet = false;
+          this.loginIfNeeded(false);
+        }
         this.incoming();
       }
     })
+  }
+
+  build() {
+    Stack() {
+      this.appContent()
+      if (this.vpnPrompt) {
+        Scroll() {
+          HdyVpnLogin({
+            name: this.vpnPrompt.name, protocol: this.vpnPrompt.protocol, fingerprint: this.vpnPrompt.fingerprint ?? '',
+            changed: !!this.vpnPrompt.changed, busy: this.loginBusy,
+            onCancel: (): void => this.cancelLogin(),
+            onSubmit: (username: string, password: string): void => { this.submitLogin(username, password); }
+          })
+        }.scrollBar(BarState.Off).width('100%').height('100%').align(Alignment.Center)
+        .padding({ top: this.insetTop + 18, bottom: Math.max(this.insetBottom, this.keyboard) + 18,
+          left: this.insetLeft + 20, right: this.insetRight + 20 })
+        .backgroundColor($r('app.color.ui_modal_mask'))
+        .backdropBlur(USE_FLAT_PANELS ? 0 : 44)
+        .id('hdy-vpn-scrim')
+        .transition(TransitionEffect.OPACITY)
+      }
+    }.width('100%').height('100%')
   }
 }

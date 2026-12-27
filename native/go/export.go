@@ -64,12 +64,13 @@ func HdyStop() C.int {
 //export HdyParse
 func HdyParse(content *C.char) *C.char {
 	result := struct {
-		Locked     bool     `json:"locked,omitempty"`
-		Code       int      `json:"code"`
-		Nodes      []string `json:"nodes"`
-		Types      []string `json:"types"`
-		Transports []string `json:"transports"`
-		Security   []string `json:"security"`
+		Locked     bool      `json:"locked,omitempty"`
+		Code       int       `json:"code"`
+		Nodes      []string  `json:"nodes"`
+		Types      []string  `json:"types"`
+		Transports []string  `json:"transports"`
+		Security   []string  `json:"security"`
+		VPN        []vpnHint `json:"vpn,omitempty"`
 		importReport
 	}{Nodes: []string{}, Types: []string{}, Transports: []string{}, Security: []string{}}
 	result.Code = guarded(func() int {
@@ -78,9 +79,10 @@ func HdyParse(content *C.char) *C.char {
 			result.Locked = true
 			return 13
 		}
-		nodes, code := readProfile(input, nil, &result.importReport)
+		nodes, code := readLogins(input, nil, &result.importReport, &result.VPN)
 		if code == ok {
 			for _, node := range nodes {
+				node = plainNode(node)
 				result.Nodes = append(result.Nodes, node.Tag)
 				result.Types = append(result.Types, node.Type)
 				result.Transports = append(result.Transports, config.ProxyTransport(node.Options))

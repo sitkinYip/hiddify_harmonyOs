@@ -19,6 +19,7 @@ const pinnedTag = "hdy-fixed"
 var buildMu sync.Mutex
 
 type chainPlan struct {
+	logins    map[string]vpnHint
 	keep      *keepPlan
 	initial   int
 	preferred int
@@ -26,8 +27,19 @@ type chainPlan struct {
 	hop       option.Outbound
 }
 
+// Keep the profile and original endpoint key across private tag rewrites,
+// including the per-entry copies of a fixed exit.
+func (p chainPlan) bindLogin(tag, profile string, vertex *profileVertex) {
+	if vertex != nil && vertex.login != nil {
+		h := *vertex.login
+		h.Profile = profile
+		p.logins[tag] = h
+	}
+}
+
 func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, int) {
 	plan := chainPlan{initial: selected, preferred: -1, blocked: make([]bool, len(nodes))}
+	plan.logins = make(map[string]vpnHint)
 	switch s.ChainStatus {
 	case config.ChainStatusOff:
 	case config.ChainStatusExtraSecurity, config.ChainStatusUnblocker:
@@ -108,8 +120,11 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 // Compare canonical endpoint addresses, not labels. Two differently named
 // entries on the same host and port must not become each other's next hop.
 func sameServer(a, b option.Outbound) bool {
-	left := a.Options.(option.ServerOptionsWrapper).TakeServerOptions()
-	right := b.Options.(option.ServerOptionsWrapper).TakeServerOptions()
+	left := vpnServer(a)
+	right := vpnServer(b)
+	if left.Server == "" || right.Server == "" {
+		return false
+	}
 	return left.ServerPort == right.ServerPort && canonicalHost(left.Server) == canonicalHost(right.Server)
 }
 func canonicalHost(name string) string {
@@ -123,7 +138,7 @@ func canonicalHost(name string) string {
 	return strings.ToLower(name)
 }
 
-func (p chainPlan) normalize(ctx context.Context, nodes []option.Outbound, s settings) (*option.Options, int) {
+func (p chainPlan) normalize(ctx context.Context, nodes *option.Options, s settings) (*option.Options, int) {
 	h := proxyOptions()
 	h.DefaultProxy = s.AutoMode
 	h.BalancerStrategy = s.BalancerStrategy
@@ -140,7 +155,11 @@ func (p chainPlan) normalize(ctx context.Context, nodes []option.Outbound, s set
 	} else if p.hop.Options != nil {
 		// Pass only the explicitly pinned member to Hiddify's profile-hop builder.
 		// Never send a profile path, a subscription URL, or user routing rules.
-		profile := &option.Options{Outbounds: []option.Outbound{p.hop}}
+		profile := &option.Options{}
+		if v, ok := p.hop.Options.(*profileVertex); ok && (len(v.members) > 0 || v.via != nil || v.download != nil) {
+			return nil, badChain
+		}
+		addProfileNode(profile, plainNode(p.hop))
 		content, err := profile.MarshalJSONContext(ctx)
 		if err != nil {
 			return nil, badChain
@@ -157,7 +176,7 @@ func (p chainPlan) normalize(ctx context.Context, nodes []option.Outbound, s set
 	}
 	buildMu.Lock()
 	defer buildMu.Unlock()
-	built, err := config.ParseBuildConfig(ctx, h, &config.ReadOptions{Options: &option.Options{Outbounds: nodes}})
+	built, err := config.ParseBuildConfig(ctx, h, &config.ReadOptions{Options: nodes})
 	if err != nil || built == nil {
 		if s.ChainStatus != config.ChainStatusOff {
 			return nil, badChain
@@ -183,13 +202,23 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 		input = append(input, out)
 		tags = append(tags, out.Tag)
 	}
-	built, code := p.normalize(ctx, input, s)
+	graph, valid := expandNodes(ctx, input, s)
+	if !valid {
+		return nil, buildFailed
+	}
+	built, code := p.normalize(ctx, &graph.leaves, s)
 	if code != ok {
 		return nil, code
 	}
 	normalized := make(map[string]option.Outbound, len(built.Outbounds))
 	for _, out := range built.Outbounds {
 		normalized[out.Tag] = out
+	}
+	for _, out := range graph.groups {
+		normalized[out.Tag] = out
+	}
+	for _, end := range built.Endpoints {
+		normalized[end.Tag] = option.Outbound(end)
 	}
 	selected := normalized[selectedTag]
 	if selected.Type != C.TypeSelector {
@@ -204,6 +233,12 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 		// complete, verified chains in the manual selector are eligible here.
 		group := normalized[config.OutboundRoundRobinTag]
 		options, valid := group.Options.(*option.BalancerOutboundOptions)
+		if !valid && len(graph.groups) > 0 {
+			// A group and its only member may share one underlying transport.
+			options = &option.BalancerOutboundOptions{Strategy: s.BalancerStrategy}
+			group = option.Outbound{Type: C.TypeBalancer, Options: options}
+			valid = true
+		}
 		if !valid || group.Type != C.TypeBalancer {
 			return nil, buildFailed
 		}
@@ -218,6 +253,7 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 	}
 	var hopJSON []byte
 	var expected, detour string
+	hopVertex, _ := p.hop.Options.(*profileVertex)
 	if s.usesProvider() {
 		provider, code := s.providerOptions(built, normalized, cfg, selection, dir)
 		if code != ok {
@@ -238,7 +274,12 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 			if !s.prepare(&hop, "", "", pinnedTag) {
 				return nil, badChain
 			}
-			result = append(result, hop)
+			if isEndpoint(hop) {
+				p.bindLogin(hop.Tag, s.ChainProfileID, hopVertex)
+				addProfileNode(cfg, hop)
+			} else {
+				result = append(result, hop)
+			}
 			expected, detour = group, pinnedTag
 		} else {
 			var err error
@@ -252,26 +293,44 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 			}
 		}
 	}
-	for i, tag := range tags {
+	for i, tag := range append(tags[:len(tags):len(tags)], graph.helpers...) {
 		out := normalized[tag]
-		if out.Type != input[i].Type {
+		if out.Options == nil || i < len(tags) && out.Type != input[i].Type {
 			return nil, buildFailed
 		}
 		mainTag := tag
-		if hopJSON != nil {
+		if hopJSON != nil && i < len(tags) {
 			mainTag = "hdy-entry-" + strings.TrimPrefix(tag, proxyPrefix)
 		}
-		if !s.prepare(&out, expected, detour, mainTag) {
+		if !graph.prepare(s, &out, expected, detour, mainTag, hopJSON != nil) {
 			return nil, buildFailed
 		}
-		result = append(result, out)
-		if hopJSON != nil {
+		if isEndpoint(out) {
+			p.bindLogin(out.Tag, s.MainProfileID, graph.vertices[tag])
+			addProfileNode(cfg, out)
+		} else {
+			result = append(result, out)
+		}
+		if hopJSON != nil && i < len(tags) {
 			var exit option.Outbound
-			if err := exit.UnmarshalJSONContext(ctx, hopJSON); err != nil || exit.Type != p.hop.Type ||
+			var err error
+			if isEndpoint(p.hop) {
+				var end option.Endpoint
+				err = end.UnmarshalJSONContext(ctx, hopJSON)
+				exit = option.Outbound(end)
+			} else {
+				err = exit.UnmarshalJSONContext(ctx, hopJSON)
+			}
+			if err != nil || exit.Type != p.hop.Type ||
 				!s.prepare(&exit, selectedTag, mainTag, tag) {
 				return nil, badChain
 			}
-			result = append(result, exit)
+			if isEndpoint(exit) {
+				p.bindLogin(exit.Tag, s.ChainProfileID, hopVertex)
+				addProfileNode(cfg, exit)
+			} else {
+				result = append(result, exit)
+			}
 		}
 	}
 	return result, ok

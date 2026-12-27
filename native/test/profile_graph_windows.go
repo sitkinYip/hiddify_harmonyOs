@@ -1,0 +1,173 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/option"
+)
+
+func testProfileGraph() error {
+	target := httptest.NewTLSServer(http.HandlerFunc(testHTTP))
+	defer target.Close()
+	address := strings.TrimPrefix(target.URL, "https://")
+	exit, err := localProxy(address, 'D', 0)
+	if err != nil {
+		return err
+	}
+	defer exit.Close()
+	entry, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer entry.Close()
+	var hits atomic.Int32
+	go entryProxy(entry, exit.Addr().String(), &hits)
+	body := fmt.Sprintf(`{"outbounds":[
+ {"type":"selector","tag":"Site","outbounds":["Chain","direct"],"default":"Chain"},
+ {"type":"http","tag":"Chain","server":"127.0.0.1","server_port":%d,"detour":"§hide§Entry"},
+ {"type":"http","tag":"§hide§Entry","server":"127.0.0.1","server_port":%d},
+ {"type":"direct","tag":"direct"}]}`, exit.Addr().(*net.TCPAddr).Port, entry.Addr().(*net.TCPAddr).Port)
+	cfg, _ := readSettings("")
+	cfg.TestURL = target.URL + "/generate_204"
+	for i, input := range []string{body, filterPrefix + `{"keepNames":["Chain"]}` + "\n" + body} {
+		nodes, code := parseNodes(input)
+		if code != ok || len(nodes) != 2-i || nodes[0].Tag != []string{"Site", "Chain"}[i] {
+			return fmt.Errorf("dependency graph %d parse %d/%d", i, code, len(nodes))
+		}
+		s, code := startProxy(-1, nodes, os.TempDir(), cfg, -1)
+		if code != ok {
+			return fmt.Errorf("dependency graph start %d", code)
+		}
+		before := hits.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, err := urltest.URLTest(ctx, cfg.TestURL, s.proxies.selector)
+		cancel()
+		s.close()
+		if err != nil || hits.Load() == before {
+			return fmt.Errorf("dependency graph selector did not dial through hidden HTTP member: %v", err)
+		}
+	}
+	fmt.Fprintln(output, "Profile graph: selector, hidden detour, no direct fallback and filtered dependencies via HTTPS passed")
+	wg := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 32)))
+	conf := "[Interface]\nPrivateKey = " + wg + "\nAddress = 10.1.1.2/32\n[Peer]\nPublicKey = " + wg + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = 127.0.0.1:4318\n"
+	sstp := `{"type":"sstp-client","tag":"SSTP","server":"127.0.0.1","server_port":443,"tls":{"enabled":true}}`
+	openvpn := "client\ndev tun\nproto tcp\nremote 127.0.0.1 1194\nauth-user-pass\nremote-cert-tls server\npeer-fingerprint " + strings.Repeat("cd", 32) + "\n"
+	ovpnJSON := `{"type":"openvpn-client","tag":"vpn","server":"127.0.0.1","server_port":1194,"tls":{"peer_fingerprint":"` + strings.Repeat("cd", 32) + `"}}`
+	if err := testLoginBindings(sstp); err != nil {
+		return err
+	}
+	for i, raw := range []string{conf, sstp, openvpn, `{"endpoints":[` + sstp + `]}`, `{"endpoints":[` + ovpnJSON + `]}`, ovpnJSON} {
+		var hints []vpnHint
+		nodes, code := readLogins(raw, nil, nil, &hints)
+		if code != ok || len(nodes) != 1 || !isEndpoint(nodes[0]) {
+			return fmt.Errorf("standalone endpoint %d parsed as %d, %d", i, code, len(nodes))
+		}
+		if i > 0 {
+			if len(hints) != 1 || !hints[0].Missing || len(hints[0].Key) != 64 {
+				return fmt.Errorf("endpoint %d missing login prompt", i)
+			}
+			fp := strings.Repeat("AF:", 31) + "AF"
+			if loginFailure(hints[0], errors.New("authentication failed: temporary failure")) != nil || loginFailure(hints[0], errors.New("authentication failed")) == nil {
+				return errors.New("login classification")
+			}
+			hint := loginFailure(hints[0], errors.New("peer fingerprint mismatch: peer-fingerprint "+fp))
+			if hint == nil || hint.Fingerprint != fp || !hint.Changed || hint.Name != "" {
+				return errors.New("wrong trust prompt")
+			}
+			credentials, _ := json.Marshal([]vpnLogin{{Key: hints[0].Key, Revision: hints[0].Revision, Username: "fixture", Password: "fixture", Fingerprint: fp}})
+			hints = nil
+			nodes, code = readLogins(vpnLoginPrefix+string(credentials)+"\n"+raw, nil, nil, &hints)
+			if code != ok || len(hints) != 1 || hints[0].Missing {
+				return fmt.Errorf("endpoint %d login not applied", i)
+			}
+			switch o := plainNode(nodes[0]).Options.(type) {
+			case *option.OpenVPNClientEndpointOptions:
+				if o.Username != "fixture" || o.TLS == nil || len(o.TLS.PeerFingerprint) != 1 || o.TLS.PeerFingerprint[0] != strings.Repeat("af", 32) {
+					return errors.New("OpenVPN trust")
+				}
+			case *option.SSTPClientEndpointOptions:
+				if o.Username != "fixture" || o.TLS == nil || o.TLS.Insecure || len(o.TLS.CertificateSHA256) != 1 || len(o.TLS.CertificateSHA256[0]) != 32 {
+					return errors.New("SSTP trust")
+				}
+			}
+			hints = nil
+			_, code = readLogins(vpnLoginPrefix+string(credentials)+"\n"+strings.ReplaceAll(raw, "127.0.0.1", "127.0.0.2"), nil, nil, &hints)
+			if code != ok || len(hints) != 1 || !hints[0].Missing {
+				return errors.New("credentials moved to another server")
+			}
+		}
+		s, code := startProxy(-1, nodes, os.TempDir(), cfg, -1)
+		if code != ok {
+			return fmt.Errorf("standalone endpoint %d failed (%d)", i, code)
+		}
+		s.close()
+	}
+	for _, raw := range []string{strings.Replace(sstp, `"enabled":true`, `"enabled":true,"certificate_path":"fixture.pem"`, 1),
+		`{"endpoints":[{"type":"openvpn-client","server":"127.0.0.1","server_port":1194,"tls":{"client_key_path":"fixture.key"}}]}`,
+		`{"endpoints":[{"type":"openvpn-client","server":"127.0.0.1","server_port":1194,"system":true}]}`} {
+		if _, code := parseNodes(raw); code == ok {
+			return errors.New("unsafe endpoint path or system tunnel accepted")
+		}
+	}
+	fmt.Fprintln(output, "Profile graph: WG conf, SSTP and OpenVPN, missing and rejected credentials, pinning, identity and path guards passed")
+	return nil
+}
+
+func testLoginBindings(sstp string) error {
+	const base = `{"outbounds":[{"type":"http","tag":"Other","server":"127.0.0.1","server_port":8443}],"endpoints":[`
+	const drop = filterPrefix + `{"dropNames":["SSTP"]}` + "\n"
+	var hints []vpnHint
+	nodes, code := readLogins(drop+base+sstp+`]}`, nil, nil, &hints)
+	if code != ok || len(nodes) != 1 || len(hints) != 0 {
+		return fmt.Errorf("filtered VPN endpoint triggered login (%d, %d, %d)", code, len(nodes), len(hints))
+	}
+	via := strings.Replace(base, `"tag":"Other"`, `"tag":"Other","detour":"SSTP"`, 1)
+	_, code = readLogins(drop+via+sstp+`]}`, nil, nil, &hints)
+	if code != ok || len(hints) != 1 || !hints[0].Missing {
+		return fmt.Errorf("filtered VPN detour lost its login (%d, %d)", code, len(hints))
+	}
+	key := hints[0].Key
+	row := vpnLogin{Key: key, Revision: hints[0].Revision, Username: "fixture", Password: "temporary"}
+	frame, _ := json.Marshal([]vpnLogin{row})
+	header := vpnLoginPrefix + string(frame) + "\n"
+	for i, modified := range []string{
+		strings.Replace(sstp, `"SSTP"`, `"SSTP-2"`, 1),
+		strings.Replace(sstp, `"enabled":true`, `"enabled":true,"insecure":true`, 1),
+		strings.Replace(sstp, `"server_port":443`, `"server_port":443,"auth_methods":["mschapv2"]`, 1),
+	} {
+		hints = nil
+		_, code = readLogins(header+modified, nil, nil, &hints)
+		if code != ok || len(hints) != 1 || hints[0].Key == key || !hints[0].Missing {
+			return fmt.Errorf("changed VPN identity %d: code %d, hints %d", i, code, len(hints))
+		}
+	}
+	hints = nil
+	nodes, code = readLogins(header+sstp, nil, nil, &hints)
+	if code != ok || len(hints) != 1 || hints[0].Key != key || hints[0].Missing {
+		return errors.New("credential application changed endpoint identity")
+	}
+	cfg, _ := readSettings("")
+	cfg.MainProfileID = "test-profile"
+	plan, code := cfg.planChain(nodes, 0)
+	if code != ok {
+		return errors.New("VPN endpoint plan failed")
+	}
+	plan.bindLogin(nodeTag(0), cfg.MainProfileID, nodes[0].Options.(*profileVertex))
+	ref := plan.logins[nodeTag(0)]
+	if ref.Key != key || ref.Profile != cfg.MainProfileID || ref.Name != "" || ref.Revision != "" {
+		return errors.New("login failure lost its profile or endpoint identity")
+	}
+	return nil
+}

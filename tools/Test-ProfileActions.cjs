@@ -12,8 +12,8 @@ const compile = code => ts.transpileModule(code, {
 const helpers = {};
 new Function('exports', compile(source('profiles/ProfilePaste')))(helpers);
 const { profileText, pasteError } = helpers;
-const HdyPanel = { Add: 1, Profiles: 2, Details: 3, Updates: 4, Nodes: 5 };
-const HdyCoreState = { Loading: 0, Ready: 1 };
+const HdyPanel = { Add: 1, Profiles: 2, Details: 3, Updates: 4, Nodes: 5, Logs: 6, Quick: 7 };
+const HdyCoreState = { Loading: 0, Ready: 1, Failed: 2 };
 const VpnState = { Idle: 0, Starting: 1, Connected: 2, Stopping: 3, Failed: 4, Reloading: 5, Blocked: 6 };
 const PasteButtonOnClickResult = { SUCCESS: 0, FAILURE: 1 };
 const hour = 3600000;
@@ -33,12 +33,13 @@ const { normalizeProfileLink } = moduleUnderTest('ProfileInputs', { './ProfileFi
 // Exercise production actions independently of ArkUI's declarative builder syntax.
 const index = source('pages/Index');
 const actions = [
+  'prepare', 'openSetting',
   'editContent', 'clearDraft', 'paste', 'pasteClicked', 'showManual', 'showPanel', 'preview', 'inputContext',
   'incoming', 'chooseImport', 'importCurrent', 'chooseDuplicate', 'canChange', 'apply', 'refreshProfile',
   'refreshed', 'flash', 'notifyFailure', 'toast', 'stop', 'selectProfile', 'pinProfile', 'backToProfiles',
   'editProfile', 'detailProfile', 'saveDetail', 'removeProfile', 'batchUpdate', 'failedProfiles',
   'staleProfiles', 'clearStale', 'scheduleUpdates', 'panelHeight', 'saveAutoMode', 'persistSettings',
-  'rulesUpdated', 'networkOptions', 'confirmRebuild',
+  'rulesUpdated', 'networkOptions', 'confirmRebuild', 'failedLogin', 'loginIfNeeded', 'submitLogin', 'cancelLogin',
   'activeLabel', 'activeMode', 'activeName', 'activeDescription'
 ].map(name => {
   const match = index.match(new RegExp('^  private (?:async )?' + name + '\\([\\s\\S]*?^  }', 'm'));
@@ -55,6 +56,10 @@ function fixture() {
   const imports = [], requests = [], events = [], toasts = [], restarts = [], rebuilds = [], reloads = [], stops = [];
   const fake = {
     ...management, ...schedule, ...report, core: {}, profileText, pasteError, normalizeProfileLink, VpnState,
+    SETTINGS_UNAVAILABLE: 'settings locked', databaseName: async (_, name) => name,
+    loadSettings: () => fake.readSettings(), hasOldStores: async () => false,
+    ProfileStore: class { constructor() { fake.profileOpens++; } },
+    profileOpens: 0, NodeSession: class { connect() {} },
     AUTO_NODE: '#hdy-auto#', autoModeLabel: config => config.label,
     nodeLabel: name => name.replace('🇯🇵 ', ''), async ensureRules() {}, async discardRules() {},
     async saveSettings(_ctx, settings) {
@@ -94,7 +99,7 @@ function fixture() {
     async importProfile(...args) { imports.push(args); return { nodes: ['Demo'] }; }
   };
   const page = Object.assign(new ui.Actions(), {
-    active: true, visible: true, sheetVisible: true, panel: HdyPanel.Add, pasteTicket: 0, pasting: false,
+    active: true, visible: true, storesReady: true, sheetVisible: true, panel: HdyPanel.Add, pasteTicket: 0, pasting: false,
     store, files: [], importRows: [], pendingInputs: [], inputName: '', inputText: '', username: '', password: '',
     coreStatus: HdyCoreState.Ready, profiles: items.map(p => ({ ...p })), nodeView: { testing: false },
     config: { userAgent: 'test', chainStatus: 'off' }, saving: false, refreshingId: '', switching: -2,
@@ -137,6 +142,62 @@ function fixture() {
 
 const link = 'https://example.invalid/config';
 async function run() {
+  {
+    const {page, fake} = fixture();
+    Object.assign(page, {attached: true, store: undefined, sheetVisible: false, tab: 0, theme() {}});
+    fake.readSettings = async () => { throw Error(fake.SETTINGS_UNAVAILABLE); };
+    const checkBlocked = () => {
+      page.showPanel(HdyPanel.Add);
+      page.showPanel(HdyPanel.Quick);
+      assert.equal(page.sheetVisible, false);
+      page.openSetting('apps');
+      assert.equal(page.tab, 0);
+    };
+    await page.prepare();
+    assert.equal(page.allowSeparateStores, true);
+    checkBlocked();
+    assert.equal(fake.profileOpens, 0);
+    fake.readSettings = async () => ({});
+    fake.core.check = async () => 42;
+    page.reloadProfiles = async () => { checkBlocked(); };
+    page.scheduleUpdates = () => {};
+    await page.prepare();
+    assert.equal(fake.profileOpens, 1);
+    page.showPanel(HdyPanel.Add);
+    assert.equal(page.sheetVisible, true);
+    page.openSetting('apps');
+    assert.equal(page.tab, 1);
+  }
+  console.log('PASS imports and settings wait for the recovered profile database');
+  for (const status of [VpnState.Starting, VpnState.Stopping, VpnState.Failed, VpnState.Idle]) {
+    const {page, store, restarts, reloads, toasts} = fixture();
+    const session = 'login-attempt';
+    const failed = {profile:'a', key:'3'.repeat(64), protocol:'sstp-client', fingerprint:'AD:'.repeat(31)+'AD'};
+    const retries = [];
+    page.vpnStatus = VpnState.Starting;
+    page.sheetVisible = false;
+    store.vpnPrompt = async (id, hint) => {
+      assert.equal(id,'a');
+      assert.deepEqual(hint,failed);
+      return {id, ...failed};
+    };
+    store.saveVpnLogin = async () => { page.vpnStatus = status; };
+    page.controller.retryLogin = id => {
+      retries.push(id);
+      return status !== VpnState.Idle;
+    };
+    page.failedLogin(JSON.stringify([failed]),session);
+    await tick();
+    assert.equal(page.promptSession,session);
+    await page.submitLogin('','');
+    assert.deepEqual(retries,[session]);
+    assert.deepEqual(toasts,status === VpnState.Idle ? ['已保存'] : []);
+    assert.equal(page.vpnPrompt, undefined);
+    assert.equal(page.promptSession, '');
+    assert.deepEqual(restarts,[]);
+    assert.deepEqual(reloads,[]);
+  }
+  console.log('PASS trust confirmation preserves the original login attempt while the connection state changes');
   {
     const {page} = fixture();
     const profile = page.profiles[0];

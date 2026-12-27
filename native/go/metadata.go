@@ -224,6 +224,7 @@ func (s *inspectionState) update(gen uint64, meta nodeMeta) {
 // Source options are kept only by the running engine or an offline parse.
 // A protected profile never exposes its server address or port.
 func describeNode(index int, row option.Outbound, hidden bool) (nodeMeta, string) {
+	row = plainNode(row)
 	meta := nodeMeta{Index: index, Protocol: row.Type, Hop: "off", Services: []siteAnswer{}}
 	if option.InsecureReason(row.Options) != "" {
 		meta.Warning = "insecure"
@@ -231,11 +232,10 @@ func describeNode(index int, row option.Outbound, hidden bool) (nodeMeta, string
 	if hidden {
 		return meta, ""
 	}
-	server, ok := row.Options.(option.ServerOptionsWrapper)
-	if !ok {
+	endpoint := vpnServer(row)
+	if endpoint.Server == "" {
 		return meta, ""
 	}
-	endpoint := server.TakeServerOptions()
 	meta.Port = int(endpoint.ServerPort)
 	host := canonicalHost(endpoint.Server)
 	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {

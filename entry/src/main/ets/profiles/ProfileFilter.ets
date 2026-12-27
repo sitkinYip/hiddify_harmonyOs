@@ -85,7 +85,7 @@ export function filterChoices(nodes: string[], types: string[]): FilterOptions {
 const FILTER_HEADER = '#!hdy-local-profile-filter-v1 ';
 
 export function nativeBody(body: string, filter?: ProfileFilter): string {
-  if (body.trimStart().startsWith(FILTER_HEADER)) {
+  if (body.trimStart().startsWith(FILTER_HEADER) || body.trimStart().startsWith('#!hdy-local-vpn-v1 ')) {
     throw new Error('配置包含保留的筛选标记');
   }
   if (!hasFilter(filter)) {

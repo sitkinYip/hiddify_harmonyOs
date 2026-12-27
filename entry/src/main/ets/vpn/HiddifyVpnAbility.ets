@@ -1,4 +1,5 @@
 import { Want } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -10,11 +11,25 @@ import { TunnelStats } from './HttpsProbe';
 import { SessionNodes } from './NodeCommands';
 import { NetworkWatch } from './NetworkWatch';
 import { OwnerWatch } from './VpnOwner';
-import { COMMAND, Signal, STATUS, TUN_ADDRESS, TUN_ADDRESS6, VPN_DNS, listen, notify, unlisten, vpnWant } from './VpnChannel';
+import { COMMAND, Signal, STATUS, TUN_ADDRESS, TUN_ADDRESS6, VPN_DNS, listen, notify, unlisten, validVpnId,
+  vpnWant } from './VpnChannel';
 
 interface ProviderStatus {
   code: number;
   provider?: string;
+}
+
+interface LoginReply {
+  vpn?: LoginFailure[];
+}
+
+interface LoginFailure {
+  key: string;
+  profile?: string;
+  protocol: string;
+  missing?: boolean;
+  fingerprint?: string;
+  changed?: boolean;
 }
 
 interface CoreStats extends TunnelStats {
@@ -97,9 +112,13 @@ function coreFailure(result: number): string {
 }
 
 export default class HiddifyVpnAbility extends VpnExtensionAbility {
+  private lastLogin: string = '';
+  private checkLogin: boolean = false;
   private bundle: string = '';
   private session: string = '';
   private ownerPid: number = 0;
+  private challenge: string = '';
+  private retryOwner: number = -1;
   private owner: OwnerWatch = new OwnerWatch();
   private notice: TunnelNotice = new TunnelNotice();
   private noticePending: boolean = false;
@@ -143,12 +162,19 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     this.bundle = this.context.applicationInfo.name;
     const id = want.parameters?.['session'];
     const pid = want.parameters?.['owner'];
-    if (typeof id !== 'string' || !/^[0-9a-fA-F-]{36}$/.test(id) || typeof pid !== 'number' || pid <= 0) {
-      hilog.error(0, 'Hiddify', 'VPN extension missing session');
+    // First-time authorization can re-create the Want without parameters.
+    // A partial Want must still match every original field that survived.
+    if ((id !== undefined && (typeof id !== 'string' || !validVpnId(id))) ||
+      (pid !== undefined && (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0))) {
+      this.ownerLost = true;
+      this.close();
       return;
     }
-    this.session = id;
-    this.ownerPid = pid;
+    this.session = typeof id === 'string' ? id : '';
+    this.ownerPid = typeof pid === 'number' ? pid : 0;
+    if (!this.session || !this.ownerPid) {
+      this.challenge = util.generateRandomUUID();
+    }
     this.pending = this.subscribe();
   }
 
@@ -167,14 +193,58 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
           this.ownerLost = true;
           this.close('启动请求已过期，请重试');
         }, 10000);
-        this.report();
+        if (this.challenge) {
+          this.requestOwner();
+        } else {
+          this.report();
+        }
       }
     } catch {
+      this.ownerLost = true;
       this.close('无法接收连接指令，请重试');
     }
   }
 
+  private requestOwner(): void {
+    if (this.phase !== Signal.Awaiting || !this.challenge) {
+      return;
+    }
+    if (this.session && this.ownerPid) {
+      this.report();
+    } else {
+      notify(this.bundle, STATUS, this.challenge, Signal.RequestOwner);
+    }
+    this.retryOwner = setTimeout(() => this.requestOwner(), 700);
+  }
+
+  private confirmOwner(message: commonEventManager.CommonEventData): void {
+    const value = message.parameters?.['detail'] as string | undefined;
+    if (this.phase !== Signal.Awaiting || !this.challenge || message.data !== this.challenge ||
+      typeof value !== 'string' || value.length > 47) {
+      return;
+    }
+    const parts = value.split(':');
+    if (parts.length !== 2 || !validVpnId(parts[0]) || !/^[1-9][0-9]{0,9}$/.test(parts[1])) {
+      return;
+    }
+    const pid = Number(parts[1]);
+    if ((this.session && this.session !== parts[0]) || (this.ownerPid && this.ownerPid !== pid)) {
+      return;
+    }
+    this.session = parts[0];
+    this.ownerPid = pid;
+    // The reply supplies identity only. Activation needs a second, live
+    // confirmation after the UI has seen the bound session.
+    this.report();
+  }
+
   private command(message: commonEventManager.CommonEventData): void {
+    if (!this.session || !this.ownerPid) {
+      if (message.code === Signal.ConfirmOwner) {
+        this.confirmOwner(message);
+      }
+      return;
+    }
     if (message.code === Signal.RulesUpdated) {
       if (this.phase === Signal.Ready && this.verified) {
         this.reload(false);
@@ -200,10 +270,18 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     if (message.data !== this.session) {
       return;
     }
-    if (message.code === Signal.Stop) {
-      this.close();
-    } else if (message.code === Signal.Fault) {
-      this.close('隧道未通过连通性检查');
+    if (message.code === Signal.Stop || message.code === Signal.Fault) {
+      const fault = message.code === Signal.Fault;
+      // A rejected login can fail the first HTTPS check before the 800 ms
+      // sample. Never delay protection, owner teardown or an explicit stop.
+      if ((fault || message.parameters?.['detail'] === 'checkLogin') && this.checkLogin && !this.lastLogin &&
+        !this.verified && this.visible && this.phase === Signal.Ready) {
+        const last = this.checkLogins(true);
+        if (!this.guard) {
+          this.pending = this.pending.then(() => last);
+        }
+      }
+      this.close(fault ? '隧道未通过连通性检查' : '');
     } else if (message.code === Signal.Reload) {
       this.reload(message.parameters?.['detail'] === 'replace');
     } else if (message.code === Signal.Verified && this.phase === Signal.Ready) {
@@ -224,6 +302,11 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     } else if (message.code === Signal.CheckReply && this.phase === Signal.Ready) {
       this.checkReply(Number(message.parameters?.['detail']));
     } else if (message.code === Signal.Activate && this.phase === Signal.Awaiting) {
+      if (this.challenge && message.parameters?.['detail'] !== this.challenge) {
+        return;
+      }
+      clearTimeout(this.retryOwner);
+      this.challenge = '';
       clearTimeout(this.deadline);
       this.phase = Signal.Starting;
       this.report();
@@ -483,6 +566,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       this.nodes = new SessionNodes(store, profile, () => this.close('节点切换未能保存，请重新连接'));
+      this.lastLogin = '';
+      this.checkLogin = !!profile.hasVpnLogin;
       this.phase = Signal.Ready;
       if (!this.watching) {
         this.network.start();
@@ -508,6 +593,37 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       const code = (err as BusinessError).code;
       hilog.error(0, 'Hiddify', 'VPN stage=%{public}s code=%{public}d', step, code ?? -1);
       this.close(code === 2203002 ? '已有 VPN 连接，请先断开' : `${step}失败（${code ?? 0}）`);
+    }
+  }
+
+  private async checkLogins(finalCheck: boolean = false): Promise<void> {
+    const activeNodes = this.nodes;
+    let timer = -1;
+    try {
+      const task: Promise<string> = core.command('{"op":"vpnNeeds"}');
+      const result = finalCheck ? await Promise.race([task, new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve('{}'), 200);
+      })]) : await task;
+      const report = JSON.parse(result) as LoginReply;
+      const stale = finalCheck ? this.phase !== (this.guard ? Signal.Blocked : Signal.Closing) :
+        this.phase !== Signal.Ready || this.nodes !== activeNodes;
+      if (!activeNodes || stale || !this.visible || this.ownerLost || this.destroyed) {
+        return;
+      }
+      if (!report.vpn?.length) {
+        this.lastLogin = '';
+        return;
+      }
+      // Only fixed-format identifiers and the new SHA-256 pin cross IPC.
+      const detail = JSON.stringify(report.vpn, ['key', 'profile', 'protocol', 'missing', 'changed', 'fingerprint']);
+      if (detail !== this.lastLogin && detail.length < 6400) {
+        notify(this.bundle, STATUS, this.session, Signal.VpnLogin, detail);
+        this.lastLogin = detail;
+      }
+    } catch {
+      // A stale or closing session will be sampled again only if still ready.
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -541,6 +657,9 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       }
       if (this.visible) {
         notify(this.bundle, STATUS, this.session, Signal.Stats, JSON.stringify(stats));
+        if (this.checkLogin) {
+          await this.checkLogins();
+        }
       }
       this.notice.sample(stats.up, stats.down);
     } catch {
@@ -566,7 +685,9 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       return;
     }
     let value = detail;
-    if (this.phase === Signal.Ready) {
+    if (this.phase === Signal.Awaiting) {
+      value = this.challenge;
+    } else if (this.phase === Signal.Ready) {
       value = (this.ipv6 ? 'dual' : 'v4') + ':' + this.routeKey + (this.guard ? ':guard' : '');
     } else if (this.phase === Signal.Blocked) {
       value = this.blockedReason;
@@ -623,6 +744,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     if (this.phase === Signal.Closing || this.phase === Signal.Closed) {
       return;
     }
+    clearTimeout(this.retryOwner);
     clearTimeout(this.deadline);
     clearTimeout(this.sampleTimer);
     this.wakeProvider?.();
@@ -677,7 +799,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       hilog.warn(0, 'Hiddify', 'Failed to close VPN notification');
     }
     this.phase = Signal.Closed;
-    this.report(detail);
+    // Revocation and owner exit during teardown cancel pending login retries.
+    this.report(this.destroyed || this.ownerLost ? '' : detail);
     if (this.ownerLost && !this.destroyed) {
       try {
         await vpnExtension.stopVpnExtensionAbility(vpnWant(this.bundle, this.session));

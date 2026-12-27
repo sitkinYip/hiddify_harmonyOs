@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { relationalStore } from '@kit.ArkData';
 import core from 'libhiddify.so';
-import { AppSettings, chainProvider, effectiveSettings, loadSettings, RuleSet } from '../settings/SettingsStore';
+import { AppSettings, chainProvider, databaseName, effectiveSettings, loadSettings, RuleSet } from '../settings/SettingsStore';
 import { ensureRules } from '../settings/RuleFiles';
 import { ruleVersions, RuleVersions } from '../settings/BuiltinRules';
 import { checkSize, profileSource, protectedContent, readSubscription, Subscription, unwrapImport, Usage } from './Subscription';
@@ -58,6 +58,8 @@ export function noMeasurements(): Measurements {
 }
 
 export interface VpnProfile extends Usage {
+  hasVpnLogin?: boolean;
+  needsLogin?: boolean;
   keepTop?: KeepTop;
   keepHeader?: number;
   filter?: ProfileFilter;
@@ -128,6 +130,9 @@ function authHeader(source: string, auth?: ProfileAuth): string {
 // Extend the existing encrypted JSON field. Legacy rows still hold just Usage.
 // Keep credentials out of VpnProfile, sharing, validation errors and URLs.
 interface StoredUsage extends Usage {
+  hasVpnLogin?: boolean;
+  needsLogin?: boolean;
+  vpnLogins?: VpnLogin[];
   keepTop?: KeepTop;
   keepHeader?: number;
   filter?: ProfileFilter;
@@ -143,13 +148,59 @@ interface StoredUsage extends Usage {
 }
 
 interface StoredProfile extends ProfileDetail {
+  vpnLogins?: VpnLogin[];
   profile: VpnProfile;
   rawUsage: string;
   authorization: string;
 }
 
-function storedUsage(profile: VpnProfile, authorization: string): string {
+export interface VpnHint {
+  key: string;
+  profile?: string;
+  revision: string;
+  name: string;
+  protocol: string;
+  missing?: boolean;
+  fingerprint?: string;
+  changed?: boolean;
+}
+
+interface VpnLogin {
+  key: string;
+  revision: string;
+  username: string;
+  password: string;
+  fingerprint: string;
+}
+
+export interface LoginPrompt extends VpnHint {
+  id: string;
+  version: number;
+}
+
+function vpnBody(body: string, usage: StoredUsage): string {
+  const raw = nativeBody(body, normalizedFilter(usage.filter));
+  if (!usage.vpnLogins?.length) {
+    return raw;
+  }
+  const framed = '#!hdy-local-vpn-v1 ' + JSON.stringify(usage.vpnLogins) + '\n' + raw;
+  checkSize(framed);
+  return framed;
+}
+
+function retainLogins(profile: VpnProfile, parsed: ParsedNodes, saved?: StoredProfile): VpnLogin[] | undefined {
+  const hints = parsed.vpn ?? [];
+  profile.hasVpnLogin = !!hints.length || undefined;
+  const logins = saved?.vpnLogins?.filter((item: VpnLogin) => hints.some((hint: VpnHint) =>
+    hint.key === item.key && hint.revision === item.revision));
+  profile.needsLogin = hints.some((hint: VpnHint) => !!hint.missing &&
+    !logins?.some((item: VpnLogin) => item.key === hint.key && !!item.username)) || undefined;
+  return logins?.length ? logins : undefined;
+}
+
+function storedUsage(profile: VpnProfile, authorization: string, logins?: VpnLogin[]): string {
   const data: StoredUsage = {
+    hasVpnLogin: profile.hasVpnLogin, needsLogin: profile.needsLogin, vpnLogins: logins,
     upload: profile.upload, download: profile.download, total: profile.total, expire: profile.expire,
     pinned: profile.pinned, intervalHours: profile.intervalHours, serverHours: profile.serverHours,
     failedSince: profile.failedSince, lastAttempt: profile.lastAttempt, lastFailure: profile.lastFailure,
@@ -170,6 +221,7 @@ function selectedNode(parsed: ParsedNodes, previous: string, keep?: KeepTop): st
 }
 
 export interface SessionProfile {
+  hasVpnLogin?: boolean;
   keepTop?: KeepRuntime;
   protectedConfig?: boolean;
   id: string;
@@ -181,6 +233,7 @@ export interface SessionProfile {
 }
 
 interface ParseSummary extends NodeOmissions {
+  vpn?: VpnHint[];
   code: number;
   locked?: boolean;
   nodes?: string[];
@@ -190,6 +243,7 @@ interface ParseSummary extends NodeOmissions {
 }
 
 interface ParsedNodes extends KeepKinds {
+  vpn?: VpnHint[];
   nodes: string[];
   omissions?: NodeOmissions;
 }
@@ -264,7 +318,7 @@ let opening: Promise<relationalStore.RdbStore> | undefined;
 
 async function openStore(context: common.Context): Promise<relationalStore.RdbStore> {
   const options: relationalStore.StoreConfig = {
-    name: 'profiles.db',
+    name: await databaseName(context, 'profiles.db'),
     securityLevel: relationalStore.SecurityLevel.S3,
     encrypt: true
   };
@@ -294,6 +348,7 @@ function summary(row: relationalStore.ResultSet): VpnProfile {
       pinned: usage.pinned ?? false, intervalHours: usage.intervalHours ?? -1, serverHours: usage.serverHours ?? 0,
       failedSince: usage.failedSince ?? 0, lastAttempt: usage.lastAttempt ?? 0, lastFailure: usage.lastFailure ?? '',
       hasAuth: !!usage.authorization, protectedConfig: usage.protectedConfig ?? false,
+      hasVpnLogin: usage.hasVpnLogin, needsLogin: usage.needsLogin,
       keepHeader: usage.keepHeader, keepTop: usage.keepTop ? keepOverride(usage.keepTop, usage.keepHeader) : undefined,
       filter: normalizedFilter(usage.filter), omissions: nodeOmissions(usage.omissions),
       upload: usage.upload, download: usage.download, total: usage.total, expire: usage.expire
@@ -359,7 +414,7 @@ async function parseSummary(content: string, filtered: boolean = false): Promise
     result.nodes.some((node: string): boolean => typeof node !== 'string' || !node)) {
     throw new Error(parseFailure(result.code, result, filtered));
   }
-  return { nodes: result.nodes, types: result.types ?? [], transports: result.transports ?? [],
+  return { nodes: result.nodes, vpn: result.vpn, types: result.types ?? [], transports: result.transports ?? [],
     security: result.security ?? [], omissions: nodeOmissions(result) };
 }
 
@@ -411,10 +466,12 @@ export class ProfileStore {
       try {
         if (rows.goToNextRow()) {
           const usage = JSON.parse(rows.getString(5)) as StoredUsage;
-          const filter = normalizedFilter(usage.filter);
-          active = { id: rows.getString(0), content: nativeBody(rows.getString(1), filter), selected: rows.getString(2),
+          active = { id: rows.getString(0), content: vpnBody(rows.getString(1), usage), selected: rows.getString(2),
             protectedConfig: usage.protectedConfig || protectedContent(rows.getString(1)),
             nodes: JSON.parse(rows.getString(3)) as string[], bestIndex: -1 };
+          if (usage.hasVpnLogin) {
+            active.hasVpnLogin = true;
+          }
           if (usage.keepHeader !== undefined || usage.keepTop || active.nodes.length > DEFAULT_KEEP) {
             active.keepTop = keepSettings(usage.keepTop, usage.keepHeader);
           }
@@ -461,6 +518,12 @@ export class ProfileStore {
       }
     }
     options.keepTop = keep;
+    if (profile.hasVpnLogin) {
+      options.mainProfileId = profile.id;
+    }
+    if (options.ruleChoices) {
+      options.ruleChoices = options.ruleChoices.filter(choice => choice.profile === profile.id);
+    }
     if (options.chainMode !== 'profile') {
       if (options.chainStatus === 'extra_security') {
         if (profile.selected === AUTO_NODE || !profile.nodes.includes(profile.selected)) {
@@ -487,8 +550,11 @@ export class ProfileStore {
           const rows = await db.queryByStep('SELECT body, nodes, usage FROM profiles WHERE id=?', [extra]);
           try {
             if (rows.goToNextRow() && (JSON.parse(rows.getString(1)) as string[]).includes(name)) {
-              const filter = normalizedFilter((JSON.parse(rows.getString(2)) as StoredUsage).filter);
-              options.chainContent = nativeBody(rows.getString(0), filter);
+              const usage = JSON.parse(rows.getString(2)) as StoredUsage;
+              if (usage.hasVpnLogin) {
+                profile.hasVpnLogin = true;
+              }
+              options.chainContent = vpnBody(rows.getString(0), usage);
               return JSON.stringify(options);
             }
           } finally {
@@ -563,7 +629,8 @@ export class ProfileStore {
         }
       }
       const payload = JSON.stringify(options, PROBE_FIELDS) + JSON.stringify(config.rules) +
-        JSON.stringify(options.ruleSets) + '#' + revision;
+        JSON.stringify(options.ruleSets) + JSON.stringify(options.ruleOrder) +
+        JSON.stringify(options.ruleChoices) + String(config.systemDirect) + '#' + revision;
       return await core.digest(payload);
     } catch {
       // If the route cannot be identified, do not read or write a cache.
@@ -628,7 +695,7 @@ export class ProfileStore {
           // Also protect profiles created by versions that didn't flag them.
           profile.protectedConfig = profile.protectedConfig || protectedContent(content) || protectedContent(source);
           return { profile: profile, rawUsage: raw, source: source, content: content,
-            authorization: usage.authorization ?? '' };
+            vpnLogins: usage.vpnLogins, authorization: usage.authorization ?? '' };
         }
       } finally {
         rows.close();
@@ -696,7 +763,7 @@ export class ProfileStore {
   async pin(id: string, pinned: boolean): Promise<void> {
     const saved = await this.stored(id);
     saved.profile.pinned = pinned;
-    await this.update(saved, { usage: storedUsage(saved.profile, saved.authorization) });
+    await this.update(saved, { usage: storedUsage(saved.profile, saved.authorization, saved.vpnLogins) });
   }
 
   async saveKeep(profile: VpnProfile, value: KeepTop): Promise<void> {
@@ -714,7 +781,7 @@ export class ProfileStore {
     }
     // Keep the last successful download time and the measurements that
     // seed a quick scan. needsRestart compares this override separately.
-    await this.update(saved, { usage: storedUsage(saved.profile, saved.authorization), selected: selected });
+    await this.update(saved, { usage: storedUsage(saved.profile, saved.authorization, saved.vpnLogins), selected: selected });
   }
 
   private async copyName(title: string): Promise<string> {
@@ -747,7 +814,7 @@ export class ProfileStore {
       await store.executeSql('INSERT INTO profiles (' + FIELDS +
         ', source, body, chosen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         [util.generateRandomUUID(), name, JSON.stringify(profile.nodes), profile.selected, profile.updatedAt,
-          profile.remote ? 1 : 0, storedUsage(profile, saved.authorization), saved.source, saved.content, 0]);
+          profile.remote ? 1 : 0, storedUsage(profile, saved.authorization, saved.vpnLogins), saved.source, saved.content, 0]);
     } catch {
       throw new Error('无法创建副本');
     }
@@ -781,6 +848,7 @@ export class ProfileStore {
         throw new Error('请填写配置内容，不能填写订阅链接');
       }
       const parsed = await parseSummary(nativeBody(body, next), !!next);
+      saved.vpnLogins = retainLogins(profile, parsed, saved);
       const nodes = parsed.nodes;
       profile.omissions = parsed.omissions;
       profile.filter = next;
@@ -797,7 +865,7 @@ export class ProfileStore {
       profile.lastFailure = '';
     }
     profile.intervalHours = interval;
-    changes['usage'] = storedUsage(profile, authorization);
+    changes['usage'] = storedUsage(profile, authorization, saved.vpnLogins);
     await this.update(saved, changes);
   }
 
@@ -814,7 +882,8 @@ export class ProfileStore {
     profile.protectedConfig = false;
     await this.update(saved, {
       body: plain, nodes: JSON.stringify(nodes), selected: selectedNode(parsed, profile.selected, profile.keepTop),
-      updated: Math.max(Date.now(), version + 1), usage: storedUsage(profile, saved.authorization)
+      updated: Math.max(Date.now(), version + 1), usage: storedUsage(profile, saved.authorization,
+        retainLogins(profile, parsed, saved))
     });
   }
 
@@ -854,7 +923,7 @@ export class ProfileStore {
       profile.failedSince = failureStart(profile);
       profile.lastAttempt = Date.now();
       profile.lastFailure = profileFailure((error as Error)?.message, '订阅更新失败');
-      await this.update(saved, { usage: storedUsage(profile, saved.authorization) });
+      await this.update(saved, { usage: storedUsage(profile, saved.authorization, saved.vpnLogins) });
       throw new Error(profile.lastFailure);
     }
     return this.save(sub, parsed, '', authorization, false, saved);
@@ -882,7 +951,7 @@ export class ProfileStore {
       upload: sub.usage.upload, download: sub.usage.download, total: sub.usage.total, expire: sub.usage.expire,
       filter: previous?.filter, protectedConfig: protectedContent(sub.content), contentChanged: saved?.content !== sub.content
     };
-    const usage = storedUsage(profile, authorization);
+    const usage = storedUsage(profile, authorization, retainLogins(profile, parsed, saved));
     if (saved) {
       const values: relationalStore.ValuesBucket = {
         label: profile.name, nodes: JSON.stringify(nodes), selected: profile.selected, updated: now,
@@ -904,6 +973,60 @@ export class ProfileStore {
       }
     }
     return profile;
+  }
+
+  async vpnPrompt(id: string, failed?: VpnHint): Promise<LoginPrompt | undefined> {
+    if (failed && failed.profile !== id) {
+      return undefined;
+    }
+    const saved = await this.stored(id);
+    if (!failed && !saved.profile.needsLogin) {
+      return undefined;
+    }
+    const parsed = await parseSummary(vpnBody(saved.content, JSON.parse(saved.rawUsage) as StoredUsage));
+    const match = parsed.vpn?.find((item: VpnHint) => failed ?
+      item.key === failed.key && item.protocol === failed.protocol : item.missing === true);
+    if (!match) {
+      return undefined;
+    }
+    const fingerprint = failed?.fingerprint ?? '';
+    if (fingerprint && !/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(fingerprint)) {
+      return undefined;
+    }
+    return {
+      id: id, version: saved.profile.updatedAt, key: match.key, revision: match.revision, protocol: match.protocol,
+      name: saved.profile.protectedConfig ? saved.profile.name : (match.name || saved.profile.name),
+      fingerprint: fingerprint, changed: !!failed?.changed
+    };
+  }
+
+  async saveVpnLogin(prompt: LoginPrompt, user: string, password: string): Promise<void> {
+    const saved = await this.stored(prompt.id);
+    const profile = saved.profile;
+    if (profile.updatedAt !== prompt.version) {
+      throw new Error('配置已更新，请重试');
+    }
+    const digest = prompt.fingerprint ?? '';
+    if (digest ? !/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(digest) :
+      (!user.trim() || !password || user.length > 256 || password.length > 1024 ||
+        /[\x00-\x1f\x7f-\x9f]/.test(user + password))) {
+      throw new Error('凭据无效，请重试');
+    }
+    const parsed = await parseSummary(nativeBody(saved.content, profile.filter));
+    if (!parsed.vpn?.some((item: VpnHint) => item.key === prompt.key && item.revision === prompt.revision)) {
+      throw new Error('配置已更新，请重试');
+    }
+    const values = saved.vpnLogins ?? [];
+    const previous = values.find((item: VpnLogin) => item.key === prompt.key);
+    const next = values.filter((item: VpnLogin) => item.key !== prompt.key);
+    next.push({ key: prompt.key, revision: prompt.revision, username: digest ? (previous?.username ?? '') : user,
+      password: digest ? (previous?.password ?? '') : password, fingerprint: digest || previous?.fingerprint || '' });
+    saved.vpnLogins = next;
+    const login = retainLogins(profile, parsed, saved);
+    const usage = storedUsage(profile, saved.authorization, login);
+    // Validate the exact private runtime frame before replacing the stored revision.
+    await parseSummary(vpnBody(saved.content, JSON.parse(usage) as StoredUsage));
+    await this.update(saved, { usage: usage, updated: Math.max(Date.now(), profile.updatedAt + 1) });
   }
 
   async select(id: string, node: string, expected?: string): Promise<void> {

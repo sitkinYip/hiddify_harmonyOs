@@ -29,6 +29,24 @@ var sniffers = []string{C.ProtocolTLS, C.ProtocolHTTP, C.ProtocolQUIC, C.Protoco
 	C.ProtocolDTLS, C.ProtocolSSH, C.ProtocolRDP, C.ProtocolNTP}
 
 func (s settings) validRuleSets() bool {
+	if len(s.RuleOrder) > 148 || len(s.RuleChoices) > 512 {
+		return false
+	}
+	for _, r := range s.Rules {
+		if len(r.ProxyFilter) > 512 {
+			return false
+		}
+		for _, ref := range r.RuleSets {
+			if _, ok := s.resolveSet(ref); !ok {
+				return false
+			}
+		}
+	}
+	for _, c := range s.RuleChoices {
+		if c.Filter == "" || len(c.Filter) > 512 || len(c.Node) > 1024 || !slices.Contains([]string{"auto", "balance", "node"}, c.Mode) {
+			return false
+		}
+	}
 	if len(s.RuleSets) > 16 || s.CNRevision != "" && !builtinRevision.MatchString(s.CNRevision) ||
 		s.AdsRevision != "" && !builtinRevision.MatchString(s.AdsRevision) {
 		return false
@@ -96,6 +114,7 @@ func dohServer(value, tag string) fields {
 }
 
 type routingPolicy struct {
+	loaded      map[string]policyTags
 	routes, dns []fields
 	sets        []option.RuleSet
 	protocols   []string
@@ -126,7 +145,7 @@ func (p *routingPolicy) addDNS(match fields, action, directResolver string) {
 	switch action {
 	case "block":
 		match["action"], match["rcode"] = "predefined", 3 // NXDOMAIN, no upstream query
-	case "direct":
+	case "direct", "direct_with_fragment":
 		match["server"] = directResolver
 	default:
 		match["server"] = "remote"
@@ -144,100 +163,216 @@ func (p *routingPolicy) compile(ctx context.Context, s settings, dir, directReso
 	// These two checks verify the tunnel itself independently of user policy.
 	p.routes = append(p.routes, routeAction(fields{"domain": tunnelProbeHosts, "port": 443, "network": "tcp"}, "proxy"))
 	p.addDNS(fields{"domain": tunnelProbeHosts}, "proxy", directResolver)
-	for _, r := range s.Rules {
-		if !r.Enabled {
+	// Keep the pre-upgrade order when the user has not reordered anything.
+	// A user order references stable keys. Never let an unknown id execute
+	// somebody else's rule, or a removed rule-set match all destinations.
+	type step struct {
+		key string
+		r   *routeRule
+		set *policySet
+	}
+	var items []step
+	for i := range s.Rules {
+		r := &s.Rules[i]
+		items = append(items, step{key: "rule:" + r.ID, r: r})
+	}
+	for i := range s.RuleSets {
+		set := &s.RuleSets[i]
+		items = append(items, step{key: "set:" + set.File, set: set})
+	}
+	for _, id := range []string{"blockAds", "bypassRegion", "systemDirect", "bypassLan"} {
+		items = append(items, step{key: "builtin:" + id})
+	}
+	if len(s.RuleOrder) > 0 {
+		rank := make(map[string]int, len(s.RuleOrder))
+		for i, id := range s.RuleOrder {
+			rank[id] = i + 1
+		}
+		slices.SortStableFunc(items, func(a, b step) int {
+			left, right := rank[a.key], rank[b.key]
+			if left == 0 {
+				left = len(rank) + 1
+			}
+			if right == 0 {
+				right = len(rank) + 1
+			}
+			return left - right
+		})
+	}
+	for _, item := range items {
+		if item.r != nil {
+			if item.r.Enabled && !p.addRule(ctx, s, *item.r, root, directResolver) {
+				return false
+			}
 			continue
 		}
-		route, valid := r.compile()
-		if !valid {
-			return false
+		if item.set != nil {
+			if item.set.Enabled && !p.addSet(ctx, root, *item.set, directResolver) {
+				return false
+			}
+			continue
 		}
-		p.routes = append(p.routes, route)
-		p.protocols = append(p.protocols, r.Protocols...)
-		match := fields{}
-		for _, key := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex"} {
-			if value, found := route[key]; found {
-				match[key] = value
+		switch item.key {
+		case "builtin:bypassLan":
+			if s.BypassLAN {
+				p.routes = append(p.routes, routeAction(fields{"ip_is_private": true}, "direct"))
+			}
+		case "builtin:systemDirect":
+			if s.SystemDirect {
+				// System updates, account, cloud and push on HarmonyOS.
+				suffixes := []string{"hicloud.com", "dbankcloud.com", "dbankcdn.com", "huawei.com", "huawei.cn", "huaweicloud.com"}
+				p.routes = append(p.routes, routeAction(fields{"domain_suffix": suffixes}, "direct"))
+				p.addDNS(fields{"domain_suffix": suffixes}, "direct", directResolver)
+			}
+		case "builtin:blockAds":
+			if !s.BlockAds {
+				continue
+			}
+			for _, file := range []string{"geosite-ads.srs", "geosite-ads-extra.srs"} {
+				if !p.addSet(ctx, root, builtinSet(s.AdsRevision, file, "block"), directResolver) {
+					return false
+				}
+			}
+		case "builtin:bypassRegion":
+			if !s.CNDirect {
+				continue
+			}
+			for _, file := range []string{"geosite-cn.srs", "geoip-cn.srs"} {
+				if !p.addSet(ctx, root, builtinSet(s.CNRevision, file, "direct"), directResolver) {
+					return false
+				}
+			}
+			// Broad suffixes in the extra set overlap overseas lists.
+			exceptions := []string{"c.mi.com", "ru.ccb.com", "shortconn.im.qcloud.com"}
+			p.routes = append(p.routes, routeAction(fields{"domain_suffix": exceptions}, "proxy"))
+			p.addDNS(fields{"domain_suffix": exceptions}, "proxy", directResolver)
+			if !p.addSet(ctx, root, builtinSet(s.CNRevision, "geosite-cn-extra.srs", "direct"), directResolver) {
+				return false
 			}
 		}
-		if len(match) > 0 {
-			action := r.Outbound
-			if route["network"] != nil || len(r.Protocols)+len(r.Ports)+len(r.SourcePorts)+len(r.SourceIPCidrs) > 0 {
-				// DNS cannot predict the eventual port, source or application protocol.
-				// Keep the lookup tunneled and decide on the actual packet.
-				action = "proxy"
-			}
-			p.addDNS(match, action, directResolver)
-		}
-	}
-	var sources []policySet
-	for _, set := range s.RuleSets {
-		if set.Enabled {
-			sources = append(sources, set)
-		}
-	}
-	if s.BlockAds {
-		sources = append(sources, builtinSet(s.AdsRevision, "geosite-ads.srs", "block"),
-			builtinSet(s.AdsRevision, "geosite-ads-extra.srs", "block"))
-	}
-	if s.CNDirect {
-		sources = append(sources, builtinSet(s.CNRevision, "geosite-cn.srs", "direct"),
-			builtinSet(s.CNRevision, "geoip-cn.srs", "direct"))
-	}
-	if len(sources) == 0 {
-		return true
-	}
-	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() {
-		return false
-	}
-	for _, set := range sources {
-		if !p.addSet(ctx, root, set, directResolver) {
-			return false
-		}
-	}
-	if s.CNDirect {
-		// SagerNet's broad mi.com, ccb.com and qcloud.com suffixes overlap
-		// overseas lists. Keep those conflicts out of the extra direct rules.
-		// Explicit user choices, ad blocking and both original Hiddify sets
-		// above always win, including for connections with a known CN IP.
-		exceptions := []string{"c.mi.com", "ru.ccb.com", "shortconn.im.qcloud.com"}
-		p.routes = append(p.routes, routeAction(fields{"domain_suffix": exceptions}, "proxy"))
-		p.addDNS(fields{"domain_suffix": exceptions}, "proxy", directResolver)
-		return p.addSet(ctx, root, builtinSet(s.CNRevision, "geosite-cn-extra.srs", "direct"), directResolver)
 	}
 	return true
 }
 
-// Freeze each validated snapshot until the next successful reload or close.
-// File replacements must not change a decision in progress.
-func (p *routingPolicy) addSet(ctx context.Context, root string, set policySet, directResolver string) bool {
-	group, valid := loadRuleSource(filepath.Join(root, set.File))
+func (s settings) resolveSet(ref string) (policySet, bool) {
+	switch ref {
+	case "geosite-ads.srs", "geosite-ads-extra.srs":
+		return builtinSet(s.AdsRevision, ref, ""), true
+	case "geosite-cn.srs", "geoip-cn.srs", "geosite-cn-extra.srs":
+		return builtinSet(s.CNRevision, ref, ""), true
+	}
+	for _, set := range s.RuleSets {
+		if set.File == ref {
+			return set, true
+		}
+	}
+	return policySet{}, false
+}
+
+func (p *routingPolicy) addRule(ctx context.Context, s settings, r routeRule, root, directResolver string) bool {
+	route, valid := r.compile()
 	if !valid {
 		return false
 	}
-	var tags []string
+	if pool := s.pools[strings.TrimSpace(r.ProxyFilter)]; r.Outbound == "proxy" && pool != nil {
+		route["outbound"] = pool.target
+	}
+	match := fields{}
+	for _, key := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex"} {
+		if value, found := route[key]; found {
+			match[key] = value
+		}
+	}
+	var all, dns []string
+	for _, ref := range r.RuleSets {
+		set, found := s.resolveSet(ref)
+		if !found {
+			return false
+		}
+		tags, ok := p.loadTags(ctx, root, set.File)
+		if !ok {
+			return false
+		}
+		all = append(all, tags.route...)
+		if tags.dns != "" {
+			dns = append(dns, tags.dns)
+		}
+	}
+	if len(all) > 0 {
+		route["rule_set"] = all
+	}
+	if len(dns) > 0 {
+		match["rule_set"] = dns
+	}
+	p.routes = append(p.routes, route)
+	p.protocols = append(p.protocols, r.Protocols...)
+	if len(match) > 0 {
+		action := r.Outbound
+		if route["network"] != nil || len(r.Protocols)+len(r.Ports)+len(r.SourcePorts)+len(r.SourceIPCidrs) > 0 {
+			// A DNS query cannot prove a connection's ports or protocol.
+			action = "proxy"
+		}
+		p.addDNS(match, action, directResolver)
+	}
+	return true
+}
+
+type policyTags struct {
+	route []string
+	dns   string
+}
+
+// Freeze a validated snapshot once even when several rules use the same set.
+func (p *routingPolicy) loadTags(ctx context.Context, root, file string) (policyTags, bool) {
+	if t, ok := p.loaded[file]; ok {
+		return t, true
+	}
+	var tags policyTags
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || !policyFile.MatchString(file) {
+		return tags, false
+	}
+	group, valid := loadRuleSource(filepath.Join(root, file))
+	if !valid {
+		return tags, false
+	}
 	for i, part := range []option.PlainRuleSet{group.domains, group.ips} {
 		if len(part.Rules) == 0 {
 			continue
 		}
 		tag := "hdy-set-" + strconv.Itoa(len(p.sets))
-		tags = append(tags, tag)
+		tags.route = append(tags.route, tag)
+		if i == 0 {
+			tags.dns = tag
+		}
 		opt := option.RuleSet{Type: C.RuleSetTypeInline, Tag: []string{tag}, InlineOptions: part}
 		if data := group.compiled[i]; data != nil {
-			// hcore.NewService round-trips options through JSON. The binary
-			// matcher fields are deliberately omitted by sing-box's encoder.
 			path, err := ruleSnapshot(ctx, root, data)
 			if err != nil {
-				return false
+				return tags, false
 			}
 			opt = option.RuleSet{Type: C.RuleSetTypeLocal, Tag: []string{tag}, Format: C.RuleSetFormatBinary, LocalOptions: option.LocalRuleSet{Path: path}}
 		}
 		p.sets = append(p.sets, opt)
 	}
-	p.routes = append(p.routes, routeAction(fields{"rule_set": tags}, set.Outbound))
-	if len(group.domains.Rules) > 0 {
-		p.addDNS(fields{"rule_set": tags[0]}, set.Outbound, directResolver)
+	if len(tags.route) == 0 {
+		return tags, false
+	}
+	if p.loaded == nil {
+		p.loaded = make(map[string]policyTags)
+	}
+	p.loaded[file] = tags
+	return tags, true
+}
+
+func (p *routingPolicy) addSet(ctx context.Context, root string, set policySet, directResolver string) bool {
+	tags, valid := p.loadTags(ctx, root, set.File)
+	if !valid {
+		return false
+	}
+	p.routes = append(p.routes, routeAction(fields{"rule_set": tags.route}, set.Outbound))
+	if tags.dns != "" {
+		p.addDNS(fields{"rule_set": tags.dns}, set.Outbound, directResolver)
 	}
 	return true
 }

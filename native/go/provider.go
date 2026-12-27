@@ -102,10 +102,11 @@ func (s settings) providerOptions(built *option.Options, normalized map[string]o
 		}
 		return out, ok
 	}
-	if len(built.Endpoints) != 1 || built.Endpoints[0].Tag != tag || built.Endpoints[0].Type != C.TypeWARP {
+	peer, present := normalized[tag]
+	if !present || peer.Type != C.TypeWARP {
 		return none, badChain
 	}
-	endpoint := built.Endpoints[0]
+	endpoint := option.Endpoint(peer)
 	warp, valid := endpoint.Options.(*option.WARPEndpointOptions)
 	if !valid || warp.Detour != expected || warp.Profile.Detour != config.OutboundDirectFragmentTag ||
 		warp.Server != "" || warp.Scanner != nil || warp.Profile.License != "" {

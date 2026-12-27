@@ -28,7 +28,7 @@ function simulation(options = {}) {
   const timers = new Map();
   const states = [];
   const samples = [];
-  const api = { states, samples, alive: true, probes: 0, sockets: 0, destroyed: 0, stopped: 0,
+  const api = { states, samples, alive: true, probes: 0, sockets: 0, destroyed: 0, stopped: 0, holdProbe: options.holdFirst,
     starts: [], reloads: [], signals: [], key: routeKey, content: 'PRIVATE_CONTENT',
     selected: options.auto ? -1 : 0, saved: '', commands: [], resultParts: 0, notices: 0, noticeClosed: 0, uplink: 11 };
   const nodeCount = options.count ?? 3;
@@ -94,8 +94,30 @@ function simulation(options = {}) {
         if (event === channel.COMMAND) {
           api.signals.push(channel.Signal[data.code]);
           if (api.dropCommands) return;
+          if (data.code === channel.Signal.ConfirmOwner) {
+            assert.equal(data.data, api.challenge);
+            assert.equal(data.parameters.detail, api.requested.session + ':' + api.requested.owner);
+            if (options.staleOwner) data.data = crypto.randomUUID();
+            if (options.rejectOwner) data.parameters.detail = api.requested.session + ':0';
+          }
+          if (data.code === channel.Signal.Activate && api.challenge) {
+            assert.equal(data.data, api.requested.session);
+            assert.equal(data.parameters.detail, api.challenge);
+            if (options.staleActivation) data.parameters.detail = crypto.randomUUID();
+            if (options.dropFirstActivation && !api.activationLost) {
+              api.activationLost = true;
+              return;
+            }
+          }
         } else if (event === channel.STATUS && api.dropStatus) {
           return;
+        } else if (event === channel.STATUS && data.code === channel.Signal.RequestOwner) {
+          assert.ok(data.data && data.data !== api.requested.session);
+          api.challenge = data.data;
+          if (options.backgroundFirst) {
+            options.backgroundFirst = false;
+            api.background();
+          }
         }
         if (data.parameters.detail.includes('"offset"')) {
           const detail = JSON.parse(data.parameters.detail);
@@ -125,9 +147,16 @@ function simulation(options = {}) {
       if (options.deny) return observer(false);
       extension = new Ability();
       extension.context = app;
-      extension.onCreate(want);
+      api.requested = want.parameters;
+      const delivered = options.want ? options.want(want) : want;
+      extension.onCreate(delivered);
     },
-    stopVpnExtensionAbility: async () => { extension?.onDestroy(); extension = undefined; },
+    stopVpnExtensionAbility: async () => {
+      api.extensionStops = (api.extensionStops ?? 0) + 1;
+      if (options.holdRelease && api.sockets === 1) await new Promise(resolve => { api.finishRelease = resolve; });
+      extension?.onDestroy();
+      extension = undefined;
+    },
     createVpnConnection: () => ({
       async protectProcessNet() { this.protectedNet = true; },
       async create(cfg) {
@@ -234,6 +263,11 @@ function simulation(options = {}) {
         return JSON.stringify({ code: options.reloadCode ?? 0, other: 'PRIVATE_UNEXPECTED' });
       }
       queueMicrotask(() => rejectLeak(data));
+      if (op === 'vpnNeeds') {
+        if (options.waitLogin) await new Promise(() => {});
+        return JSON.stringify({ code: 0, vpn: [{ ...options.vpn, url:'PRIVATE_URL', username:'PRIVATE_USERNAME',
+          revision:'PRIVATE_REVISION', password:'PRIVATE_PASSWORD' }] });
+      }
       if (op === 'status' && options.provider) {
         return JSON.stringify({ code: 0, provider: options.provider(now), secret: 'PRIVATE_PROVIDER' });
       }
@@ -260,7 +294,11 @@ function simulation(options = {}) {
         downloads: names.map((_, i) => 123456789 + i), other: 'PRIVATE_UNEXPECTED'
       });
     },
-    stop: async () => { api.stopped++; return 0; },
+    stop: async () => {
+      if (options.holdStop && !api.stopped) await new Promise(resolve => { api.finishStop = resolve; });
+      api.stopped++;
+      return 0;
+    },
     hasReply: async port => Number(!options.noReply && (port === 44441 || port === 44442)),
     stats: async () => JSON.stringify({ ...counters, ...options.stats })
   };
@@ -290,7 +328,7 @@ function simulation(options = {}) {
       async active() {
         if (options.missing) throw Error('PRIVATE_ERROR');
         return { id: 'PRIVATE_PROFILE', content: api.content, selected: api.saved || (options.auto ? '#hdy-auto#' : names[0]),
-          nodes: names, bestIndex: 1 };
+          nodes: names, hasVpnLogin: !!options.vpn, bestIndex: 1 };
       }
       async select(id, name) {
         assert.equal(id, 'PRIVATE_PROFILE');
@@ -327,6 +365,11 @@ function simulation(options = {}) {
       api.detail = detail;
       states.push(VpnState[state]);
     }, (up, down) => samples.push([up, down]));
+    api.logins = [];
+    api.ui.onVpnLogin = (raw, session) => {
+      api.loginSession = session;
+      api.logins.push(JSON.parse(raw));
+    };
     await api.ui.attach(app);
     await flush();
   };
@@ -399,6 +442,54 @@ async function main() {
     app.expect('Failed');
   });
   await check('authorization denied', { deny: true }, app => app.expect('Failed'));
+  for (const key of ['both','session','owner']) {
+    await check('first system authorization omitted ' + key + ' and requires live ownership confirmation',
+      { want: ({parameters}) => key === 'both' ? {} : {parameters: key === 'owner' ?
+        {session:parameters.session} : {owner:parameters.owner}} }, async app => {
+        app.expect('Connected');
+        assert.equal(app.ui.connectedSession(), app.requested.session);
+        assert.equal(app.sockets,1);
+        assert.deepEqual(app.signals.filter(op => ['ConfirmOwner','Activate'].includes(op)), ['ConfirmOwner','Activate']);
+        await app.advance(11000);
+        app.expect('Connected');
+        assert.equal(app.sockets,1);
+      });
+  }
+  await check('missing Want waits for the foreground and retries a lost activation independently',
+    {want:() => ({}), backgroundFirst:true, dropFirstActivation:true}, async app => {
+      app.expect('Starting');
+      assert.equal(app.sockets,0);
+      app.foreground();
+      await app.advance(750);
+      assert.equal(app.sockets,0);
+      await app.advance(750);
+      app.expect('Connected');
+      assert.equal(app.sockets,1);
+    });
+  for (const [name, options] of Object.entries({
+    challenge:{staleOwner:true}, activation:{staleActivation:true}, invalidOwner:{rejectOwner:true},
+    otherSession:{want:() => ({parameters:{session:crypto.randomUUID()}})},
+    otherOwner:{want:() => ({parameters:{owner:234}})},
+    malformed:{want:() => ({parameters:{session:'no'}})}
+  })) {
+    await check('unbound extension expires without a TUN after ' + name, {want:() => ({}), ...options}, async app => {
+      await app.advance(11000);
+      assert.ok(app.extensionStops > 0);
+      assert.equal(app.sockets,0);
+      assert.equal(app.starts.length,0);
+    });
+  }
+  for (const action of ['disconnect','detach']) {
+    await check('no late first authorization after ' + action, {want:() => ({}), backgroundFirst:true}, async app => {
+      app.expect('Starting');
+      await app.ui[action]();
+      app.foreground();
+      await app.advance(11000);
+      assert.equal(app.sockets,0);
+      assert.equal(app.starts.length,0);
+      assert.ok(app.extensionStops > 0);
+    });
+  }
   await check('one process observer across reconnects', {}, async app => {
     for (let i = 0; i < 3; i++) {
       app.expect('Connected');
@@ -547,6 +638,98 @@ async function main() {
     });
   await check('manual cold start returns immediately on failure', { pathReadyAt: 2100 },
     app => app.expect('Failed'));
+  const vpn = {key: '1'.repeat(64), profile: crypto.randomUUID(), protocol: 'sstp-client',
+    fingerprint: 'FA:'.repeat(31) + 'FA', changed: true};
+  for (const killSwitch of [false, true]) {
+    await check('early VPN login error reaches the correct profile without leaking credentials, guard=' + killSwitch,
+      { pathReadyAt: 2100, vpn, settings: { killSwitch } }, app => {
+        app.expect(killSwitch ? 'Blocked' : 'Failed');
+        assert.deepEqual(app.logins, [[vpn]]);
+      });
+    await check('trust replaces a failing startup probe on the same TUN, guard=' + killSwitch,
+      { holdFirst:true, vpn, settings: { killSwitch } }, async app => {
+        await app.advance(900);
+        app.expect('Starting');
+        assert.ok(app.loginSession);
+        assert.equal(app.ui.retryLogin(app.loginSession), true);
+        assert.equal(app.ui.retryLogin(app.loginSession), false);
+        await app.advance(0);
+        app.expect('Connected');
+        app.resumeProbe();
+        await app.advance(0);
+        app.expect('Connected');
+        assert.equal(app.sockets, 1);
+        assert.equal(app.destroyed, 0);
+        assert.equal(app.starts.length, 2);
+      });
+  }
+  for (const stage of ['holdStop','holdRelease','closed']) {
+    await check('trust overlaps an authentication failure at ' + stage,
+      { pathReadyAt:500, vpn, [stage]:true }, async app => {
+        app.expect(stage === 'closed' ? 'Failed' : 'Stopping');
+        await app.advance(600);
+        assert.ok(app.loginSession);
+        assert.equal(app.ui.retryLogin(app.loginSession), true);
+        app.finishStop?.();
+        app.finishRelease?.();
+        await app.advance(0);
+        app.expect('Connected');
+        assert.equal(app.sockets, 2);
+        assert.equal(app.destroyed, 1);
+        assert.equal(app.ui.retryLogin(app.loginSession), false);
+      });
+  }
+  await check('trust during guard installation retains the original descriptor',
+    { pathReadyAt:500, vpn, settings:{killSwitch:true}, delayGuard:true }, async app => {
+      await app.advance(600);
+      assert.equal(app.ui.retryLogin(app.loginSession), true);
+      app.resumeGuard();
+      await app.advance(0);
+      app.expect('Connected');
+      assert.equal(app.sockets,1);
+      assert.equal(app.destroyed,0);
+      assert.equal(app.starts.length,3);
+    });
+  for (const action of ['disconnect','removed','kill','revoke']) {
+    await check('no login retry after ' + action, { holdFirst:true, vpn }, async app => {
+      await app.advance(900);
+      assert.ok(app.loginSession);
+      if (action === 'disconnect') await app.ui.disconnect();
+      else app[action]();
+      await app.advance(0);
+      assert.equal(app.ui.retryLogin(app.loginSession), false);
+      app.resumeProbe();
+      await app.advance(6000);
+      assert.equal(app.sockets,1);
+      assert.equal(app.destroyed,1);
+    });
+  }
+  for (const action of ['disconnect','detach','revoke']) {
+    await check(action + ' cancels pending trust retry during failed shutdown', { pathReadyAt:500, vpn, holdStop:true },
+      async app => {
+        app.expect('Stopping');
+        assert.equal(app.ui.retryLogin(app.loginSession), true);
+        if (action === 'revoke') app.revoke();
+        else await app.ui[action]();
+        app.finishStop();
+        await app.advance(2000);
+        assert.equal(app.sockets,1);
+        assert.equal(app.destroyed,1);
+      });
+  }
+  await check('login check timeout cannot prevent teardown', { pathReadyAt:2100, vpn, waitLogin:true }, async app => {
+    app.expect('Stopping');
+    await app.advance(250);
+    app.expect('Failed');
+    assert.deepEqual(app.logins, []);
+  });
+  await check('manual stop never requests a VPN login', { vpn }, async app => {
+    app.expect('Connected');
+    await app.ui.disconnect();
+    await app.advance(250);
+    app.expect('Idle');
+    assert.ok(!app.commands.includes('vpnNeeds'));
+  });
   await check('automatic cold start immediately rejects bypass', { auto: true, address: '10.0.0.2' },
     app => app.expect('Failed'));
   await check('cancelling startup stops automatic retries', { auto: true, pathReadyAt: 2300 }, async app => {

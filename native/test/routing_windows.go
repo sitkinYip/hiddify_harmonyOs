@@ -179,6 +179,13 @@ func testRouting() error {
 	if err := testGeoCoverage(profile, dir, doh.URL); err != nil {
 		return err
 	}
+	// Model the app-created diagnostics directory during both reloads.
+	if err := os.MkdirAll(logPath(dir), 0700); err != nil {
+		return err
+	}
+	if err := testMixedRuleGroups(dir, doh.URL, output); err != nil {
+		return err
+	}
 	raw, _ := json.Marshal(fields{
 		"dns": doh.URL + "/remote", "directDns": doh.URL + "/domestic", "splitDns": true,
 		"testUrl": doh.URL + "/generate_204", "ruleDir": root, "cnDirect": true, "blockAds": true,
@@ -280,5 +287,91 @@ func testRouting() error {
 		}
 	}
 	fmt.Fprintln(output, "CN domain/IP, ad rejection without upstream DNS, rule priority, source matching and two HTTPS resolvers passed")
+	return nil
+}
+
+func testMixedRuleGroups(dir, url string, output io.Writer) error {
+	var outs []fields
+	for i, name := range []string{"Main", "East 1", "East 2", "West 1", "West 2"} {
+		listener, err := localProxy(strings.TrimPrefix(url, "https://"), byte('A'+i), time.Duration([]int{0, 200, 35, 80, 160}[i])*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		outs = append(outs, fields{"type": "http", "tag": name, "server": "127.0.0.1", "server_port": listener.Addr().(*net.TCPAddr).Port})
+	}
+	profile, _ := json.Marshal(fields{"outbounds": outs})
+	doc := fields{
+		"dns": url + "/remote", "directDns": url + "/domestic", "splitDns": true, "testUrl": url + "/generate_204",
+		"keepTop": fields{"count": 1}, "bypassLan": true, "systemDirect": true,
+		"ruleSets": []fields{{"file": "mixed.json", "enabled": true, "outbound": "direct"}},
+		"rules": []fields{
+			{"id": "drop", "outbound": "block", "enabled": true, "ruleSets": []string{"mixed.json"}, "ports": []string{"8443"}},
+			{"id": "east", "outbound": "proxy", "enabled": true, "proxyFilter": "^east ", "domains": []string{"east.invalid"}},
+			{"id": "west", "outbound": "proxy", "enabled": true, "proxyFilter": "West", "domains": []string{"west.invalid"}},
+			{"id": "backup", "outbound": "proxy", "enabled": true, "proxyFilter": "missing", "domains": []string{"other.invalid"}},
+			{"id": "fragment", "outbound": "direct_with_fragment", "enabled": true, "domains": []string{"tricks.invalid"}},
+		},
+		"ruleChoices": []fields{{"filter": "West", "mode": "node", "node": "West 2"}},
+	}
+	raw, _ := json.Marshal(doc)
+	s, code := openWithSettings(1, string(profile), "Main", dir, string(raw))
+	if code != ok {
+		return fmt.Errorf("mixed groups start %d", code)
+	}
+	active = s
+	defer func() { active = nil; s.close() }()
+	if s.journal == nil {
+		return errors.New("mixed groups missing live journal")
+	}
+	status, err := awaitResults()
+	if err != nil {
+		return err
+	}
+	east := s.proxies.rulePools["^east"]
+	if status.Active != 0 || len(s.proxies.rulePools) != 2 || east == nil || len(east.members) != 2 {
+		return fmt.Errorf("incorrect group count or main selection")
+	}
+	match := func(domain, port string) string {
+		return routeDecision(s.proxies.router, adapter.InboundContext{Inbound: "vpn", Destination: M.ParseSocksaddr("192.0.2.1:" + port), Source: M.ParseSocksaddr("192.0.2.2:32123"), Network: "tcp", Domain: domain, IPVersion: 4})
+	}
+	for _, tc := range []struct{ domain, port, want string }{
+		{"test.external.invalid", "8443", "reject"}, {"test.external.invalid", "443", directTag},
+		{"other.invalid", "443", selectedTag}, {"tricks.invalid", "443", fragmentTag}, {"push.hicloud.com", "443", directTag},
+		{"west.invalid", "443", nodeTag(4)}, {"east.invalid", "443", east.target},
+	} {
+		if got := match(tc.domain, tc.port); got != tc.want {
+			return fmt.Errorf("mixed match %s %s got %q want %q", tc.domain, tc.port, got, tc.want)
+		}
+	}
+	for _, sample := range []struct {
+		host string
+		want byte
+	}{{"east.invalid", 'C'}, {"west.invalid", 'E'}} {
+		out, found := s.running.Instance().Box().Outbound().Outbound(match(sample.host, "8080"))
+		if !found {
+			return errors.New("missing rule pool")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second*3)
+		defer cancel()
+		conn, err := out.DialContext(ctx, "tcp", M.ParseSocksaddr("192.0.2.1:8080"))
+		if err != nil {
+			return fmt.Errorf("group dial failed: %v", err)
+		}
+		conn.SetDeadline(time.Now().Add(time.Second * 2))
+		conn.Write([]byte{1})
+		var reply [1]byte
+		_, err = io.ReadFull(conn, reply[:])
+		conn.Close()
+		if err != nil || reply[0] != sample.want {
+			return fmt.Errorf("wrong rule group member %s got %q expected %q: %v", sample.host, reply[0], sample.want, err)
+		}
+	}
+	doc["ruleOrder"] = []string{"set:mixed.json", "rule:drop"}
+	raw, _ = json.Marshal(doc)
+	if code := reloadPolicy(string(raw)); code != ok || match("test.external.invalid", "8443") != directTag {
+		return fmt.Errorf("mixed rule hot reload failed %d", code)
+	}
+	fmt.Fprintln(output, "Mixed routing: overlapping set references, order reload, system bypass, direct TLS, independent automatic and pinned proxy sockets with Keep Top passed")
 	return nil
 }

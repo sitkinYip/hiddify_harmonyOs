@@ -74,8 +74,12 @@ export async function exportProfileFile(context: common.UIAbilityContext, text: 
   } else if (/^proxies\s*:/m.test(text)) {
     suffix = '.yaml';
   }
+  return saveTextFile(context, text, 'Hiddify' + suffix);
+}
+
+export async function saveTextFile(context: common.UIAbilityContext, text: string, filename: string): Promise<boolean> {
   try {
-    const uris = await new picker.DocumentViewPicker(context).save({ newFileNames: ['Hiddify' + suffix] });
+    const uris = await new picker.DocumentViewPicker(context).save({ newFileNames: [filename] });
     if (!uris.length) {
       return false;
     }

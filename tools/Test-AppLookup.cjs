@@ -23,6 +23,7 @@ function load(name, modules = {}) {
 
 const known = load('KnownApps');
 const catalog = load('AppCatalog', {
+  './SettingsStore': {},
   '@kit.AbilityKit': {}, '@kit.ArkTS': {}, '@kit.ArkData': {}, '@kit.CoreFileKit': {}
 });
 const { appInputs, findApps, lookupApp, resolveApps } = load('AppLookup', {

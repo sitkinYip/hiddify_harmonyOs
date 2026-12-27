@@ -15,7 +15,7 @@
 
 // Modified by the HarmonyOS port to handle subscription imports, window insets and VPN shutdown.
 
-import { Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { stopVpnOnExit } from '../vpn/VpnChannel';
@@ -49,7 +49,8 @@ export default class EntryAbility extends UIAbility {
     }
   };
 
-  onCreate(want: Want): void {
+  onCreate(want: Want, launch: AbilityConstant.LaunchParam): void {
+    AppStorage.setOrCreate<number>('hdyLastExit', launch.lastExitReason);
     receiveProfileWant(want);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);

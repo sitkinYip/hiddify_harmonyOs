@@ -169,7 +169,7 @@ func (c *controller) run() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.setupKeepTopLocked()
-	if c.state.Selected < 0 || c.keep != nil {
+	if c.state.Selected < 0 || c.keep != nil || len(c.engine.rulePools) > 0 {
 		c.probeReadyLocked()
 	}
 }
@@ -177,13 +177,13 @@ func (c *controller) run() {
 // Provider initialization runs in the upstream service. The UI polls status
 // while it is pending and can always stop without waiting for a test cycle.
 func (c *controller) probeReadyLocked() {
-	if c.settings.fixedProvider() || (c.keep == nil && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst) {
+	if c.settings.fixedProvider() || (c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst) {
 		return
 	}
 	c.awaitProvider = c.settings.usesProvider() && c.engine.providerStatus() != "ready"
 	if !c.awaitProvider {
 		index := c.state.Selected
-		if c.keep != nil {
+		if c.keep != nil || len(c.engine.rulePools) > 0 {
 			index = -1
 		}
 		c.beginLocked("auto", index)
@@ -243,7 +243,7 @@ func (c *controller) scheduleLocked() {
 		c.probeReadyLocked()
 		return
 	}
-	if c.keep == nil && (c.state.Selected >= 0 || c.settings.AutoMode == config.DefaultProxyFirst) {
+	if c.keep == nil && len(c.engine.rulePools) == 0 && (c.state.Selected >= 0 || c.settings.AutoMode == config.DefaultProxyFirst) {
 		return
 	}
 	wait := time.Duration(c.settings.IntervalSec) * time.Second
@@ -253,7 +253,7 @@ func (c *controller) scheduleLocked() {
 	c.timer = time.AfterFunc(c.keepWaitLocked(wait), func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if !c.closed && c.job == nil && (c.state.Selected < 0 || c.keep != nil) {
+		if !c.closed && c.job == nil && (c.state.Selected < 0 || c.keep != nil || len(c.engine.rulePools) > 0) {
 			c.probeReadyLocked()
 		}
 	})
@@ -346,6 +346,9 @@ func (c *controller) beginLocked(op string, index int) *batch {
 		defer c.mu.Unlock()
 		if c.job != b {
 			return
+		}
+		if !b.speed && b.revision == c.revision && c.state.Active >= 0 {
+			c.updateRuleGroupsLocked()
 		}
 		if !b.speed && b.revision == c.revision && c.state.Active >= 0 && c.state.Selected < 0 &&
 			c.engine.balance != nil && (!b.manual || b.applied) {

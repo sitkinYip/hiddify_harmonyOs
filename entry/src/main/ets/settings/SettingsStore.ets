@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { util, url } from '@kit.ArkTS';
-import { relationalStore } from '@kit.ArkData';
+import { preferences, relationalStore } from '@kit.ArkData';
+import { fileIo } from '@kit.CoreFileKit';
 
 export interface RouteRule {
   id: string;
@@ -17,6 +18,15 @@ export interface RouteRule {
   sourceIPCidrs?: string[];
   sourcePorts?: string[];
   protocols?: string[];
+  ruleSets?: string[];
+  proxyFilter?: string;
+}
+
+export interface RuleChoice {
+  filter: string;
+  mode: string;
+  node: string;
+  profile: string;
 }
 
 export interface RuleSet {
@@ -44,6 +54,25 @@ export function validIdentity(value: SubscriptionIdentity): boolean {
   return !!value && typeof value.enabled === 'boolean' && typeof value.perHost === 'boolean' &&
     typeof value.seed === 'string' && ((!value.enabled && !value.seed) || /^[\x21-\x7e]{1,256}$/.test(value.seed));
 }
+
+export interface AppSelection {
+  selected: string[];
+  deselected: string[];
+}
+
+// Only the current projection (appMode + apps) is needed by the tunnel.
+// Keep the two manual lists and region matches in the encrypted settings row.
+export interface AppLists {
+  include: AppSelection;
+  exclude: AppSelection;
+  mode: string;
+  region: string;
+  source: string;
+  recommended: string[];
+  updatedAt: number;
+}
+
+export const APP_REGIONS: string[] = ['cn', 'ir', 'ru', 'af', 'id', 'tr', 'br', 'other'];
 
 export interface AppSettings {
   bestIndex?: number;
@@ -77,11 +106,15 @@ export interface AppSettings {
   notify: boolean;
   appMode: string;
   apps: string[];
+  appLists?: AppLists;
   mtu: number;
   ipv6: boolean;
   bypassLan: boolean;
   final: string;
   rules: RouteRule[];
+  ruleOrder?: string[];
+  ruleChoices?: RuleChoice[];
+  systemDirect?: boolean;
   dns: string;
   directDns?: string;
   splitDns?: boolean;
@@ -120,6 +153,35 @@ export const TRANSFER_SIZES: number[] = [0, 1024, 2048, 4096, 8192, 16384, 32768
 export const TLS_PACKETS: string[] = ['tlshello', '1-1', '1-2', '1-3', '1-4', '1-5'];
 export const WARP_MODES: string[] = ['warp_auto', 'warp', 'warp_awg', 'warp_masque'];
 const OUTBOUNDS: string[] = ['proxy', 'direct', 'block'];
+
+export const BUILTIN_FILES: string[] = ['geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs',
+  'geosite-ads.srs', 'geosite-ads-extra.srs'];
+export const BUILTIN_ROUTES: string[] = ['builtin:bypassLan', 'builtin:systemDirect', 'builtin:blockAds',
+  'builtin:bypassRegion'];
+export const SYSTEM_SUFFIXES: string[] = ['hicloud.com', 'dbankcloud.com', 'dbankcdn.com', 'huawei.com',
+  'huawei.cn', 'huaweicloud.com'];
+
+// An absent order is the pre-upgrade policy. Existing users must never get a
+// different first match just because a new app version adds movable built-ins.
+export function routingKeys(config: AppSettings): string[] {
+  const keys = config.rules.map((r: RouteRule): string => 'rule:' + r.id)
+    .concat((config.ruleSets ?? []).map((s: RuleSet): string => 'set:' + s.file))
+    .concat(['builtin:blockAds', 'builtin:bypassRegion', 'builtin:systemDirect', 'builtin:bypassLan']);
+  const ordered = (config.ruleOrder ?? []).filter((k: string): boolean => keys.includes(k));
+  return ordered.concat(keys.filter((k: string): boolean => !ordered.includes(k)));
+}
+
+export function removeStaleChoices(config: AppSettings): void {
+  config.ruleChoices = config.ruleChoices?.filter((choice: RuleChoice): boolean => config.rules.some(
+    (r: RouteRule): boolean => r.outbound === 'proxy' && r.proxyFilter === choice.filter));
+}
+
+export function referenceRevision(config: AppSettings, prior: string, next: string): void {
+  config.rules.forEach((r: RouteRule): void => {
+    r.ruleSets = r.ruleSets?.map((file: string): string => file === prior ? next : file);
+  });
+  config.ruleOrder = config.ruleOrder?.map((key: string): string => key === 'set:' + prior ? 'set:' + next : key);
+}
 
 // v6.2.1 renamed balance to spread. Keep legacy first separate from the
 // failover mode so a fixed choice cannot silently switch to another proxy.
@@ -176,13 +238,20 @@ export function newRule(): RouteRule {
 }
 
 export function copyRule(rule: RouteRule): RouteRule {
-  return {
+  const result: RouteRule = {
     id: rule.id, name: rule.name, enabled: rule.enabled, outbound: rule.outbound, network: rule.network,
     domains: rule.domains.slice(), domainSuffixes: rule.domainSuffixes.slice(),
     domainKeywords: rule.domainKeywords.slice(), ipCidrs: rule.ipCidrs.slice(), ports: rule.ports.slice(),
     domainRegexes: rule.domainRegexes?.slice(), sourceIPCidrs: rule.sourceIPCidrs?.slice(),
     sourcePorts: rule.sourcePorts?.slice(), protocols: rule.protocols?.slice()
   };
+  if (rule.ruleSets) {
+    result.ruleSets = rule.ruleSets.slice();
+  }
+  if (rule.proxyFilter !== undefined) {
+    result.proxyFilter = rule.proxyFilter;
+  }
+  return result;
 }
 
 export function copySettings(config: AppSettings): AppSettings {
@@ -214,6 +283,20 @@ export function copySettings(config: AppSettings): AppSettings {
   if (config.bestIndex !== undefined) {
     result.bestIndex = config.bestIndex;
   }
+  if (config.systemDirect !== undefined) {
+    result.systemDirect = config.systemDirect;
+  }
+  if (config.ruleOrder) {
+    result.ruleOrder = config.ruleOrder.slice();
+  }
+  if (config.ruleChoices) {
+    result.ruleChoices = config.ruleChoices.map((choice: RuleChoice): RuleChoice => {
+      return { filter: choice.filter, mode: choice.mode, node: choice.node, profile: choice.profile };
+    });
+  }
+  if (config.appLists) {
+    result.appLists = copyAppLists(config.appLists);
+  }
   return result;
 }
 
@@ -222,6 +305,9 @@ export function copySettings(config: AppSettings): AppSettings {
 // not to the connected session's bypassLan rule. Never persist this projection.
 export function effectiveSettings(config: AppSettings): AppSettings {
   const active = copySettings(config);
+  if (active.appLists) {
+    active.appLists = undefined;
+  }
   if (active.killSwitch && !active.killSwitchCustomRouting) {
     active.cnDirect = false;
   }
@@ -475,11 +561,16 @@ export function validateRule(rule: RouteRule): string {
     rule.name.length > 80 || typeof rule.enabled !== 'boolean') {
     return '请填写规则名称，最多 80 个字符';
   }
-  if (!OUTBOUNDS.includes(rule.outbound) || !['all', 'tcp', 'udp'].includes(rule.network)) {
+  if ((!OUTBOUNDS.includes(rule.outbound) && rule.outbound !== 'direct_with_fragment') ||
+    !['all', 'tcp', 'udp'].includes(rule.network)) {
     return '请选择出站方式和网络';
   }
   const lists: string[][] = [rule.domains, rule.domainSuffixes, rule.domainKeywords, rule.ipCidrs, rule.ports,
-    rule.domainRegexes ?? [], rule.sourceIPCidrs ?? [], rule.sourcePorts ?? [], rule.protocols ?? []];
+    rule.domainRegexes ?? [], rule.sourceIPCidrs ?? [], rule.sourcePorts ?? [], rule.protocols ?? [], rule.ruleSets ?? []];
+  if (rule.proxyFilter !== undefined && (typeof rule.proxyFilter !== 'string' ||
+    byteCount(rule.proxyFilter) > 512 || /[\x00-\x1f]/.test(rule.proxyFilter))) {
+    return '节点筛选表达式最多 512 字节，不能含控制字符';
+  }
   if (!lists.every((items: string[]): boolean => uniqueStrings(items, 256))) {
     return '每项最多填写 256 个不同的值';
   }
@@ -509,6 +600,39 @@ export function validateRule(rule: RouteRule): string {
     return '请填写 1 到 65535 的端口或范围，例如 8000:8090';
   }
   return '';
+}
+
+export function copyAppLists(lists: AppLists): AppLists {
+  return {
+    mode: lists.mode, region: lists.region, source: lists.source,
+    recommended: lists.recommended.slice(), updatedAt: lists.updatedAt,
+    include: { selected: lists.include.selected.slice(), deselected: lists.include.deselected.slice() },
+    exclude: { selected: lists.exclude.selected.slice(), deselected: lists.exclude.deselected.slice() }
+  };
+}
+
+export function currentApps(lists: AppLists): string[] {
+  const list = lists.mode === 'include' ? lists.include : lists.exclude;
+  const skipped = new Set<string>(list.deselected);
+  const automatic = lists.recommended.filter((id: string): boolean => !skipped.has(id));
+  return Array.from(new Set<string>(list.selected.concat(automatic)));
+}
+
+export function validAppLists(lists: AppLists, self: string): boolean {
+  if (!lists || !['include', 'exclude'].includes(lists.mode) || !APP_REGIONS.includes(lists.region) ||
+    !['', 'hiddify', 'local'].includes(lists.source) || !bounded(lists.updatedAt, 0, Number.MAX_SAFE_INTEGER) ||
+    (lists.source === 'local' && (lists.mode !== 'exclude' || lists.region !== 'cn')) ||
+    (lists.source === 'hiddify' && lists.region === 'other') ||
+    validateApps('all', lists.recommended, self) || (!lists.source && lists.recommended.length > 0)) {
+    return false;
+  }
+  for (const list of [lists.include, lists.exclude]) {
+    if (!list || validateApps('all', list.selected, self) || validateApps('all', list.deselected, self) ||
+      list.selected.some((id: string): boolean => list.deselected.includes(id))) {
+      return false;
+    }
+  }
+  return lists.include.selected.length <= 255;
 }
 
 export function validateApps(mode: string, apps: string[], self: string): string {
@@ -553,7 +677,7 @@ function validateRouting(config: AppSettings): string {
     !DNS_STRATEGIES.includes(normalizeDnsStrategy(config.directDnsStrategy))) {
     return '请选择有效的 DNS 解析优先级';
   }
-  if ([config.cnDirect, config.blockAds, config.splitDns, config.fakeDns].some(
+  if ([config.cnDirect, config.blockAds, config.systemDirect, config.splitDns, config.fakeDns].some(
     (v: boolean | undefined): boolean => v !== undefined && typeof v !== 'boolean')) {
     return '请检查分流开关';
   }
@@ -613,10 +737,16 @@ export function validateSettings(config: AppSettings, self: string): string {
   if (appError) {
     return appError;
   }
+  if (config.appLists !== undefined && (!validAppLists(config.appLists, self) ||
+    (config.appMode !== 'all' && (config.appMode !== config.appLists.mode ||
+    JSON.stringify(currentApps(config.appLists)) !== JSON.stringify(config.apps))))) {
+    return '请检查分应用路由名单';
+  }
   if (!Array.isArray(config.rules) || config.rules.length > 128) {
     return '最多保存 128 条规则';
   }
   const ids = new Set<string>();
+  const available = (config.ruleSets ?? []).map((s: RuleSet): string => s.file).concat(BUILTIN_FILES);
   for (const rule of config.rules) {
     const issue = validateRule(rule);
     if (issue) {
@@ -626,6 +756,20 @@ export function validateSettings(config: AppSettings, self: string): string {
       return '规则标识重复';
     }
     ids.add(rule.id);
+    if (rule.ruleSets?.some((file: string): boolean => !available.includes(file))) {
+      return '规则引用的规则集不存在';
+    }
+  }
+  if (config.ruleOrder !== undefined && (!uniqueStrings(config.ruleOrder, 148) ||
+    config.ruleOrder.some((id: string): boolean => !routingKeys(config).includes(id)))) {
+    return '规则顺序无效';
+  }
+  if (config.ruleChoices !== undefined && (!Array.isArray(config.ruleChoices) || config.ruleChoices.length > 512 ||
+    config.ruleChoices.some((c: RuleChoice): boolean => !c || typeof c.filter !== 'string' ||
+      !c.filter || byteCount(c.filter) > 512 || !['node', 'auto', 'balance'].includes(c.mode) ||
+      typeof c.node !== 'string' || byteCount(c.node) > 1024 || (c.mode === 'node' && !c.node) ||
+      typeof c.profile !== 'string' || !c.profile))) {
+    return '请选择有效的规则节点';
   }
   if (byteCount(JSON.stringify(config)) > 4 * 1024 * 1024) {
     return '设置超过 4 MB，请减少规则数量';
@@ -637,15 +781,113 @@ export function validateSettings(config: AppSettings, self: string): string {
 // the latest committed row on every start, independently of the UI process.
 let opening: Promise<relationalStore.RdbStore> | undefined;
 
+// Keep the original encrypted databases intact if the OS can no longer
+// open them. Both processes read the same non-secret namespace flag.
+const DATABASE_SCOPE = 'hdy_store_scope';
+const SECONDARY = 'secondary';
+const ORIGINAL_FILES: string[] = ['settings.db', 'profiles.db', 'rule-library.db', 'routing-apps.db'];
+let activeSettingsFile: string = '';
+export const SETTINGS_UNAVAILABLE = '无法打开设置库，请解锁设备后重试';
+
+export async function databaseName(context: common.Context, name: string): Promise<string> {
+  try {
+    const prefs = await preferences.getPreferences(context.getApplicationContext(), { name: DATABASE_SCOPE });
+    return (await prefs.get(SECONDARY, false)) === true ? 'secondary-' + name : name;
+  } catch {
+    throw new Error('暂时无法读取配置库位置');
+  }
+}
+
+export async function startSeparateStores(context: common.UIAbilityContext): Promise<void> {
+  if (opening) {
+    throw new Error('配置库正在使用');
+  }
+  try {
+    const prefs = await preferences.getPreferences(context.getApplicationContext(), { name: DATABASE_SCOPE });
+    if (await prefs.get(SECONDARY, false) === true) {
+      return;
+    }
+    // Test every new encrypted file before publishing its namespace.
+    for (const name of ORIGINAL_FILES) {
+      const owner = name === 'routing-apps.db' ? context : context.getApplicationContext();
+      const store = await relationalStore.getRdbStore(owner, {
+        name: 'secondary-' + name, securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
+      });
+      await store.close();
+    }
+    try {
+      await prefs.put(SECONDARY, true);
+      await prefs.flush();
+    } catch {
+      await prefs.put(SECONDARY, false);
+      await prefs.flush();
+      throw new Error('配置库未切换');
+    }
+  } catch {
+    throw new Error('无法保存配置库位置');
+  }
+}
+
+async function storeExists(owner: common.Context, name: string): Promise<boolean> {
+  try {
+    return await fileIo.access(owner.databaseDir + '/rdb/' + name);
+  } catch {
+    throw new Error('无法核对配置库');
+  }
+}
+
+// Only offer cleanup after the replacement settings database has been opened.
+// Check the path of a known live file before interpreting absence as deletion.
+export async function hasOldStores(context: common.UIAbilityContext): Promise<boolean> {
+  if (activeSettingsFile !== 'secondary-settings.db' ||
+    await databaseName(context, 'settings.db') !== activeSettingsFile) {
+    return false;
+  }
+  for (const name of ORIGINAL_FILES) {
+    const owner = name === 'routing-apps.db' ? context : context.getApplicationContext();
+    if (!await storeExists(owner, 'secondary-' + name)) {
+      throw new Error('未找到当前加密库');
+    }
+  }
+  for (const name of ORIGINAL_FILES) {
+    const owner = name === 'routing-apps.db' ? context : context.getApplicationContext();
+    if (await storeExists(owner, name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function removeOldStores(context: common.UIAbilityContext): Promise<void> {
+  if (!await hasOldStores(context)) {
+    throw new Error('没有可删除的旧库');
+  }
+  for (const name of ORIGINAL_FILES) {
+    const owner = name === 'routing-apps.db' ? context : context.getApplicationContext();
+    if (await storeExists(owner, name)) {
+      try {
+        await relationalStore.deleteRdbStore(owner, name);
+      } catch {
+        throw new Error('旧库未完全删除');
+      }
+    }
+  }
+  if (await hasOldStores(context)) {
+    throw new Error('仍有旧库未删除');
+  }
+}
+
 async function open(context: common.Context): Promise<relationalStore.RdbStore> {
   try {
+    const name = await databaseName(context, 'settings.db');
     const db = await relationalStore.getRdbStore(context.getApplicationContext(), {
-      name: 'settings.db', securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
+      name, securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
     });
     await db.executeSql('CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)');
+    activeSettingsFile = name;
     return db;
   } catch {
-    throw new Error('无法打开设置库，请解锁设备后重试');
+    throw new Error(SETTINGS_UNAVAILABLE);
   }
 }
 

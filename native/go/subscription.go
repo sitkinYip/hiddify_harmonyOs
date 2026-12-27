@@ -231,8 +231,15 @@ func (r *importReport) recordLinks(skipped *ray2sing.SkippedLinks, nested int, e
 }
 
 func readProfile(content string, preferred *string, report *importReport) ([]option.Outbound, int) {
+	return readLogins(content, preferred, report, nil)
+}
+func readLogins(content string, preferred *string, report *importReport, hints *[]vpnHint) ([]option.Outbound, int) {
 	if len(content) > 16<<20 {
 		return nil, tooLarge
+	}
+	content, logins, valid := unpackLogins(content)
+	if !valid {
+		return nil, parseFailed
 	}
 	var filter *config.HiddifyOptions
 	if payload, framed := strings.CutPrefix(content, filterPrefix); framed {
@@ -260,28 +267,36 @@ func readProfile(content string, preferred *string, report *importReport) ([]opt
 		ctx, skipped = config.WithSkippedLinks(ctx)
 		ctx = context.WithValue(ctx, nestedCounterKey{}, &nested)
 	}
-	cfg, err := config.ParseConfig(ctx, &config.ReadOptions{Content: content}, false, proxyOptions(), false)
+	// Sing-box also exports a single endpoint object. Wrap only a document
+	// explicitly typed as a client endpoint, preserving every field verbatim.
+	if strings.HasPrefix(content, "{") && (strings.Contains(content, C.TypeOpenVPNClient) ||
+		strings.Contains(content, C.TypeSSTPClient) || strings.Contains(content, C.TypeWireGuard)) {
+		var single struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal([]byte(content), &single) == nil && isEndpoint(option.Outbound{Type: single.Type}) {
+			content = `{"endpoints":[` + content + `]}`
+		}
+	}
+	cfg, err := config.ParseConfig(ctx, &config.ReadOptions{Content: deferSSTPLogin(content)}, false, proxyOptions(), false)
 	if report != nil {
 		report.recordLinks(skipped, int(nested.Load()), err)
 	}
 	if err != nil || cfg == nil {
 		return nil, parseFailed
 	}
-	if report != nil {
-		for _, endpoint := range cfg.Endpoints {
-			if !strings.Contains(endpoint.Tag, "§hide§") {
-				report.Unsupported++
-			}
-		}
+	if len(cfg.Outbounds)+len(cfg.Endpoints) > maxNodes*2 {
+		return nil, tooLarge
 	}
 	var result []option.Outbound
 	names := make(map[string]bool)
-	for i, node := range cfg.Outbounds {
+	for i, vertex := range vpnGraph(cfg) {
+		node := vertex.row
 		name := strings.TrimSpace(node.Tag)
 		if strings.Contains(name, "\u00a7hide\u00a7") {
 			continue
 		}
-		if issue := classifyOutbound(node, ""); issue != usableNode {
+		if issue := vertex.issue; issue != usableNode {
 			if report != nil {
 				switch issue {
 				case malformedNode:
@@ -325,7 +340,11 @@ func readProfile(content string, preferred *string, report *importReport) ([]opt
 	// Keep the original order and the final, unique labels. A nil set means
 	// no rules. An empty set must never fall back to using excluded proxies.
 	if filter != nil {
-		keep := config.FilteredProxies(ctx, &option.Options{Outbounds: result}, filter)
+		flat := &option.Options{}
+		for _, n := range result {
+			addProfileNode(flat, plainNode(n))
+		}
+		keep := config.FilteredProxies(ctx, flat, filter)
 		if keep != nil {
 			before := len(result)
 			result = slices.DeleteFunc(result, func(n option.Outbound) bool { return !keep[n.Tag] })
@@ -336,6 +355,9 @@ func readProfile(content string, preferred *string, report *importReport) ([]opt
 	}
 	if len(result) == 0 {
 		return nil, noNodes
+	}
+	if len(cfg.Endpoints) > 0 {
+		applyLogins(result, content, logins, hints)
 	}
 	return result, ok
 }
@@ -362,6 +384,10 @@ func classifyOutbound(node option.Outbound, detour string) nodeStatus {
 		kind = invalid.OriginalType
 	}
 	switch kind {
+	case C.TypeOpenVPNClient, C.TypeSSTPClient, C.TypeWireGuard:
+		if issue := endpointIssue(node); issue != usableNode {
+			return issue
+		}
 	case C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeTrojan, C.TypeVLESS, C.TypeVMess,
 		C.TypeHysteria, C.TypeHysteria2, C.TypeTUIC, C.TypeAnyTLS, C.TypeSnell:
 	case C.TypeSelector, C.TypeURLTest, C.TypeBalancer, C.TypeFallback, C.TypeBlock, C.TypeDNS, C.TypeBridge:
@@ -377,7 +403,7 @@ func classifyOutbound(node option.Outbound, detour string) nodeStatus {
 		return unsupportedNode
 	}
 	server, ok := node.Options.(option.ServerOptionsWrapper)
-	if !ok || strings.TrimSpace(server.TakeServerOptions().Server) == "" {
+	if !isEndpoint(node) && (!ok || strings.TrimSpace(server.TakeServerOptions().Server) == "") {
 		return malformedNode
 	}
 	if dialer, ok := node.Options.(option.DialerOptionsWrapper); ok {
@@ -389,16 +415,9 @@ func classifyOutbound(node option.Outbound, detour string) nodeStatus {
 			return unsupportedNode
 		}
 	}
-	// Keep the preview in sync with settings.prepare, which cannot reuse an
-	// independently routed XHTTP download as a standalone proxy.
-	if transport := nodeTransport(node); transport != nil {
-		if download := transport.XHTTPOptions.Download; download != nil && download.Detour != "" && download.Detour != detour {
-			return dependentNode
-		}
-	}
 	if tls, ok := node.Options.(option.OutboundTLSOptionsWrapper); ok {
 		if opts := tls.TakeOutboundTLSOptions(); opts != nil &&
-			(opts.CertificatePath != "" || opts.ClientCertificatePath != "" || opts.ClientKeyPath != "") {
+			(opts.CertificatePath != "" || opts.ClientCertificatePath != "" || opts.ClientKeyPath != "" || opts.ECH != nil && opts.ECH.ConfigPath != "") {
 			return unsupportedNode
 		}
 	}

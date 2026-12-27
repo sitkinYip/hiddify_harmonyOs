@@ -13,6 +13,7 @@ export interface ProfileInput {
 }
 
 const IMPORT_SCHEME = /^(hiddify|v2ray|v2rayn|v2rayng|clash|clashmeta|sing-box):\/\//i;
+const ROUTE_PATH = /^hiddify:\/\/\/settings\/routing-options\?/i;
 const SUBSCRIPTION = /^https?:\/\/[^/\s?#]+(?:[/?#][^\s]*)?$/i;
 const NODE_SCHEME = /^(ss|trojan|vless|vmess|hysteria|hysteria2|hy2|tuic|anytls|socks5?|snell|wg|ovpn):\/\//i;
 
@@ -48,7 +49,7 @@ export function normalizeProfileLink(input: string): string {
   if (!IMPORT_SCHEME.test(text)) {
     return text;
   }
-  if (text.length > 65536 || /[\r\n\0]/.test(text)) {
+  if (ROUTE_PATH.test(text) || text.length > 65536 || /[\r\n\0]/.test(text)) {
     throw new Error(BAD_LINK);
   }
   const hash = text.indexOf('#');
@@ -193,8 +194,15 @@ export function receiveProfileWant(want: Want): void {
   AppStorage.setOrCreate<number>('hdyIncoming', ++sequence);
 }
 
-export async function consumeIncoming(): Promise<ProfileInput[]> {
+// Keep route links out of the profile importer and never fetch rule sets
+// before the user has reviewed the preview and selected an import mode.
+export async function consumeIncoming(previewRoute: (link: string) => void): Promise<ProfileInput[]> {
   if (!pending.length) {
+    return [];
+  }
+  const route = pending.findIndex(uri => ROUTE_PATH.test(uri));
+  if (route >= 0) {
+    previewRoute(pending.splice(route, 1)[0]);
     return [];
   }
   const incoming = pending.splice(0);

@@ -28,6 +28,7 @@ func coldOptions(s settings) settings {
 	s.DNS, s.DirectDNS, s.DNSStrategy, s.DirectDNSStrategy = "", "", "", ""
 	s.AdsRevision, s.CNRevision, s.Final = "", "", ""
 	s.Rules, s.RuleSets, s.BestIndex, s.preferred = nil, nil, -1, ""
+	s.RuleOrder, s.SystemDirect, s.pools = nil, false, nil
 	return s
 }
 
@@ -45,6 +46,7 @@ func reloadPolicy(raw string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if next.usesProvider() || next.ChainContent != "" || next.useFakeDNS() != c.settings.useFakeDNS() ||
+		!reflect.DeepEqual(next.ruleFilters(), c.settings.ruleFilters()) ||
 		!reflect.DeepEqual(coldOptions(next), coldOptions(c.settings)) {
 		return rebuildRequired
 	}
@@ -56,11 +58,18 @@ func reloadPolicy(raw string) int {
 			release()
 		}
 	}()
+	next.pools = p.rulePools
 	cfg, code := next.platformProfile(rulesCtx, false, p.dir)
 	if code != ok {
 		return code
 	}
 	cfg.Outbounds = append(p.managed[:len(p.managed):len(p.managed)], cfg.Outbounds...)
+	cfg.Endpoints = p.endpoints
+	// HotReload permits log level changes but rejects disabling a live logger.
+	// Reuse the writer and its subscriptions, including a running trace.
+	if active.journal != nil {
+		configureJournal(active.journal.dir, cfg)
+	}
 	ctx, cancel := context.WithTimeout(rulesCtx, 12*time.Second)
 	defer cancel()
 	result, err := active.running.HotReload(ctx, cfg)

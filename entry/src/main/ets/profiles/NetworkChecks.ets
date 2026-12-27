@@ -129,11 +129,14 @@ export function directRoutes(config: AppSettings): string[] {
   if (active.cnDirect) {
     routes.push('国内直连');
   }
+  if (active.systemDirect) {
+    routes.push('系统服务直连');
+  }
   if (active.appMode !== 'all' && active.apps.length) {
     routes.push(active.appMode === 'include' ? '仅代理指定应用' : '指定应用绕过 VPN');
   }
   active.rules.forEach((rule, index: number) => {
-    if (rule.enabled && rule.outbound === 'direct') {
+    if (rule.enabled && (rule.outbound === 'direct' || rule.outbound === 'direct_with_fragment')) {
       routes.push(rule.name || '直连规则 ' + (index + 1));
     }
   });

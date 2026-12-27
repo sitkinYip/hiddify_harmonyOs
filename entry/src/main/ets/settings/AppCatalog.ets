@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { relationalStore } from '@kit.ArkData';
 import { fileIo, picker } from '@kit.CoreFileKit';
+import { databaseName } from './SettingsStore';
 
 export interface AppEntry {
   bundleName: string;
@@ -139,12 +140,12 @@ export function filterApps(source: AppEntry[], selected: string[], query: string
   return result;
 }
 
-async function readFile(path: string): Promise<string> {
+export async function readListFile(path: string, limit: number = MAX_BYTES): Promise<string> {
   try {
     const file = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
     try {
       const size = (await fileIo.stat(file.fd)).size;
-      if (size <= 0 || size > MAX_BYTES) {
+      if (size <= 0 || size > limit) {
         throw new Error('清单文件过大或为空');
       }
       const buffer = new ArrayBuffer(size);
@@ -183,7 +184,7 @@ export class CatalogStore {
     }
     try {
       const db = await relationalStore.getRdbStore(this.context, {
-        name: 'routing-apps.db', securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
+        name: await databaseName(this.context, 'routing-apps.db'), securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
       });
       await db.executeSql('CREATE TABLE IF NOT EXISTS catalog (id INTEGER PRIMARY KEY, updated INTEGER, apps TEXT)');
       await db.executeSql('CREATE TABLE IF NOT EXISTS custom_apps (bundleName TEXT PRIMARY KEY NOT NULL, label TEXT NOT NULL)');
@@ -255,7 +256,7 @@ export class CatalogStore {
 
   private async replace(path: string): Promise<AppCatalog> {
     try {
-      const list = parseCatalog(await readFile(path), this.context.applicationInfo.name);
+      const list = parseCatalog(await readListFile(path), this.context.applicationInfo.name);
       const db = await this.database();
       const now = Date.now();
       await db.executeSql('INSERT OR REPLACE INTO catalog (id, updated, apps) VALUES (1, ?, ?)',

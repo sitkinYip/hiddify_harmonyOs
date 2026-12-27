@@ -23,6 +23,10 @@ type settings struct {
 	BypassLAN                              bool
 	Final                                  string
 	Rules                                  []routeRule
+	RuleOrder                              []string
+	RuleChoices                            []ruleChoice
+	SystemDirect                           bool
+	pools                                  map[string]*rulePool
 	DNS                                    string
 	DirectDNS, RuleDir                     string
 	DNSStrategy, DirectDNSStrategy         string
@@ -50,6 +54,8 @@ type settings struct {
 }
 
 type routeRule struct {
+	ID, ProxyFilter                                         string
+	RuleSets                                                []string
 	Enabled                                                 bool
 	Outbound, Network                                       string
 	Domains, DomainSuffixes, DomainKeywords, IPCidrs, Ports []string
@@ -135,6 +141,8 @@ func routeAction(rule fields, action string) fields {
 		rule["action"] = "reject"
 	case "direct":
 		rule["action"], rule["outbound"] = "route", directTag
+	case "direct_with_fragment":
+		rule["action"], rule["outbound"] = "route", fragmentTag
 	default:
 		rule["action"], rule["outbound"] = "route", selectedTag
 	}
@@ -143,7 +151,7 @@ func routeAction(rule fields, action string) fields {
 
 func (r routeRule) compile() (fields, bool) {
 	rule := fields{}
-	if !validAction(r.Outbound) || len(r.Protocols) > len(sniffers) {
+	if (!validAction(r.Outbound) && r.Outbound != "direct_with_fragment") || len(r.Protocols) > len(sniffers) || len(r.RuleSets) > 21 {
 		return nil, false
 	}
 	if len(r.Protocols) > 0 {
@@ -197,7 +205,7 @@ func (r routeRule) compile() (fields, bool) {
 		}
 	}
 	// A typo must never turn a conditional direct rule into a catch-all.
-	if !addEndpoints(rule, "", r.IPCidrs, r.Ports) || !addEndpoints(rule, "source_", r.SourceIPCidrs, r.SourcePorts) || len(rule) == 0 {
+	if !addEndpoints(rule, "", r.IPCidrs, r.Ports) || !addEndpoints(rule, "source_", r.SourceIPCidrs, r.SourcePorts) || (len(rule) == 0 && len(r.RuleSets) == 0) {
 		return nil, false
 	}
 	return routeAction(rule, r.Outbound), true
@@ -276,9 +284,6 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		rules = append(rules, policy.sniffRules()...)
 		rules = append(rules, policy.routes...)
 	}
-	if s.BypassLAN {
-		rules = append(rules, routeAction(fields{"ip_is_private": true}, "direct"))
-	}
 	if s.Final != "proxy" {
 		rules = append(rules, routeAction(fields{"inbound": "vpn"}, s.Final))
 	}
@@ -308,11 +313,18 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 	}
 	if !offline {
 		cfg.Route.RuleSet = policy.sets
-		for _, rule := range rules {
-			if rule["outbound"] == directTag {
-				cfg.Outbounds = append(cfg.Outbounds, option.Outbound{Type: "direct", Tag: directTag,
-					Options: &option.DirectOutboundOptions{DialerOptions: option.DialerOptions{
-						DomainResolver: &option.DomainResolveOptions{Server: directResolver, Strategy: s.clientStrategy(directResolver)}}}})
+		for _, tag := range []string{directTag, fragmentTag} {
+			for _, rule := range rules {
+				if rule["outbound"] != tag {
+					continue
+				}
+				dialer := option.DialerOptions{DomainResolver: &option.DomainResolveOptions{
+					Server: directResolver, Strategy: s.clientStrategy(directResolver)}}
+				if tag == fragmentTag {
+					dialer.TLSFragment = option.TLSFragmentOptions{Enabled: true, Size: s.TLSFragmentSize, Sleep: s.TLSFragmentSleep}
+				}
+				cfg.Outbounds = append(cfg.Outbounds, option.Outbound{Type: "direct", Tag: tag,
+					Options: &option.DirectOutboundOptions{DialerOptions: dialer}})
 				break
 			}
 		}

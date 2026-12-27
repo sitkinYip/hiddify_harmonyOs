@@ -83,9 +83,12 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 }
 
 type proxySet struct {
+	rulePools   map[string]*rulePool
 	keep        *keepPlan
 	connections connectionBook
 	managed     []option.Outbound
+	endpoints   []option.Endpoint
+	logins      map[string]vpnHint
 	dir         string
 	initial     int
 	preferred   int
@@ -108,6 +111,9 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	plan, code := options.planChain(nodes, selected)
 	if code != ok {
 		return nil, code
+	}
+	if fd >= 0 {
+		options.pools = options.makeRulePools(nodes, plan.blocked)
 	}
 	ctx, cancel := context.WithCancel(libbox.BaseContext(nil))
 	s := &session{cancel: cancel, stats: &traffic{}}
@@ -136,11 +142,18 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	if options.usesProvider() && !options.initProviderDirectory(dir) {
 		return nil, badDirectory
 	}
+	if fd >= 0 {
+		s.journal = startJournal(dir, cfg)
+	}
 	live, code := launchProxy(ctx, s, cfg, options, plan)
+	if code == ok {
+		live.proxies.endpoints = cfg.Endpoints
+		live.proxies.logins = plan.logins
+	}
 	if code == ok && fd >= 0 {
 		live.proxies.dir = dir
 		for _, out := range cfg.Outbounds {
-			if out.Tag != directTag {
+			if out.Tag != directTag && out.Tag != fragmentTag {
 				live.proxies.managed = append(live.proxies.managed, out)
 			}
 		}
@@ -150,7 +163,7 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 
 func launchProxy(ctx context.Context, s *session, cfg *option.Options, options settings, plan chainPlan) (*session, int) {
 	initial := plan.initial
-	if options.usesBalancer() && !registerAuto(ctx) {
+	if (options.usesBalancer() || len(options.pools) > 0) && !registerAuto(ctx) {
 		return nil, buildFailed
 	}
 	// Use the upstream daemon lifecycle directly. The higher-level StartService
@@ -164,6 +177,9 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 		return nil, startFailed
 	}
 	instance := running.Instance().Box()
+	if s.journal != nil {
+		s.journal.attach(instance.LogFactory())
+	}
 	manager := instance.Outbound()
 	target := nodeTag(initial)
 	if options.fixedProvider() {
@@ -179,6 +195,7 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 	}
 	p := &proxySet{initial: initial, preferred: plan.preferred, selector: selector, router: instance.Router(), dns: resolver, out: make([]adapter.Outbound, len(plan.blocked))}
 	p.keep = plan.keep
+	p.rulePools = options.pools
 	if group, found := manager.Outbound(balanceTag); found {
 		var valid bool
 		p.balance, valid = group.(*autoOutbound)
@@ -206,6 +223,20 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 	if options.fixedProvider() {
 		p.out[initial] = p.provider
 	}
+	for _, pool := range p.rulePools {
+		if pool.options == nil {
+			continue
+		}
+		out, found := manager.Outbound(pool.target)
+		if !found {
+			return nil, selectorFailed
+		}
+		g, valid := out.(*autoOutbound)
+		if !valid {
+			return nil, selectorFailed
+		}
+		pool.live = g
+	}
 	s.proxies = p
 	return s, ok
 }
@@ -223,5 +254,10 @@ func buildProxy(ctx context.Context, nodes []option.Outbound, options settings, 
 		return nil, code
 	}
 	cfg.Outbounds = append(outs, cfg.Outbounds...)
+	for _, pool := range options.pools {
+		if pool.options != nil {
+			cfg.Outbounds = append(cfg.Outbounds, option.Outbound{Type: "balancer", Tag: pool.target, Options: pool.options})
+		}
+	}
 	return cfg, ok
 }

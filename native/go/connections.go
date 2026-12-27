@@ -129,7 +129,7 @@ func (p *proxySet) flowChain(t *trafficcontrol.TrackerMetadata) []string {
 		switch tag {
 		case selectedTag:
 			result = append(result, "proxy")
-		case directTag:
+		case directTag, fragmentTag:
 			result = append(result, "direct")
 		case balanceTag:
 			result = append(result, "auto")
@@ -139,7 +139,17 @@ func (p *proxySet) flowChain(t *trafficcontrol.TrackerMetadata) []string {
 				}
 			}
 		default:
-			if p.provider != nil && tag == p.provider.Tag() {
+			if strings.HasPrefix(tag, ruleTagPrefix) {
+				result = append(result, "auto")
+				for _, pool := range p.rulePools {
+					if pool.live != nil && pool.target == tag {
+						if chosen, found := pool.live.assigned.Load(t.ID); found {
+							appendNode(chosen.(string))
+						}
+						break
+					}
+				}
+			} else if p.provider != nil && tag == p.provider.Tag() {
 				appendNode(nodeTag(p.initial))
 			} else {
 				appendNode(tag)
@@ -198,7 +208,7 @@ func (p *proxySet) row(t *trafficcontrol.TrackerMetadata) connectionRow {
 			rule = strings.ToValidUTF8(rule[:512], "") + "…"
 		}
 		out := "proxy"
-		if m.RouteOutbound == directTag {
+		if m.RouteOutbound == directTag || m.RouteOutbound == fragmentTag {
 			out = "direct"
 		}
 		row.Rule = rule + " => route(" + out + ")"

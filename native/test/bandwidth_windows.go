@@ -108,6 +108,10 @@ func testBandwidthLoopback() {
 			// proxy a slow download but keep its latency test fast.
 			if downloads.Add(1) == 1 {
 				time.Sleep(time.Second)
+			} else {
+				// Loopback can deliver the whole response inside a Windows
+				// clock tick. Give the fast path a measurable duration too.
+				time.Sleep(20 * time.Millisecond)
 			}
 			n, _ := w.Write(make([]byte, 524288))
 			received.Add(int64(n))

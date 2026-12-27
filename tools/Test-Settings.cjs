@@ -16,18 +16,26 @@ const body = ts.transpileModule(source, {
 }).outputText;
 const load = new Function('exports', 'require', body);
 const self = 'org.example.self';
-const context = { applicationInfo: { name: self }, getApplicationContext: () => context };
+const context = { applicationInfo: { name: self }, databaseDir: '/data/test', getApplicationContext: () => context };
 
 function fixture() {
   const db = new DatabaseSync(':memory:');
-  const state = { db, cursors: 0, opens: [], locked: false, rejectWrites: false };
+  const state = { db, cursors: 0, opens: [], locked: false, rejectWrites: false, files: new Set(), deleted: [] };
   const relationalStore = {
     SecurityLevel: { S3: 3 },
+    async deleteRdbStore(ctx, name) {
+      assert.equal(ctx, context);
+      if (state.rejectDelete === name) throw Error('BUSY');
+      assert.ok(state.files.delete(ctx.databaseDir + '/rdb/' + name));
+      state.deleted.push(name);
+    },
     async getRdbStore(ctx, config) {
       assert.equal(ctx, context);
       state.opens.push(config);
       if (state.locked) throw Error('PRIVATE_OPEN');
+      state.files.add(ctx.databaseDir + '/rdb/' + config.name);
       return {
+        async close() {},
         async executeSql(sql, args = []) {
           if (state.rejectWrites) throw Error('PRIVATE_WRITE');
           db.prepare(sql).run(...args);
@@ -48,6 +56,7 @@ function fixture() {
     }
   };
   const kits = {
+    '@kit.CoreFileKit': {fileIo: {access: async name => state.files.has(name)}},
     '@kit.AbilityKit': {},
     '@kit.ArkTS': {
       util: {
@@ -56,7 +65,17 @@ function fixture() {
       },
       url: { URL: { parseURL: input => new URL(input) } }
     },
-    '@kit.ArkData': { relationalStore }
+    '@kit.ArkData': { relationalStore, preferences: {
+      async getPreferences(ctx, opts) {
+        assert.equal(ctx, context);
+        assert.equal(opts.name, 'hdy_store_scope');
+        return {
+          get: async (key, fallback) => state[key] ?? fallback,
+          put: async (key, value) => { state[key] = value; },
+          flush: async () => { state.flushed = true; }
+        };
+      }
+    } }
   };
   state.process = () => {
     const store = {};
@@ -573,6 +592,49 @@ function testProviders(store) {
 }
 
 async function testStorage(state) {
+  const separate = fixture();
+  const failed = separate.process();
+  separate.locked = true;
+  await assert.rejects(failed.loadSettings(context), { message: failed.SETTINGS_UNAVAILABLE });
+  assert.equal(separate.secondary, undefined);
+  await assert.rejects(failed.startSeparateStores(context));
+  assert.equal(separate.secondary, undefined);
+  separate.locked = false;
+  await failed.startSeparateStores(context);
+  assert.ok(separate.flushed);
+  separate.locked = false;
+  await failed.loadSettings(context);
+  assert.deepEqual(separate.opens, ['settings.db', 'secondary-settings.db', 'secondary-settings.db',
+    'secondary-profiles.db', 'secondary-rule-library.db', 'secondary-routing-apps.db', 'secondary-settings.db'].map(name =>
+    ({ name, securityLevel: 3, encrypt: true })));
+  const secondProcess = separate.process();
+  for (const name of ['profiles.db', 'settings.db', 'routing-apps.db', 'rule-library.db']) {
+    assert.equal(await secondProcess.databaseName(context, name), 'secondary-' + name);
+  }
+  await assert.rejects(failed.startSeparateStores(context));
+  const original = ['settings.db', 'profiles.db', 'rule-library.db', 'routing-apps.db'];
+  for (const name of original) separate.files.add('/data/test/rdb/' + name);
+  await assert.rejects(secondProcess.removeOldStores(context)); // no verified connection to the new store
+  assert.equal(await failed.hasOldStores(context), true);
+  separate.secondary = false;
+  await assert.rejects(failed.removeOldStores(context));
+  separate.secondary = true;
+  const live = '/data/test/rdb/secondary-profiles.db';
+  separate.files.delete(live);
+  await assert.rejects(failed.removeOldStores(context));
+  separate.files.add(live);
+  assert.deepEqual(separate.deleted, []);
+  separate.rejectDelete = 'profiles.db';
+  await assert.rejects(failed.removeOldStores(context));
+  assert.deepEqual(separate.deleted, ['settings.db']);
+  separate.rejectDelete = '';
+  await failed.removeOldStores(context);
+  assert.deepEqual(separate.deleted, original);
+  assert.equal(await failed.hasOldStores(context), false);
+  await assert.rejects(failed.removeOldStores(context));
+  assert.deepEqual([...separate.files].sort(), original.map(name => '/data/test/rdb/secondary-' + name).sort());
+  assert.equal(await separate.process().databaseName(context, 'profiles.db'), 'secondary-profiles.db');
+  separate.db.close();
   const ui = state.process(), extension = state.process();
   state.locked = true;
   await assert.rejects(ui.loadSettings(context), { message: '无法打开设置库，请解锁设备后重试' });

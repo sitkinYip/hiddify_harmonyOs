@@ -1,5 +1,7 @@
 import { common } from '@kit.AbilityKit';
-import { AppSettings, copySettings, validateApps } from './SettingsStore';
+import { AppLists, AppSettings, currentApps, defaultSettings, validateApps } from './SettingsStore';
+import { addApps, appList, appListIssue, appLists, applyAppLists, pickMode, toggleApp } from './AppRouting';
+import { HdyAppListSheet } from './AppListSheet';
 import { HdyChoice, APP_MODES, APP_NAMES } from './SettingsWidgets';
 import { AppEntry, AppCatalog, CatalogStore, emptyCatalog } from './AppCatalog';
 import { appInputs, findApps, resolveApps } from './AppLookup';
@@ -55,6 +57,9 @@ export struct HdyAppsEditor {
   onCommit: (data: AppSettings) => void = (_data: AppSettings): void => {};
   @State private mode: string = 'all';
   @State private names: string[] = [];
+  @State private lists: AppLists = appLists(defaultSettings());
+  @State private listSheet: boolean = false;
+  @State private transfer: boolean = false;
   @State private query: string = '';
   @State private manual: boolean = false;
   @State private draft: string = '';
@@ -77,7 +82,8 @@ export struct HdyAppsEditor {
   aboutToAppear(): void {
     this.alive = true;
     this.mode = this.config.appMode;
-    this.names = this.config.apps.slice();
+    this.lists = appLists(this.config);
+    this.names = this.mode === 'all' ? [] : currentApps(this.lists);
     this.store = new CatalogStore(this.getUIContext().getHostContext() as common.UIAbilityContext);
     this.load(false);
   }
@@ -142,6 +148,13 @@ export struct HdyAppsEditor {
   private update(): void {
     this.resolving = '';
     const results = findApps(this.catalog.apps, this.names, this.query, this.selectedOnly, this.custom);
+    if (!this.query.trim()) {
+      const chosen = new Set<string>(appList(this.lists).selected);
+      const picked = new Set<string>(this.names);
+      const removed = new Set<string>(appList(this.lists).deselected);
+      const priority = (id: string): number => chosen.has(id) ? 0 : (picked.has(id) ? 1 : (removed.has(id) ? 2 : 3));
+      results.sort((a: AppEntry, b: AppEntry): number => priority(a.bundleName) - priority(b.bundleName));
+    }
     this.rows.replace(results);
     this.count = results.length;
   }
@@ -154,12 +167,35 @@ export struct HdyAppsEditor {
   }
 
   private changeMode(mode: string): void {
-    if (mode === 'include' && this.names.length > 255) {
-      this.errorText = '仅代理模式最多选择 255 个应用';
+    if (mode === this.mode) {
       return;
     }
-    this.mode = mode;
-    this.errorText = '';
+    this.getUIContext().animateTo({ duration: 190, curve: Curve.EaseOut }, (): void => {
+      this.mode = mode;
+      this.query = '';
+      this.manual = false;
+      this.draft = '';
+      this.selectedOnly = false;
+      this.useLists(pickMode(this.lists, mode));
+    });
+  }
+
+  private useLists(next: AppLists, refresh: boolean = true): void {
+    this.errorText = appListIssue(next, this.selfBundle);
+    if (this.errorText) {
+      return;
+    }
+    this.lists = next;
+    this.names = this.mode === 'all' ? [] : currentApps(next);
+    if (refresh) {
+      this.update();
+    }
+  }
+
+  private showListSheet(transfer: boolean): void {
+    this.transfer = transfer;
+    this.listSheet = true;
+    this.managing = true;
   }
 
   private changeName(id: string): void {
@@ -170,20 +206,8 @@ export struct HdyAppsEditor {
       this.add();
       return;
     }
-    this.errorText = '';
-    if (this.names.includes(id)) {
-      this.names = this.names.filter((name: string): boolean => name !== id);
-    } else {
-      const next = this.names.concat(id);
-      this.errorText = validateApps(this.mode, next, this.selfBundle);
-      if (this.errorText) {
-        return;
-      }
-      this.names = next;
-    }
-    if (this.selectedOnly || !this.catalog.apps.some((app: AppEntry): boolean => app.bundleName === id)) {
-      this.update();
-    }
+    this.useLists(toggleApp(this.lists, id),
+      this.selectedOnly || !this.catalog.apps.some((app: AppEntry): boolean => app.bundleName === id));
   }
 
   private add(): void {
@@ -203,10 +227,8 @@ export struct HdyAppsEditor {
       this.errorText = label ? '未找到「' + label + '」，请填写包名或新增自定义应用' : '请输入应用名或包名';
       return;
     }
-    const next = Array.from(new Set<string>(this.names.concat(result.bundles)));
-    this.errorText = validateApps(this.mode, next, this.selfBundle);
+    this.useLists(addApps(this.lists, result.bundles), false);
     if (!this.errorText) {
-      this.names = next;
       this.query = '';
       this.draft = '';
       this.manual = false;
@@ -221,19 +243,28 @@ export struct HdyAppsEditor {
         return;
       }
     }
+    if (this.mode !== 'all' && !this.names.length) {
+      this.getUIContext().showAlertDialog({
+        title: '停用分应用路由？',
+        message: '当前名单为空。停用后所有应用使用 VPN，两种模式的名单分别保留。',
+        primaryButton: { value: '取消', action: (): void => {} },
+        secondaryButton: { value: '停用并保存', action: (): void => {
+          this.onCommit(applyAppLists(this.config, this.lists, false));
+        } }
+      });
+      return;
+    }
     this.errorText = validateApps(this.mode, this.names, this.selfBundle);
     if (this.errorText) {
       return;
     }
-    const next = copySettings(this.config);
-    next.appMode = this.mode;
-    next.apps = this.names.slice();
-    this.onCommit(next);
+    this.onCommit(applyAppLists(this.config, this.lists, this.mode !== 'all'));
   }
 
   private manage(input: string = ''): void {
     this.initialValue = input.trim();
     this.errorText = '';
+    this.listSheet = false;
     this.managing = true;
   }
 
@@ -270,6 +301,29 @@ export struct HdyAppsEditor {
   }
 
   @Builder
+  listTools() {
+    HdyAppListSheet({
+      lists: this.lists, selfBundle: this.selfBundle, transfer: this.transfer,
+      installed: (): AppEntry[] => this.catalog.apps,
+      publish: (next: AppLists): void => {
+        this.query = '';
+        this.selectedOnly = false;
+        this.useLists(next);
+      },
+      onClose: (): void => { this.managing = false; }
+    })
+  }
+
+  @Builder
+  appSheet() {
+    if (this.listSheet) {
+      this.listTools()
+    } else {
+      this.personalApps()
+    }
+  }
+
+  @Builder
   personalApps() {
     HdyCustomApps({
       saved: $custom, installed: this.catalog.apps, selfBundle: this.selfBundle, initial: this.initialValue,
@@ -281,6 +335,10 @@ export struct HdyAppsEditor {
   @Builder
   catalogMenu() {
     Menu() {
+      MenuItem({ content: '名单导入、导出与清空' }).id('hdy-apps-transfer')
+        .enabled(!this.loading).onClick((): void => this.showListSheet(true))
+      MenuItem({ content: '地区推荐' }).id('hdy-apps-suggestions')
+        .enabled(!this.loading).onClick((): void => this.showListSheet(false))
       MenuItem({ content: '自定义应用' })
         .id('hdy-apps-custom')
         .enabled(!this.loading)
@@ -347,11 +405,16 @@ export struct HdyAppsEditor {
       }
     }
     Row({ space: 8 }) {
-      Text((this.mode === 'include' ? '仅代理' : '绕过') + ' · 已选 ' + this.names.length)
+      Text('已选 ' + this.names.length)
         .fontSize(14)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.ui_secondary'))
         .layoutWeight(1)
+      Button(this.lists.source ? '推荐 · ' + this.lists.recommended.length : '地区推荐')
+        .id('hdy-apps-auto').height(44).fontSize(14).padding({ left: 10, right: 10 })
+        .fontColor($r('app.color.ui_accent'))
+        .backgroundColor(this.lists.source ? $r('app.color.ui_container') : Color.Transparent)
+        .enabled(!this.loading).onClick((): void => this.showListSheet(false))
       Button(this.selectedOnly ? '显示全部' : '只看已选')
         .id('hdy-apps-selected')
         .fontSize(14)
@@ -395,6 +458,12 @@ export struct HdyAppsEditor {
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
       if (!this.resolving) {
+        if (appList(this.lists).deselected.includes(item.bundleName)) {
+          Text('已排除').fontSize(12).fontColor($r('app.color.ui_secondary'))
+        } else if (this.lists.recommended.includes(item.bundleName) &&
+          !appList(this.lists).selected.includes(item.bundleName)) {
+          Text('自动').fontSize(12).fontColor($r('app.color.ui_accent'))
+        }
         Checkbox()
           .select(this.names.includes(item.bundleName))
           .selectedColor($r('app.color.ui_accent'))
@@ -411,7 +480,9 @@ export struct HdyAppsEditor {
     .backgroundColor(this.names.includes(item.bundleName) ? $r('app.color.ui_selected') : Color.Transparent)
     .animation({ duration: 170, curve: Curve.EaseOut })
     .accessibilityGroup(true)
-    .accessibilityText((this.names.includes(item.bundleName) ? '已选，' : '') + item.label + '，' + item.bundleName)
+    .accessibilitySelected(this.names.includes(item.bundleName))
+    .accessibilityText((appList(this.lists).deselected.includes(item.bundleName) ? '已排除，' :
+      (this.names.includes(item.bundleName) ? '已选，' : '')) + item.label + '，' + item.bundleName)
     .onClick((): void => this.changeName(item.bundleName))
   }
 
@@ -484,6 +555,12 @@ export struct HdyAppsEditor {
           .fontColor($r('app.color.ui_secondary'))
           .fontSize(14)
           .margin({ top: 12 })
+        if (currentApps(this.lists).length) {
+          Button('恢复「' + (this.lists.mode === 'include' ? '仅代理' : '绕过') + '」 · ' +
+            currentApps(this.lists).length).id('hdy-apps-resume').height(46).fontSize(15)
+            .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
+            .onClick((): void => this.changeMode(this.lists.mode))
+        }
         Row().layoutWeight(1)
       }
       if (this.errorText.length > 0) {
@@ -500,10 +577,12 @@ export struct HdyAppsEditor {
     }
     .height('100%')
     .width('100%')
-    .bindSheet($$this.managing, this.personalApps, {
-      height: SheetSize.LARGE,
+    .bindSheet($$this.managing, this.appSheet, {
+      height: this.listSheet ? SheetSize.MEDIUM : SheetSize.LARGE,
+      detents: this.listSheet ? [SheetSize.MEDIUM, SheetSize.LARGE] : [SheetSize.LARGE],
       preferType: SheetType.BOTTOM,
       showClose: false,
+      maskColor: $r('app.color.ui_modal_mask'),
       dragBar: true,
       backgroundColor: $r('app.color.ui_background')
     })

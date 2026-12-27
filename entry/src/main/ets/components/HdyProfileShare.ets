@@ -190,6 +190,7 @@ export struct HdyProfileShare {
             height: 416,
             preferType: SheetType.BOTTOM,
             showClose: false,
+            maskColor: $r('app.color.ui_modal_mask'),
             dragBar: true,
             backgroundColor: $r('app.color.ui_background')
           })

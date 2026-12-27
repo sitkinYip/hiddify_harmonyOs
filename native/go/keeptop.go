@@ -65,7 +65,10 @@ type keepPlan struct {
 func (k *keepTopOptions) plan(nodes []option.Outbound, blocked []bool) *keepPlan {
 	n := len(nodes)
 	p := &keepPlan{excluded: make([]bool, n), pinned: make([]bool, n), regions: make([]string, n), indices: make(map[string]int, n)}
-	input := &option.Options{Outbounds: nodes}
+	input := &option.Options{}
+	for _, n := range nodes {
+		addProfileNode(input, plainNode(n))
+	}
 	retain := config.ChosenProxies(input, k.Tags)
 	chosen := len(retain) > 0
 	if !chosen {
@@ -378,6 +381,7 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 			}
 		}
 	}
+	measured := make(map[int]bool)
 	measure := func(batch []int) bool {
 		if len(batch) == 0 {
 			return b.ctx.Err() == nil
@@ -398,6 +402,7 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 			return false
 		}
 		for _, i := range batch {
+			measured[i] = true
 			planner.Measured(nodeTag(i), c.state.Delays[i])
 		}
 		return true
@@ -432,7 +437,11 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 	for {
 		batch, best, done := planner.Next(time.Now())
 		if done || index >= 0 || (!full && p.opts.Count == 0 && len(best) > 0) {
-			c.finishKeep(b, best, full)
+			guests, valid := c.ruleWinners(b, measured, measure, full, explicit)
+			if !valid {
+				return
+			}
+			c.finishKeep(b, best, guests, full)
 			c.releaseSleeping(b)
 			return
 		}
@@ -446,7 +455,7 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 	}
 }
 
-func (c *controller) finishKeep(b *batch, best []string, full bool) {
+func (c *controller) finishKeep(b *batch, best, guests []string, full bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.job != b || c.closed || c.revision != b.revision {
@@ -455,6 +464,9 @@ func (c *controller) finishKeep(b *batch, best []string, full bool) {
 	k := c.keep
 	p := k.plan
 	live := make([]bool, len(k.kept))
+	for _, tag := range guests {
+		live[p.indices[tag]] = true
+	}
 	recovered := false
 	for _, tag := range best {
 		i := p.indices[tag]

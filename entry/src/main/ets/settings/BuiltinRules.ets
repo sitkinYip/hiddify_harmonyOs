@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import { fileIo } from '@kit.CoreFileKit';
-import { AppSettings } from './SettingsStore';
+import { AppSettings, databaseName } from './SettingsStore';
 import { downloadRules, RuleDownload } from './RuleDownload';
 import { ruleFolder, writeAtomic } from './RuleFiles';
 
@@ -71,7 +71,7 @@ let opening: Promise<relationalStore.RdbStore> | undefined;
 async function open(context: common.Context): Promise<relationalStore.RdbStore> {
   try {
     const store = await relationalStore.getRdbStore(context.getApplicationContext(), {
-      name: 'rule-library.db', securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
+      name: await databaseName(context, 'rule-library.db'), securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
     });
     await store.executeSql('CREATE TABLE IF NOT EXISTS libraries (kind TEXT PRIMARY KEY, payload TEXT NOT NULL)');
     for (const group of ['cn', 'ads']) {
@@ -190,7 +190,8 @@ export async function libraryStatus(context: common.Context, group: string): Pro
 export async function ruleVersions(context: common.Context, config: AppSettings): Promise<RuleVersions> {
   const result: RuleVersions = { cnRevision: '', adsRevision: '' };
   for (const group of ['cn', 'ads']) {
-    if (group === 'cn' ? config.cnDirect : config.blockAds) {
+    if ((group === 'cn' ? config.cnDirect : config.blockAds) ||
+      config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => file.includes('-' + group)))) {
       try {
         const current = await libraryStatus(context, group);
         if (group === 'cn') {

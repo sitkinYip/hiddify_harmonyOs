@@ -115,6 +115,7 @@ function fixture() {
   }
   const ruleFiles = {};
   const kits = {
+    './SettingsStore': {databaseName: async (ctx, name) => name},
     '@kit.ArkData': { relationalStore }, '@kit.ArkTS': { util: { generateRandomUUID: randomUUID } },
     '@kit.CoreFileKit': { fileIo }, './RuleFiles': ruleFiles, './RuleDownload': { downloadRules }
   };

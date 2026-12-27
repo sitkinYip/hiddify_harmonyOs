@@ -52,10 +52,10 @@ export async function writeAtomic(path: string, data: ArrayBuffer): Promise<void
 // only complete files, including during simultaneous cold starts.
 export async function ensureRules(context: common.Context, config: AppSettings): Promise<void> {
   const names: string[] = [];
-  if (config.cnDirect) {
+  if (config.cnDirect || config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => file.includes('-cn')))) {
     names.push('geosite-cn.srs', 'geoip-cn.srs', 'geosite-cn-extra.srs');
   }
-  if (config.blockAds) {
+  if (config.blockAds || config.rules?.some(rule => rule.enabled && rule.ruleSets?.some(file => file.includes('-ads')))) {
     names.push('geosite-ads.srs', 'geosite-ads-extra.srs');
   }
   if (names.length === 0) {
