@@ -8,6 +8,7 @@ import { SpeedPlan } from './SpeedPlan';
 export interface NodeView {
   usage?: number[];
   invalid?: number[];
+  upgrades?: number[];
   freshDownloads?: number[];
   freshUploads?: number[];
   values: Measurements;
@@ -35,6 +36,7 @@ interface Request {
 interface Reply extends Measurements {
   usage?: number[];
   invalid?: number[];
+  upgrades?: number[];
   code: number;
   sleeping?: number[];
   excluded?: number[];
@@ -63,8 +65,7 @@ function failure(code: number, op: string = ''): string {
     case 26: return '链式代理设置无效，请检查节点和地区';
     case 27: return '两跳不能使用同一节点，请更换主节点';
     case 28: return '请在链式代理设置中确认服务商授权';
-    case 29: return op === 'select' ? '请先断开 VPN，再手动选择主节点' :
-      '请关闭服务商出口或改为前置代理，再重新连接测速';
+    case 29: return '当前链路不支持此操作';
     default: return '节点操作失败，请重试';
   }
 }
@@ -294,6 +295,7 @@ export class NodeSession {
     const recent = result.recent ?? -1;
     this.view = { values: data, active: this.online && !distributed ? result.active : -1,
       usage: result.usage ?? this.view.usage, invalid: result.invalid ?? this.view.invalid,
+      upgrades: result.upgrades ?? this.view.upgrades,
       freshDownloads: result.downloads, freshUploads: result.uploads,
       sleeping: this.online ? result.sleeping ?? [] : [], excluded: this.online ? result.excluded ?? [] : this.excluded,
       distributed: distributed, testing: result.testing,
@@ -336,7 +338,7 @@ export class NodeSession {
     this.stable = empty;
     const current = this.view;
     this.view = { values: empty, active: current.active, testing: false, freshDownloads: [], freshUploads: [],
-      usage: current.usage, invalid: current.invalid, sleeping: current.sleeping, excluded: current.excluded,
+      usage: current.usage, invalid: current.invalid, upgrades: current.upgrades, sleeping: current.sleeping, excluded: current.excluded,
       distributed: current.distributed, recent: current.recent };
     this.update(this.view, '');
     await this.store.clearSpeeds(profile);
@@ -362,7 +364,6 @@ export class NodeSession {
           throw new Error(failure(19));
         }
         const chain = config.chainStatus !== undefined && config.chainStatus !== 'off';
-        const subscriptionExit = !chain && profile.hints?.enabled.includes('chain');
         const mode = config.chainMode ?? 'profile';
         const service = chain && mode !== 'profile';
         if (service && (op === 'test' || op === 'speed')) {
@@ -370,14 +371,10 @@ export class NodeSession {
           if (!provider || provider !== config.chainConsent) {
             throw new Error(failure(provider ? 28 : 26));
           }
-          throw new Error('服务商代理不能离线测速，请连接前置代理或关闭链式代理');
         }
         if (op === 'select') {
           if (this.excluded.includes(index)) {
             throw new Error('请先调整保留节点的筛选条件');
-          }
-          if ((subscriptionExit || (service && config.chainStatus === 'extra_security')) && index === -1) {
-            throw new Error('使用服务商作为出口时，请先手动选择主节点');
           }
           const name = index === -1 ? AUTO_NODE : profile.nodes[index];
           if (chain && !service && config.chainProfileId === profile.id && name === config.chainNode) {

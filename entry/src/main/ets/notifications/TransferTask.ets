@@ -4,7 +4,9 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
-const UPDATE_MS = 3000;
+// Indexed by consecutive service failures. Wait for a fresh traffic sample
+// even after the delay expires, without creating a timer or another task.
+const UPDATE_DELAYS_MS: number[] = [3000, 3000, 3000, 6000, 12000, 24000, 30000];
 const NOTICE_MISSING = 1600007;
 
 interface TransferRun {
@@ -20,6 +22,9 @@ interface TransferRun {
   down: number;
   last?: number;
   templateOnly?: boolean;
+  // Undefined until the first successful update. Startup still requires
+  // confirmation that the system can display our progress.
+  updateFailures?: number;
   releaseFailed?: boolean;
 }
 
@@ -36,9 +41,19 @@ function size(bytes: number): string {
   return (bytes / 1073741824).toFixed(2) + ' GB';
 }
 
+export interface NoticeStyle {
+  speed: boolean;
+  names: string;
+}
+
+export function noticeTitle(mode: string, tx: number, rx: number, style?: NoticeStyle): string {
+  return style?.speed === false ? mode : mode + ' · ↑ ' + size(tx) + '/s   ↓ ' + size(rx) + '/s';
+}
+
 // The UIAbility owns the continuous task. The system creates and removes the
 // corresponding notification. Never create a replacement after it disappears.
 export class TransferTask {
+  style?: NoticeStyle;
   private current?: TransferRun;
   private pendingStop?: backgroundTaskManager.ContinuousTaskNotification;
   private closing: Promise<void> = Promise.resolve();
@@ -148,7 +163,7 @@ export class TransferTask {
       return;
     }
     const elapsed = run.last === undefined ? 0 : now - run.last;
-    if (run.last !== undefined && elapsed >= 0 && elapsed < UPDATE_MS) {
+    if (run.last !== undefined && elapsed >= 0 && elapsed < UPDATE_DELAYS_MS[run.updateFailures ?? 0]) {
       return;
     }
     if (run.pending && run.last !== undefined) {
@@ -171,27 +186,44 @@ export class TransferTask {
     });
   }
 
+  // A transient failure leaves the existing live view intact. Only the next
+  // throttled sample may try again, using fresh counters and the same ID.
+  private retryNextSample(run: TransferRun): boolean {
+    if (this.current !== run || run.updateFailures === undefined) {
+      return false;
+    }
+    run.updateFailures = Math.min(run.updateFailures + 1, UPDATE_DELAYS_MS.length - 1);
+    return true;
+  }
+
   private async update(run: TransferRun, up: number, down: number, tx: number, rx: number): Promise<boolean> {
     if (this.current !== run || !run.ticket) {
       return false;
     }
-    const title = 'VPN · ↑ ' + size(tx) + '/s   ↓ ' + size(rx) + '/s';
-    const text = '已上传 ' + size(up) + '    已下载 ' + size(down);
+    const title = noticeTitle('VPN', tx, rx, this.style);
+    const text = this.style?.names || ('已上传 ' + size(up) + '    已下载 ' + size(down));
     if (!run.templateOnly && run.ticket.continuousTaskId !== undefined && deviceInfo.apiAvailable('26.0.1')) {
       try {
-        const caption = run.stopAgent ? '点按断开  ·  ↑ ' + size(up) + '   ↓ ' + size(down) : text;
+        const detail = this.style?.names || ('↑ ' + size(up) + '   ↓ ' + size(down));
+        const caption = run.stopAgent ? '点按断开  ·  ' + detail : text;
         backgroundTaskManager.updateDataTransferProgress(run.context, {
           continuousTaskId: run.ticket.continuousTaskId,
           wantAgent: run.stopAgent ?? run.homeAgent,
           progressInfo: { title: title, fileName: caption }
         });
+        run.updateFailures = 0;
         return true;
       } catch (reason) {
         const code = (reason as BusinessError).code ?? 0;
         hilog.warn(0, 'Hiddify', 'Transfer progress failed code=%{public}d', code);
-        if (code === 9800005 || code === NOTICE_MISSING) {
+        if (code === 201 || code === 9800005 || code === 9800006 || code === NOTICE_MISSING) {
           this.cancelled(run);
           return false;
+        }
+        if (run.updateFailures !== undefined && (code === 9800004 || code === 9800007)) {
+          // A temporary service or storage failure does not invalidate
+          // a previously working progress API.
+          return this.retryNextSample(run);
         }
         run.templateOnly = true;
       }
@@ -212,6 +244,7 @@ export class TransferTask {
     }
     try {
       await notificationManager.publish(request);
+      run.updateFailures = 0;
       return true;
     } catch (err) {
       const code = (err as BusinessError).code ?? 0;
@@ -221,8 +254,16 @@ export class TransferTask {
         run.stopAgent = undefined;
         return this.update(run, up, down, tx, rx);
       }
-      if (code === NOTICE_MISSING) {
+      // A disabled notification or slot also forbids a regular notice on
+      // startup. A device refusing only the live template can still fall back.
+      if (code === NOTICE_MISSING || code === 1600004 || code === 1600005 || code === 1600020) {
         this.cancelled(run);
+        return false;
+      }
+      // Only retry service errors, throttling and resource shortages.
+      // Permission revocation and disabled slots must take effect at once.
+      if ([1600001, 1600002, 1600003, 1600009, 1600012, 2300007].includes(code)) {
+        return this.retryNextSample(run);
       }
       return false;
     }

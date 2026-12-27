@@ -1,5 +1,9 @@
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { VpnState } from '../vpn/VpnController';
+import { tapFeedback } from './TapFeedback';
+
+const HOLD_MS = 1500;
+const RING_DELAY_MS = 110;
 
 const FLAT_BUTTON = deviceInfo.abiList.includes('x86_64');
 
@@ -50,6 +54,7 @@ struct HdyRipple {
 
 @Component
 export struct HdyConnectionButton {
+  @Prop motion: boolean = true;
   @Prop status: VpnState;
   @Prop ready: boolean;
   @Prop upLight: number;
@@ -58,44 +63,61 @@ export struct HdyConnectionButton {
   @Prop hold: boolean = false;
   @Prop protectedMode: boolean = false;
   onToggle: () => void = (): void => {};
+  onHoldHint: () => void = (): void => {};
   @State private pressed: boolean = false;
   @State private progress: number = 0;
   private completed: boolean = false;
+  private holdCancelled: boolean = false;
+  private holdX: number = 0;
+  private holdY: number = 0;
 
-  private touch(event: TouchEvent): void {
-    if (event.type === TouchType.Move) {
+  // Only the protected disconnect needs feedback before a gesture completes.
+  // Delay the ring without extending the 1.5 s confirmation gesture.
+  private trackHold(event: TouchEvent): void {
+    if (event.type === TouchType.Down) {
+      this.completed = false;
+      this.holdCancelled = event.touches.length !== 1;
+      if (!this.hold || this.holdCancelled) {
+        return;
+      }
+      this.holdX = event.touches[0].windowX;
+      this.holdY = event.touches[0].windowY;
+      this.getUIContext().animateTo({
+        delay: RING_DELAY_MS, duration: HOLD_MS - RING_DELAY_MS, curve: Curve.Linear
+      }, (): void => { this.progress = 100; });
       return;
     }
-    this.pressed = event.type === TouchType.Down;
-    if (this.pressed) {
-      this.completed = false;
+    if (this.progress === 0) {
+      return;
     }
-    const fill = this.pressed && this.hold;
-    this.getUIContext().animateTo({ duration: fill ? 1500 : 240, curve: Curve.Linear }, (): void => {
-      this.progress = fill ? 100 : 0;
-    });
+    if (event.type === TouchType.Move && event.touches.length === 1 &&
+      Math.hypot(event.touches[0].windowX - this.holdX, event.touches[0].windowY - this.holdY) < 8) {
+      return;
+    }
+    this.holdCancelled = event.type !== TouchType.Up;
+    this.getUIContext().animateTo({ duration: 120, curve: Curve.EaseOut }, (): void => { this.progress = 0; });
   }
 
-  private ink(): string {
+  private ink(): ResourceColor {
     switch (this.status) {
       case VpnState.Connected:
-        return '#44A334';
+        return $r('app.color.power_connected');
       case VpnState.Starting:
       case VpnState.Reloading:
       case VpnState.Stopping:
-        return '#455FE9';
+        return $r('app.color.power_starting');
       case VpnState.Failed:
       case VpnState.Unconfirmed:
       case VpnState.Blocked:
-        return '#D43337';
+        return $r('app.color.power_error');
       default:
-        return '#4A4D8B';
+        return $r('app.color.power_idle');
     }
   }
 
   build() {
     Stack() {
-      if (this.status === VpnState.Connected) {
+      if (this.motion && this.status === VpnState.Connected) {
         Stack()
           .width(148)
           .height(148)
@@ -120,41 +142,50 @@ export struct HdyConnectionButton {
           .hitTestBehavior(HitTestMode.None)
         HdyRipple()
       }
-      if (this.status === VpnState.Starting || this.status === VpnState.Stopping || this.status === VpnState.Reloading) {
+      if (this.motion && (this.status === VpnState.Starting || this.status === VpnState.Stopping || this.status === VpnState.Reloading)) {
         HdySweep({ stopping: this.status === VpnState.Stopping })
       }
-      Button({ type: ButtonType.Circle }) {
+      Button({ type: ButtonType.Circle, stateEffect: false }) {
         Image($r('app.media.hdy_logo'))
           .width(74)
           .height(74)
           .fillColor(this.ink())
           .translate({ y: -1.5 })
           .opacity(this.ready ? 1 : 0.38)
-          .animation({ duration: 430, curve: Curve.EaseInOut })
+          .animation({ duration: this.motion ? 430 : 0, curve: Curve.EaseInOut })
           .accessibilityLevel('no')
       }
       .width(148)
       .height(148)
-      .backgroundColor(Color.White)
+      // Keep the resting mark transparent. Only mask the animated sweep
+      // and traffic lights underneath the button while the VPN is active.
+      .backgroundColor(this.status === VpnState.Idle || this.status === VpnState.Failed ?
+        Color.Transparent : $r('app.color.ui_background'))
       .radialGradient({
         center: ['48%', '47%'], radius: 80,
-        colors: [['#FFFFFF', 0.74], ['#FEFEFF', 0.84], ['#E8E8EB', 1]]
+        colors: [[$r('app.color.power_center'), 0.74], [$r('app.color.power_face'), 0.84],
+          [$r('app.color.power_edge'), 1]]
       })
-      .shadow({ radius: FLAT_BUTTON ? 0 : 19, color: FLAT_BUTTON ? '#00000000' : '#33080A22', offsetY: 5 })
+      .shadow({ radius: FLAT_BUTTON ? 0 : 19, color: $r('app.color.power_shadow'), offsetY: 5 })
       .accessibilityText(this.actionName)
-      .onTouch((event: TouchEvent): void => this.touch(event))
+      .onTouch((event: TouchEvent): void => this.trackHold(event))
       .id('hdy-power')
       .onClick((): void => {
         if (this.completed) {
           this.completed = false;
-        } else if (this.hold) {
-          this.getUIContext().getPromptAction().showToast({ message: '长按 1.5 秒断开 VPN 并解除保护' });
+          return;
+        }
+        if (this.motion) {
+          tapFeedback(this.getUIContext(), (active: boolean): void => { this.pressed = active; });
+        }
+        if (this.hold) {
+          this.onHoldHint();
         } else {
           this.onToggle();
         }
       })
-      .parallelGesture(LongPressGesture({ repeat: false, duration: 1500 }).onAction((): void => {
-        if (this.hold) {
+      .parallelGesture(LongPressGesture({ repeat: false, duration: HOLD_MS }).onAction((): void => {
+        if (this.hold && !this.holdCancelled) {
           this.completed = true;
           this.onToggle();
         }
@@ -171,16 +202,16 @@ export struct HdyConnectionButton {
       if (this.protectedMode && this.status !== VpnState.Failed) {
         SymbolGlyph($r('sys.symbol.lock_shield'))
           .fontColor(['#D83B58']).fontSize('23vp').padding(5)
-          .backgroundColor(Color.White).borderRadius(18)
+          .backgroundColor($r('app.color.ui_surface')).borderRadius(18)
           .translate({ x: 48, y: 48 })
           .hitTestBehavior(HitTestMode.None)
           .id('hdy-power-guard')
       }
       if (this.status === VpnState.Failed) {
         SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-          .fontColor(['#D43337'])
+          .fontColor([$r('app.color.power_error')])
           .fontSize('32vp')
-          .backgroundColor(Color.White)
+          .backgroundColor($r('app.color.ui_surface'))
           .borderRadius(18)
           .translate({ x: 41, y: 41 })
           .hitTestBehavior(HitTestMode.None)
@@ -189,6 +220,5 @@ export struct HdyConnectionButton {
     .width(148)
     .height(148)
     .scale({ x: this.pressed ? 0.94 : 1, y: this.pressed ? 0.94 : 1 })
-    .animation({ duration: 170, curve: Curve.EaseOut })
   }
 }

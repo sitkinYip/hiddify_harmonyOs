@@ -1,6 +1,7 @@
 import { uiMaterial } from '@kit.ArkUI';
 import { VpnProfile } from '../profiles/ProfileStore';
 import { AppSettings, chainProvider, copySettings, validateChainSelection } from './SettingsStore';
+import { tapFeedback } from '../components/TapFeedback';
 import { nodeMaterial } from '../components/Material';
 
 interface ProfileHop {
@@ -45,6 +46,11 @@ export struct HdyChainQuick {
       return undefined;
     }
     return { id: this.config.chainProfileId, node: this.config.chainNode, group: !!this.config.chainGroup };
+  }
+
+  private tapToggle(): void {
+    tapFeedback(this.getUIContext(), (active: boolean): void => { this.pressed = active; });
+    this.toggle();
   }
 
   private toggle(): void {
@@ -104,7 +110,7 @@ export struct HdyChainQuick {
       }
       .layoutWeight(1).constraintSize({ minHeight: 52 })
       .accessibilityText(this.title() + (this.active() ? '，已开启' : '，已关闭'))
-      .id('hdy-quick-chain-' + this.chainSide).onClick((): void => this.toggle())
+      .id('hdy-quick-chain-' + this.chainSide).onClick((): void => this.tapToggle())
       Button({ type: ButtonType.Capsule }) {
         Row({ space: 4 }) {
           Text(this.methodLabel()).fontSize(14).maxFontScale(1.25)
@@ -128,13 +134,9 @@ export struct HdyChainQuick {
           .hitTestBehavior(HitTestMode.None).focusable(false).accessibilityLevel('no')
       }
       .height(48).accessibilityText(this.title() + (this.active() ? '，已开启' : '，已关闭'))
-      .id('hdy-quick-switch-' + this.chainSide).onClick((): void => this.toggle())
+      .id('hdy-quick-switch-' + this.chainSide).onClick((): void => this.tapToggle())
     }
     .width('100%').padding({ left: 4, right: 4, top: 3, bottom: 3 })
     .borderRadius(16).backgroundColor(this.pressed ? $r('app.color.ui_surface') : Color.Transparent)
-    .animation({ duration: this.pressed ? 70 : 170, curve: Curve.EaseOut })
-    .onTouch((event: TouchEvent): void => {
-      this.pressed = event.type === TouchType.Down;
-    })
   }
 }

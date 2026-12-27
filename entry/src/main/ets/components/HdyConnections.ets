@@ -8,6 +8,45 @@ import { HdySetting } from '../settings/SettingsWidgets';
 import { routeTarget, searchFilter } from '../vpn/RouteProbe';
 import { HdyRouteTest, RoutePlan } from './HdyRouteTest';
 
+interface OwnerSample {
+  checked: number;
+  named: number;
+  uidOnly: number;
+  denied: number;
+}
+
+interface OwnerCheck {
+  code: number;
+  samples?: OwnerSample[];
+}
+
+function coverageText(check: OwnerCheck): string {
+  if (check.code === 23) {
+    return '请稍后再试';
+  }
+  if (check.code !== 0 || !check.samples || check.samples.length !== 4) {
+    return '未能查询来源，请确认 VPN 已连接';
+  }
+  const names: string[] = ['IPv4 TCP', 'IPv4 UDP', 'IPv6 TCP', 'IPv6 UDP'];
+  const details: string[] = [];
+  let i = 0;
+  for (const item of check.samples) {
+    const title = names[i++];
+    if (item.checked > 0) {
+      let text = title + '　已识别 ' + item.named + '/' + item.checked;
+      if (item.uidOnly) {
+        text += '，仅 UID ' + item.uidOnly;
+      }
+      if (item.denied) {
+        text += '，查询失败 ' + item.denied;
+      }
+      details.push(text);
+    }
+  }
+  return details.length ? details.join('\n') + '\n\n结果只反映当前连接，不能用于判断首包路由。' :
+    '没有可检查的 VPN 连接。请让其他应用产生流量后重试。';
+}
+
 // Keep the same component and touch target while byte counts are changing.
 // A newly arrived flow must never inherit another flow's expanded state.
 @Observed
@@ -193,6 +232,8 @@ export struct HdyConnections {
   @Prop apps: string[] = [];
   @Prop self: string = '';
   @State private input: string = '';
+  @State private checkingOwners: boolean = false;
+  private ownerRevision: number = 0;
   @State private route: RoutePlan | undefined = undefined;
   private queryNumber: number = 0;
   private readonly scroller: Scroller = new Scroller();
@@ -221,9 +262,31 @@ export struct HdyConnections {
 
   private resume(): void {
     if (!this.connected || !this.foreground) {
+      this.ownerRevision++;
       this.route = undefined;
     }
     this.feed.setActive(this.mounted && this.foreground && this.connected);
+  }
+
+  private async checkOwners(): Promise<void> {
+    if (!this.connected || !this.foreground || !this.owners || this.checkingOwners) {
+      return;
+    }
+    const revision = ++this.ownerRevision;
+    this.checkingOwners = true;
+    let message: string;
+    try {
+      const raw = await this.request('{"op":"ownerProbe"}');
+      message = coverageText(JSON.parse(raw) as OwnerCheck);
+    } catch {
+      message = '查询失败，请稍后再试';
+    } finally {
+      this.checkingOwners = false;
+    }
+    if (this.mounted && this.connected && this.foreground && this.owners && revision === this.ownerRevision) {
+      this.getUIContext().showAlertDialog({ title: '来源应用识别', message: message,
+        confirm: { value: '知道了', action: (): void => {} } });
+    }
   }
 
   private probe(): void {
@@ -422,12 +485,21 @@ export struct HdyConnections {
           HdySetting({ icon: $r('sys.symbol.square_grid_2x2'), label: '显示应用',
             summary: '查询每条连接的来源，部分应用可能只显示 UID',
             switchRow: true, checked: this.owners, onSwitch: (enabled: boolean): void => {
+              this.ownerRevision++;
               this.owners = enabled;
               this.feed.setOwners(enabled);
             } })
             .id('hdy-connections-owners')
             .padding({ left: 7, right: 7, top: 4 })
             .enabled(!this.state.closing && this.connected)
+        }
+        if (this.owners && this.connected) {
+          ListItem() {
+            HdySetting({ icon: $r('sys.symbol.lock_shield'), label: this.checkingOwners ? '正在检测' : '检测应用识别率',
+              onOpen: (): void => { this.checkOwners(); } })
+              .id('hdy-check-owners').padding({ left: 7, right: 7 })
+              .enabled(!this.checkingOwners && !this.state.closing)
+          }
         }
         if (this.state.page) {
           ListItem() {

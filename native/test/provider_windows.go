@@ -147,19 +147,32 @@ func checkProvider(mode, direction, target string) error {
 		return err
 	}
 	defer entry.Close()
-	var hits atomic.Int32
-	go entryProxy(entry, exit.Addr().String(), &hits)
+	var hits, secondHits atomic.Int32
+	allowed := []string{exit.Addr().String(), strings.TrimPrefix(target, "https://")}
+	go testHop(entry, allowed, &hits, 0)
 	main, extra := entry, exit
 	if direction == "unblocker" {
 		main, extra = exit, entry
 	}
 	dir := os.TempDir()
 	body := fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"primary","server":"127.0.0.1","server_port":%d}]}`, main.Addr().(*net.TCPAddr).Port)
+	if direction == "extra_security" {
+		second, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		defer second.Close()
+		go testHop(second, allowed, &secondHits, 10*time.Millisecond)
+		body = strings.TrimSuffix(body, "]}") + fmt.Sprintf(`,{"type":"http","tag":"second","server":"127.0.0.1","server_port":%d}]}`, second.Addr().(*net.TCPAddr).Port)
+	}
 	nodes, code := parseNodes(body)
 	if code != ok {
 		return errors.New("profile")
 	}
 	opts := fields{"chainStatus": direction, "chainMode": mode, "psiphonRegion": "DE", "testUrl": target + "/generate_204"}
+	if direction == "extra_security" && mode == "psiphon" {
+		opts["autoMode"], opts["balancerStrategy"] = config.DefaultProxySpread, "round-robin"
+	}
 	options := func() string { raw, _ := json.Marshal(opts); return string(raw) }
 	s, valid := readSettings(options())
 	if !valid {
@@ -188,15 +201,14 @@ func checkProvider(mode, direction, target string) error {
 			return errors.New("malformed region accepted")
 		}
 	}
-	if s.fixedProvider() {
-		if _, code := s.planChain(nodes, -1); code != unsupportedMode {
-			return errors.New("provider exit accepted automatic primary")
-		}
+	if _, code := s.planChain(nodes, -1); code != ok {
+		return errors.New("provider exit rejected automatic primary")
 	}
+	delete(opts, "chainConsent")
 	for _, op := range []string{"test", "speed"} {
 		q, _ := json.Marshal(request{Op: op, Index: -1, Dir: dir, Content: body, Settings: options()})
-		if state := command(string(q)); state.Code != unsupportedMode || state.Testing {
-			return errors.New("offline service probe accepted")
+		if state := command(string(q)); state.Code != consentRequired || state.Testing {
+			return errors.New("offline service probe accepted without consent")
 		}
 	}
 	plan, code := s.planChain(nodes, 0)
@@ -245,7 +257,7 @@ func checkProvider(mode, direction, target string) error {
 	}
 	active = session
 	defer func() { active = nil }()
-	session.nodes = newController(s, 1)
+	session.nodes = newController(s, len(nodes))
 	session.nodes.engine = session.proxies
 	session.nodes.state.Active = 0
 	if s.fixedProvider() {
@@ -269,11 +281,11 @@ func checkProvider(mode, direction, target string) error {
 	if st := command(`{"op":"status"}`); st.Provider != "ready" {
 		return errors.New("wrong ready status")
 	}
+	terminal := adapter.Outbound(session.proxies.selector)
 	if s.fixedProvider() {
-		for _, op := range []string{"select", "test", "speed", "rollback"} {
-			if st := command(fmt.Sprintf(`{"op":"%s","index":0}`, op)); st.Code != unsupportedMode {
-				return errors.New("changed fixed route")
-			}
+		terminal = session.running.Instance().Box().Outbound().Default()
+		if terminal.Tag() != selectedTag || session.proxies.selector.Tag() != chainMainTag {
+			return errors.New("missing private primary selector")
 		}
 	} else {
 		if st, err := awaitResults(); err != nil || st.Delays[0] <= 0 || hits.Load() == 0 {
@@ -283,11 +295,35 @@ func checkProvider(mode, direction, target string) error {
 	probeContext, end := context.WithTimeout(context.Background(), 3*time.Second)
 	defer end()
 	before := hits.Load()
-	if _, err = urltest.URLTest(probeContext, s.TestURL, session.proxies.selector); err != nil || hits.Load() <= before {
+	if _, err = urltest.URLTest(probeContext, s.TestURL, terminal); err != nil || hits.Load() <= before {
 		return errors.New("selector skipped a hop")
 	}
-	entry.Close()
-	if _, err = urltest.URLTest(probeContext, s.TestURL, session.proxies.selector); err == nil {
+	if s.fixedProvider() {
+		if switched := command(`{"op":"select","index":-1}`); switched.Code != ok {
+			return fmt.Errorf("switch to auto %d", switched.Code)
+		}
+		st, err := awaitResults()
+		if err != nil || st.Selected != -1 || len(st.Delays) != 2 || st.Delays[0] <= 0 || st.Delays[1] <= 0 ||
+			st.Distributed != (mode == "psiphon") {
+			return fmt.Errorf("provider primary auto %v %v %v", err, st.Delays, st.Distributed)
+		}
+		if switched := command(`{"op":"select","index":1}`); switched.Code != ok || switched.Selected != 1 {
+			return fmt.Errorf("switch primary %d", switched.Code)
+		}
+		before := secondHits.Load()
+		if _, err = urltest.URLTest(probeContext, s.TestURL, terminal); err != nil || secondHits.Load() <= before {
+			return errors.New("provider ignored entry switch")
+		}
+		if state := command(`{"op":"rollback"}`); state.Code != ok || state.Selected != -1 {
+			return errors.New("provider rollback did not restore automatic selection")
+		}
+		// Both primaries accept the destination directly. No single-hop
+		// connection is allowed even if the exit itself is unavailable.
+		exit.Close()
+	} else {
+		entry.Close()
+	}
+	if _, err = urltest.URLTest(probeContext, s.TestURL, terminal); err == nil {
 		return errors.New("selector silently fell back")
 	}
 	return nil
@@ -302,7 +338,7 @@ func replaceProvider(s settings, cfg *option.Options, extra net.Listener, dir st
 	seen := 0
 	for _, o := range cfg.Outbounds {
 		switch o.Type {
-		case C.TypeSelector, C.TypeHTTP:
+		case C.TypeSelector, C.TypeHTTP, C.TypeBalancer:
 			kept = append(kept, o)
 		case C.TypeDirect:
 			if o.Tag != config.OutboundDirectFragmentTag {
@@ -335,7 +371,7 @@ func replaceProvider(s settings, cfg *option.Options, extra net.Listener, dir st
 		detour = w.Detour
 		seen++
 	}
-	if seen != 1 || (s.fixedProvider() && detour != nodeTag(0)) || (!s.fixedProvider() && detour != "") {
+	if seen != 1 || (s.fixedProvider() && detour != chainMainTag) || (!s.fixedProvider() && detour != "") {
 		return errors.New("provider detour")
 	}
 	fixture := new(option.HTTPOutboundOptions)

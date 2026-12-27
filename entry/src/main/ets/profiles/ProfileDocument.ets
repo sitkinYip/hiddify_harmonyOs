@@ -1,5 +1,5 @@
 import { canonicalProtocol, ProtocolLink, decodeNodeData, encodeNodeData } from './ProtocolLink';
-import { PROTOCOLS } from './ProtocolSchema';
+import { PROTOCOLS, STRUCTURED } from './ProtocolSchema';
 
 // A document is edited in memory, then validated by the native parser on save.
 // Keep unrecognized protocol-specific settings together with each entry.
@@ -22,7 +22,7 @@ interface JsonNode {
   tls?: Object;
 }
 
-const ENDPOINT_TYPES: string[] = ['wireguard', 'openvpn-client', 'sstp-client'];
+const ENDPOINT_TYPES: string[] = ['wireguard', 'openvpn-client', 'sstp-client', 'awg'];
 const GROUP_TYPES: string[] = ['selector', 'urltest', 'balancer', 'fallback', 'bridge', 'dns', 'block', 'direct'];
 
 // Compare every setting except the top-level display label. Nested labels,
@@ -48,6 +48,10 @@ function insecure(node: JsonNode): boolean {
   if (type === 'socks') {
     return true;
   }
+  if (type === 'ssh') {
+    const keys = child(node, 'host_key');
+    return Array.isArray(keys) ? !keys.length : !keys;
+  }
   if (type === 'shadowsocks' || type === 'shadowsocksr') {
     return ['', 'none', 'plain', 'dummy', 'table', 'rc4'].includes(String(node.method ?? node.cipher ?? '').toLowerCase());
   }
@@ -57,7 +61,7 @@ function insecure(node: JsonNode): boolean {
   if (type === 'vless' && node.encryption && String(node.encryption).toLowerCase() !== 'none') {
     return false;
   }
-  if (!['http','vmess','vless','trojan','anytls','naive','hysteria','hysteria2','tuic','trusttunnel'].includes(type)) {
+  if (!['http','vmess','vless','trojan','anytls','naive','hysteria','hysteria2','tuic','trusttunnel','shadowtls','juicity'].includes(type)) {
     return false;
   }
   const tls = node.tls;
@@ -282,7 +286,7 @@ export class ProfileDocument {
             continue;
           }
           const protocol = canonicalProtocol(n.type);
-          if (!PROTOCOLS.includes(protocol) && !ENDPOINT_TYPES.includes(protocol)) {
+          if (!PROTOCOLS.includes(protocol) && !STRUCTURED.includes(protocol) && !ENDPOINT_TYPES.includes(protocol)) {
             this.unreadable.push(i);
           } else {
             const key = signature(n, this.clash ? 'name' : 'tag');
@@ -336,7 +340,13 @@ export class ProfileDocument {
         }
         try {
           const type = canonicalProtocol(line.split(':')[0]);
-          if (!PROTOCOLS.includes(type)) {
+        if (['ssh', 'mieru', 'mierus', 'juicity'].includes(type)) {
+          // The core validates these URIs. Keep raw editing lossless for
+          // provider-specific fields, including repeated port bindings.
+          if (type === 'ssh' && !/[?&]hk=[^&#]+/.test(line)) {
+            this.unsafe.push(i);
+          }
+        } else if (!PROTOCOLS.includes(type)) {
             this.unreadable.push(i);
           } else {
             const values = new ProtocolLink(type, line).values;

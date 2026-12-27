@@ -10,7 +10,7 @@ function load(name, kits = {}) {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText;
   const target = {};
-  new Function('exports', 'require', 'canIUse', js)(target, id => kits[id], () => true);
+  new Function('exports', 'require', 'canIUse', 'setTimeout', js)(target, id => kits[id], () => true, kits.timer);
   return target;
 }
 const kits = {
@@ -156,19 +156,24 @@ assert.equal(JSON.parse(cleanPin.replace(2,JSON.stringify(a))).outbounds[2].tag,
 assert.equal(new ProfileDocument(lines.append(lines)).rows.length,6);
 console.log('PASS import, dependency-aware cleanup, endpoint and node-only export, collision-free append');
 
-const { PROTOCOLS, SCHEMA } = kits['./ProtocolSchema'];
+const { PROTOCOLS, SCHEMA, STRUCTURED } = kits['./ProtocolSchema'];
 const samples = [];
 assert.equal(PROTOCOLS.length, 11);
 const credentials = {
   tag: '新节点', name: '新节点', server: 'test.invalid', uuid: '11111111-2222-4333-8444-555555555555',
   password: 'test:+/=', psk: 'test-only', username: 'local', auth_str: 'auth', 'q.auth': 'auth'
 };
+const {publicKey} = require('node:crypto').generateKeyPairSync('ed25519');
+const wire = Buffer.concat([Buffer.from('0000000b','hex'), Buffer.from('ssh-ed25519'), Buffer.from('00000020','hex'),
+  Buffer.from(publicKey.export({format:'jwk'}).x,'base64url')]);
+credentials.host_key = 'ssh-ed25519 ' + wire.toString('base64');
 function create(protocol, format) {
   const form = new ProtocolDraft(format);
   form.select(protocol);
   assert.equal(form.protocol, protocol);
   assert.equal(form.available, true);
   for (const [k, v] of Object.entries(credentials)) form.set(k, v);
+  if (protocol === 'openvpn-client') form.set('tls', JSON.stringify({peer_fingerprint:'cd'.repeat(32)}));
   if (protocol === 'hysteria') {
     form.set('auth-str', 'auth');
     for (const key of ['up_mbps', 'down_mbps', 'up', 'down', 'q.upmbps', 'q.downmbps']) {
@@ -180,20 +185,25 @@ function create(protocol, format) {
 for (const format of ['json', 'link', 'clash']) {
   const choices = new ProtocolDraft(format).protocols();
   assert.deepEqual(choices, PROTOCOLS.filter(name => format !== 'clash' || name !== 'snell')
-    .concat(format === 'json' ? ['wireguard', 'openvpn-client', 'sstp-client'] : []));
+    .concat(format === 'json' ? ['wireguard', 'openvpn-client', 'sstp-client', 'awg', ...STRUCTURED] : []));
   for (const protocol of choices) {
     const entry = create(protocol, format);
-    if (protocol === 'wireguard') {
-      entry.set('private_key', 'fake');
+    if (protocol === 'wireguard' || protocol === 'awg') {
+      const key = Buffer.alloc(32, 120).toString('base64');
+      entry.set('private_key', key);
       entry.set('address', '10.0.0.1/32');
-      entry.set('peers', '[{"address":"peer.invalid"}]');
+      entry.set('peers', JSON.stringify([{address:'peer.invalid', port:5432, public_key:key, allowed_ips:['0.0.0.0/0']}]));
+      if (protocol === 'awg') entry.set('awg', '{"jc":2,"jmin":10,"jmax":40}');
       const parsed = JSON.parse(entry.render());
+      if (protocol === 'awg') assert.equal(parsed.awg.jc, 2);
       assert.deepEqual(parsed.address, ['10.0.0.1/32']);
       assert.equal(parsed.peers[0].address, 'peer.invalid');
+      samples.push({ protocol, format, content: JSON.stringify({endpoints:[parsed]}) });
       continue;
     }
     const result = entry.render();
-    const profile = format === 'json' ? '{"outbounds":[' + result + ']}' :
+    const profile = protocol.endsWith('-client') ? '{"endpoints":[' + result + ']}' :
+      format === 'json' ? '{"outbounds":[' + result + ']}' :
       format === 'clash' ? '{"proxies":[' + result + ']}' : result;
     samples.push({ protocol, format, content: profile });
     const model = new ProfileDocument(profile);
@@ -215,7 +225,10 @@ for (const format of ['json', 'link', 'clash']) {
     assert.ok(updated.items('基本').some(f => f.key === 'server'));
   }
 }
-console.log('PASS create, edit and reopen 14 JSON, 11 link and 10 Clash JSON protocols');
+console.log('PASS create, edit and reopen 20 JSON, 11 link and 10 Clash JSON protocols');
+const unpinned = create('ssh','json');
+unpinned.set('host_key','');
+assert.throws(() => unpinned.render(), /主机公钥/);
 
 const originalOutbound = {
   type: 'vless', tag: '初始', server: 'test.invalid', server_port: 443, uuid: credentials.uuid,
@@ -354,7 +367,8 @@ console.log('PASS escaped IPv6 links, repeated query parameters, Base64 wrappers
 
 if (process.argv.includes('--core')) {
   const core = path.join(__dirname, '../upstream/hiddify-core-v6.2.1');
-  const tags = fs.readFileSync(path.join(core, 'Makefile'), 'utf8').match(/^CORE_TAGS=([\w,]+)/m)[1];
+  const tags = fs.readFileSync(path.join(core, 'Makefile'), 'utf8').match(/^CORE_TAGS=([\w,]+)/m)[1] +
+    ',with_openvpn,with_sstp,with_masque';
   const local = path.join(process.env.LOCALAPPDATA || '', 'HarmonyOS/Hiddify/go');
   const env = { ...process.env, GOENV: 'off', GOWORK: 'off', GOTOOLCHAIN: 'local',
     GOFLAGS: '', CGO_ENABLED: '0', GOPROXY: 'off' };
@@ -414,6 +428,31 @@ async function testingActions() {
     discard(done) { this.confirm = done; }, async onSave(...args) { saved.push(args); return true; }
   });
   form.setContent(original);
+  {
+    const blank = '{"outbounds":[]}';
+    const fresh = Object.assign(new ui.Actions(), {
+      label:'', profile:{name:'', intervalHours:-1}, original:blank, creating:true, history:[],
+      hintKeys:[], originalRules:JSON.stringify(emptyFilter()), rules:emptyFilter(),
+      move:form.move, hint:form.hint, discard:form.discard, onSave:form.onSave
+    });
+    fresh.setContent(blank, false);
+    for (const protocol of ['http', 'ssh', 'juicity']) {
+      fresh.editNode();
+      assert.equal(fresh.nodeForm.available,true);
+      fresh.nodeForm = create(protocol,'json');
+      fresh.nodeForm.set('tag', protocol);
+      fresh.applyDraft();
+    }
+    assert.equal(saved.length,0);
+    assert.equal(fresh.nodeRows.length, 3);
+    fresh.undo();
+    assert.equal(fresh.nodeRows.length, 2);
+    await fresh.save();
+    assert.equal(saved[0][0],'http');
+    assert.equal(JSON.parse(saved[0][1]).outbounds.length,2);
+    saved.length = 0;
+    console.log('PASS add several protocols and undo before the first local profile save');
+  }
   // An ArkUI builder can retain its first primitive arguments across taps.
   // The checkbox and row must both read the current component state.
   const problem = detail.slice(detail.indexOf('  problem('), detail.indexOf('  cleanPage('));
@@ -545,9 +584,12 @@ async function testingActions() {
 
 async function testingShare() {
   let shared, clipboard, pickerName, written = [], closed = 0, fail = false, cancel = false;
+  const cleanups = [], removed = [];
+  const uuid = 'a'.repeat(36);
   const output = load('ProfileOutput', {
-    '@kit.ArkTS': { util: { TextEncoder: { create: () => ({ encodeInto: text => Buffer.from(text) }) } } },
-    '@kit.ArkData': { uniformTypeDescriptor: { UniformDataType: { HYPERLINK: 'link', PLAIN_TEXT: 'text' } } },
+    timer: (fn,ms) => cleanups.push({fn,ms}),
+    '@kit.ArkTS': { util: { generateRandomUUID:()=>uuid, TextEncoder: { create: () => ({ encodeInto: text => Buffer.from(text) }) } } },
+    '@kit.ArkData': { uniformTypeDescriptor: { UniformDataType: { FILE:'file', HYPERLINK: 'link', PLAIN_TEXT: 'text' } } },
     '@kit.BasicServicesKit': { pasteboard: {
       MIMETYPE_TEXT_PLAIN: 'plain', ShareOption: { LOCALDEVICE: 1 },
       createData(type, text) {
@@ -567,12 +609,20 @@ async function testingShare() {
       }
     } },
     '@kit.CoreFileKit': {
+      fileUri: {getUriFromPath:path=>'file://'+path},
       picker: { DocumentViewPicker: class {
         async save(options) { pickerName = options.newFileNames[0]; return cancel ? [] : ['chosen']; }
       } },
       fileIo: {
-        OpenMode: { WRITE_ONLY: 1, TRUNC: 2 },
-        async open(uri, mode) { assert.equal(uri, 'chosen'); assert.equal(mode, 3); return { fd: 4 }; },
+        OpenMode: { WRITE_ONLY: 1, TRUNC: 2, CREATE:4 },
+        async open(uri, mode) {
+          if (mode === 7) assert.match(uri,/^\/private\/hdy-outgoing\/\d{13}-a{36}\/Hiddify\.(json|html)$/);
+          else {assert.equal(uri,'chosen'); assert.equal(mode,3);}
+          return {fd:4};
+        },
+        async mkdir(dir){ assert.match(dir,/^\/private\/hdy-outgoing\//); },
+        async rmdir(dir){ removed.push(dir); },
+        async listFile(){ return ['1234567890123-' + uuid,'../secret', 'tmp']; },
         async write(fd, bytes) {
           if (fail) return 0;
           const part = Buffer.from(bytes).subarray(0, 5);
@@ -609,5 +659,26 @@ async function testingShare() {
   await assert.rejects(output.exportProfileFile({}, uri), /文件/);
   assert.equal(closed, 2);
   console.log('PASS UTF-8 partial writes, cancellation, errors and handle cleanup');
+  assert.equal(output.profileShareLink('https://sub.invalid/p?a=1#Old', '中文 / #'),
+    'https://sub.invalid/p?a=1#' + encodeURIComponent('中文 / #'));
+  const sample = '{"x" : 9007199254740993, "name":"A   B", "line":"a\\nb"}';
+  assert.equal(output.compactQrText(sample), '{"x":9007199254740993,"name":"A   B","line":"a\\nb"}');
+  assert.equal(output.compactQrText('[Interface]\nPrivateKey = fixture'), '[Interface]\nPrivateKey = fixture');
+  const ctx = {cacheDir:'/private'};
+  await assert.rejects(output.shareTextFile(ctx,json,'../outside.txt'), /文件名/);
+  await assert.rejects(output.shareTextFile(ctx,json,'Hiddify.json'), /分享文件/);
+  assert.equal(removed.length,1);
+  fail = false;
+  await output.shareTextFile(ctx,'<p>test</p>','Hiddify.html');
+  assert.equal(shared.utd,'file');
+  assert.equal(shared.content,undefined);
+  assert.match(shared.uri,/^file:\/\/\/private\/hdy-outgoing\/\d{13}-a{36}\/Hiddify.html$/);
+  assert.equal(cleanups.length,1);
+  assert.equal(cleanups[0].ms,300000);
+  cleanups[0].fn();
+  await output.clearExpiredShares(ctx);
+  assert.equal(removed.length,3);
+  assert.ok(removed.every(path => path.startsWith('/private/hdy-outgoing/') && !path.includes('..')));
+  console.log('PASS titled links, lossless compact QR, private file handoff and stale cache cleanup');
 }
 testingActions().then(testingShare).catch(error => { console.error(error); process.exitCode = 1; });

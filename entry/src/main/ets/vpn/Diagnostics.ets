@@ -17,6 +17,8 @@ interface Query {
   id?: string;
   sites?: string[];
   hidden?: boolean;
+  secondary?: boolean;
+  revision?: string;
   target?: string;
   network?: string;
   process?: string;
@@ -24,6 +26,8 @@ interface Query {
 }
 
 interface Flow {
+  inbound: string;
+  inboundType: string;
   id: string;
   source: string;
   destination: string;
@@ -59,7 +63,7 @@ const FLOW_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 // Only accept bounded diagnostic queries. Do not pass an arbitrary core
 // command, profile body, file path or caller-supplied privacy flag over IPC.
-function decode(raw: string, count: number, hidden: boolean): Query | undefined {
+function decode(raw: string, count: number, hidden: boolean, chainCount: number, chainRevision: string): Query | undefined {
   if (!raw || raw.length > 2048) {
     return undefined;
   }
@@ -71,6 +75,10 @@ function decode(raw: string, count: number, hidden: boolean): Query | undefined 
   }
   if (!input) {
     return undefined;
+  }
+  if (input.op === 'ownerProbe') {
+    // This opcode accepts no host, address, port, UID or socket tuple.
+    return Object.keys(input).length === 1 ? { op: input.op } : undefined;
   }
   if (DIRECT_OPS.includes(input.op)) {
     return { op: input.op };
@@ -97,11 +105,19 @@ function decode(raw: string, count: number, hidden: boolean): Query | undefined 
       return { op: input.op, id: input.id.toLowerCase() };
     }
   } else if (OPERATIONS.includes(input.op)) {
+    const secondary = input.secondary === true;
+    if (secondary && (chainCount < 1 || !chainRevision || input.revision !== chainRevision)) {
+      return undefined;
+    }
     const i = input.index ?? -1;
     const sites = input.sites ?? [];
-    if (Number.isInteger(i) && i >= -1 && i < count && Array.isArray(sites) && sites.length <= SITE_IDS.length &&
+    if (Number.isInteger(i) && i >= -1 && i < (secondary ? chainCount : count) && Array.isArray(sites) && sites.length <= SITE_IDS.length &&
       sites.every((site: string): boolean => SITE_IDS.includes(site))) {
-      return { op: input.op, index: i, sites: sites, hidden: hidden };
+      const query: Query = { op: input.op, index: i, sites: sites, hidden: hidden };
+      if (secondary) {
+        query.secondary = true;
+      }
+      return query;
     }
   }
   return undefined;
@@ -145,16 +161,84 @@ async function owner(row: Flow): Promise<string> {
   }
 }
 
+interface OriginSample {
+  checked: number;
+  named: number;
+  uidOnly: number;
+  denied: number;
+}
+
+function sourceCoverage(items: Flow[]): OriginSample[] {
+  const groups: OriginSample[] = [];
+  for (let i = 0; i < 4; i++) {
+    groups.push({ checked: 0, named: 0, uidOnly: 0, denied: 0 });
+  }
+  // Existing TUN flows only. This never sends traffic or delays routing.
+  // Limit synchronous work to 3 samples per family and transport.
+  for (const row of items) {
+    if (!row || row.inbound !== 'vpn' || row.inboundType !== 'tun' ||
+      (row.network !== 'tcp' && row.network !== 'udp') || !FLOW_ID.test(row.id)) {
+      continue;
+    }
+    const local = endpoint(row.source);
+    const remote = endpoint(row.original || row.destination);
+    if (!local || !remote || local.family !== remote.family ||
+      (local.address !== '172.19.0.1' && local.address !== 'fdfe:dcba:9876::1')) {
+      continue;
+    }
+    const tcp = row.network === 'tcp';
+    const group = groups[(local.family === 1 ? 0 : 2) + (tcp ? 0 : 1)];
+    if (group.checked >= 3) {
+      continue;
+    }
+    group.checked++;
+    try {
+      const protocol = tcp ? connection.ProtocolType.PROTO_TYPE_TCP : connection.ProtocolType.PROTO_TYPE_UDP;
+      const uid = connection.getConnectOwnerUidSync(protocol, local, remote);
+      if (Number.isSafeInteger(uid) && uid >= 0 && uid <= 2147483647) {
+        group.uidOnly++;
+        try {
+          if (bundleManager.getBundleNameByUidSync(uid)) {
+            group.named++;
+            group.uidOnly--;
+          }
+        } catch {
+          // A UID match alone is insufficient to match an application rule.
+        }
+      }
+    } catch {
+      group.denied++;
+    }
+  }
+  return groups;
+}
+
 // Confined to this VPN session. Never write endpoints, queries or UID bindings
 // to device storage. A recycled port is not a cache key.
 export class Diagnostics {
   private owners: Map<string, string> = new Map<string, string>();
   private revision: number = 0;
+  private lastOwnerProbe: number = 0;
 
-  async execute(raw: string, count: number, hidden: boolean): Promise<string> {
-    const request = decode(raw, count, hidden);
+  async execute(raw: string, count: number, hidden: boolean, chainCount: number = 0,
+    chainRevision: string = ''): Promise<string> {
+    const request = decode(raw, count, hidden, chainCount, chainRevision);
     if (!request) {
       return REJECT;
+    }
+    if (request.op === 'ownerProbe') {
+      const now = Date.now();
+      if (this.lastOwnerProbe && now >= this.lastOwnerProbe && now - this.lastOwnerProbe < 3000) {
+        return '{"code":23}';
+      }
+      this.lastOwnerProbe = now;
+      const task: Promise<string> = core.command('{"op":"connections","offset":0,"limit":60}');
+      const reply = JSON.parse(await task) as Response;
+      const items = reply.connections?.items;
+      if (reply.code !== 0 || !items || !Array.isArray(items) || items.length > 60) {
+        return REJECT;
+      }
+      return JSON.stringify({ code: 0, samples: sourceCoverage(items) });
     }
     if (request.op === 'connections' && !request.owners) {
       this.owners.clear();

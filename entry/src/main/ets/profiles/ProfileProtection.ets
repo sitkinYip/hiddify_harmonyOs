@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import core from 'libhiddify.so';
 import { loadIdentity } from '../settings/SettingsStore';
+import { ProfileAccess, ProfileAccessError, profileChallenge } from './ProfileReport';
 
 export interface ShareSpec {
   mode?: string;
@@ -32,9 +33,6 @@ interface ShareResponse {
   share?: SharedText;
 }
 
-export const NEED_PASSWORD = '请使用服务商提供的解锁密码';
-export const WRONG_PASSWORD = '解锁失败，请检查密码和应用密钥是否匹配';
-
 export async function protectCommand(op: string, content: string, options?: ShareSpec): Promise<SharedText> {
   let reply: ShareResponse;
   try {
@@ -58,8 +56,8 @@ export async function protectCommand(op: string, content: string, options?: Shar
     case 'large': throw new Error('配置超过 8 MB');
     case 'foreign': throw new Error('当前应用无法打开此配置，请让服务商使用本机公钥重新签发');
     case 'invalid': throw new Error('无法处理此格式，请检查配置和编码方式');
-    case 'wrong': throw new Error(WRONG_PASSWORD);
-    case 'password': throw new Error(NEED_PASSWORD);
+    case 'wrong': throw new ProfileAccessError(ProfileAccess.WrongPassword);
+    case 'password': throw new ProfileAccessError(ProfileAccess.Password);
     case 'plain': return item;
     case 'full':
     case 'fields':
@@ -87,13 +85,13 @@ export async function receiveShare(context: common.Context, input: string, passw
   try {
     return await protectCommand('profileDecode', value, { password: password });
   } catch (reason) {
-    const message = (reason as Error).message;
-    if (message !== NEED_PASSWORD && message !== WRONG_PASSWORD) {
-      throw new Error(message);
+    const error = reason as Error;
+    if (profileChallenge(error) !== 'unlock') {
+      throw error;
     }
     const identity = await loadIdentity(context);
     if (!identity.enabled || !identity.seed) {
-      throw new Error(message);
+      throw error;
     }
     return protectCommand('profileDecode', value, { password: password, hwid: identity.seed });
   }

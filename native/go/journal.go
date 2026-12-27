@@ -418,7 +418,15 @@ func journalCommand(q request) status {
 		prefs.Capacity, prefs.Level, prefs.Source, prefs.Collect = next.Capacity, next.Level, next.Source, next.Collect
 		switch q.Query {
 		case "trace":
-			prefs.Until = now.Add(logTrace).UnixMilli()
+			duration := logTrace
+			switch q.Limit {
+			case 0, 10:
+			case 1, 5:
+				duration = time.Duration(q.Limit) * time.Minute
+			default:
+				return reply.withCode(badRequest)
+			}
+			prefs.Until = now.Add(duration).UnixMilli()
 		case "stop":
 			prefs.Until = 0
 		case "":

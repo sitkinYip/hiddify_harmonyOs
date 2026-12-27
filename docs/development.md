@@ -37,6 +37,28 @@ npm.cmd install --global --prefix "$env:LOCALAPPDATA\HarmonyOS\DevEcoCLI" '@deve
 
 在 DevEco Studio 的 Signing Configs 中配置目标设备的调试签名。调试包名为 `com.sitkinyip.hiddify`。脚本只在根目录缺少 `build-profile.json5` 时创建该文件。需要共享产品配置时，请同步修改[无签名模板](../build-profile.template.json5)，将证书、签名参数和生成的库留在本机。
 
+## 发行渠道
+
+正常运行 `devecocli build` 或安装脚本即可。[分发逻辑](../entry/src/main/ets/settings/Distribution.ets)读取包内构建标记和[本应用签名的分发类型](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-bundlemanager-applicationinfo/)。调试和发布编译模式与发行渠道独立。
+
+| 渠道 | 自动识别条件 | 更新和反馈 |
+| --- | --- | --- |
+| 社区版 | `none` 或 `developer_id`，且证书为 `debug` 或 `release` | GitHub Releases 与本仓库 Issues。自动检查默认关闭，反馈需用户手动提交。 |
+| AppTest | `internaltesting` 或旧的 `crowdtesting` | 提示用户在 AppTest 查看测试版更新、提交反馈。公开测试页和专用反馈链接可另行配置。 |
+| 应用市场 | `app_gallery` | 用户主动检查时通过 [AppGallery Kit](https://developer.huawei.com/consumer/cn/doc/harmonyOS-faqs/appgallery-kit-faq-0006/) 检查版本，确认存在更新后调用系统升级弹窗。尚无反馈地址，仅提供本地报告和用户主动导出。 |
+| 未配置 | 其他类型或无法读取分发信息 | 保留本地报告，无更新和反馈站点。 |
+
+需要在获得渠道签名之前调试时，在启用 DevEco 环境的 PowerShell 中单次指定渠道。命令只构建 HAP，沿用本机已有签名。邀请测试包应显式指定 `apptest`，因为它可能与正式版使用相同发布证书。测试标记和内测证书优先，之后识别应用市场。参数省略时回到 `auto`。
+
+```powershell
+hvigorw.bat --mode module -p product=default -p module=entry@default -p buildMode=debug -p hdyDistribution=apptest assembleHap
+hvigorw.bat --mode module -p product=default -p module=entry@default -p buildMode=debug -p hdyDistribution=appgallery assembleHap
+```
+
+各渠道在 `Distribution.ets` 分别维护 `privacy`、`terms`、`feedback` 和可选的 `testPage`。只配置实际发布的公开地址，不把邀请凭据写进包里。缺少政策链接时，欢迎页和关于页均隐藏对应入口。华为渠道不沿用社区版的自动检查、版本缓存或 Issues 入口。源码与开源代码许可仍可主动查看。
+
+尚未创建本项目的 AppTest 测试任务或验证应用市场线上升级。正式分发前，需在对应签名和真实任务下核对渠道、升级弹窗、反馈去向以及鸿蒙版自己的隐私和服务文件。
+
 ## 安装选项
 
 首次构建和签名完成后，可以用 [Install.cmd](../Install.cmd) 构建并覆盖安装调试包。脚本默认会从目标手机同步应用名称和包名，启动应用后检查导入结果。它不会主动连接 VPN。只连接一台设备时也可以双击脚本。

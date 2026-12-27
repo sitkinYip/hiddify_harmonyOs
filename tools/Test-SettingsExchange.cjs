@@ -55,6 +55,18 @@ assert.equal(JSON.stringify(custom), snapshot);
 assert.doesNotMatch(exportPreferences({ ...custom, dns: 'https://private.example/abc',
   directDns: 'udp://192.0.2.2' }, true), /private|192\.0\.2/);
 console.log('PASS anonymous and full settings, no profile references or grants, custom DNS redaction');
+const sourceRule = {id:'rule1',enabled:true,name:'example',outbound:'block',network:'all',
+  domains:[],domainSuffixes:[],domainKeywords:[],ipCidrs:[],ports:[],packageNames:['org.example.local']};
+for (const anonymous of [true,false]) {
+  assert.doesNotMatch(exportPreferences({...defaultSettings(),rules:[sourceRule]},anonymous), /org\.example\.local|packageNames/);
+}
+const withRules = JSON.stringify({mtu:1380, 'route-rule':[sourceRule], rules:[sourceRule],packageNames:sourceRule.packageNames});
+assert.deepEqual(read(withRules).value.rules,[]);
+const disabled = {...sourceRule,enabled:false};
+const preserved = read(withRules,{...defaultSettings(),rules:[disabled]}).value.rules[0];
+assert.equal(preserved.enabled,false);
+assert.deepEqual(preserved.packageNames,disabled.packageNames);
+console.log('PASS settings migration cannot export, insert or enable a source application grant');
 // Android v6.2.1 ConfigOptions.singboxConfigOptions, serialized by SingboxConfigOption.toJson().
 // Keep this fixture independent of the HarmonyOS exporter. In particular, the default
 // region uses a bare DNS IP, the interval is in seconds and unused WARP blocks are null.
@@ -177,4 +189,95 @@ for (const text of ['{}', 'null', '[]', '0', 'invalid', ' '.repeat(1048577), '{"
   '{"harmony":{"quick-items":[1]}}', '{"mtu":null}', '{"mtu":"1400"}', '{"mixed-port":70000}',
   '{"enable-tun":"false"}', '{"tls-tricks":42}', '{"region":"XX"}', '{"mtu":{}}',
   '{"__proto__":{"mtu":1200}}', '{"remote-dns-address":"file:///x"}']) assert.throws(() => read(text));
+const tunnel = load('./TunnelOptions');
+const routesConfig = { ...defaultSettings(), certificateStore: 'mozilla',
+  tunExcludeRanges: ['192.0.2.111/24','2001:db8:1::1/48','198.51.100.1','!100.64.0.0/10'] };
+const routes = tunnel.excludedRoutes(routesConfig);
+assert.deepEqual(routes.map(r => [r.destination.address.address,r.destination.prefixLength,r.isExcludedRoute]),
+  [['192.0.2.0',24,true],['198.51.100.1',32,true],['2001:db8:1:0:0:0:0:0',48,true]]);
+assert.equal(routes[2].gateway.address, '');
+const reordered = { ...routesConfig, tunExcludeRanges: routesConfig.tunExcludeRanges.slice().reverse() };
+assert.deepEqual(tunnel.excludedRoutes(reordered), routes);
+assert.equal(tunnel.tunnelRouteKey(reordered), tunnel.tunnelRouteKey(routesConfig));
+assert.deepEqual(tunnel.excludedRoutes({ ...routesConfig, killSwitch: true }), []);
+assert.deepEqual(tunnel.excludedRoutes({ ...routesConfig, serviceMode: 'proxy' }), []);
+assert.equal(tunnel.tunnelRouteKey(defaultSettings()), tunnel.tunnelRouteKey({ ...routesConfig, killSwitch: true }));
+assert.notEqual(tunnel.tunnelRouteKey(defaultSettings()), tunnel.tunnelRouteKey(routesConfig));
+assert.doesNotMatch(exportPreferences(routesConfig, true), /192\.0\.2|100\.64|2001:db8/);
+const migratedRoutes = read(exportPreferences(routesConfig, false));
+assert.deepEqual(migratedRoutes.value.tunExcludeRanges, routesConfig.tunExcludeRanges);
+assert.equal(migratedRoutes.value.certificateStore, 'mozilla');
+assert.equal(defaultSettings().tunImplementation, 'gvisor');
+for (const name of ['sing15', 'mixed', 'system', 'gvisor']) {
+  const stack = read(JSON.stringify({ 'tun-implementation': name }));
+  assert.equal(stack.value.tunImplementation, name);
+  assert.equal(JSON.parse(exportPreferences(stack.value, false))['tun-implementation'], name);
+  if (name !== 'gvisor') assert.match(stack.warning, /实验阶段/);
+  assert.equal(tunnel.experimentalStack(defaultSettings(), stack.value), name === 'gvisor' ? '' : name);
+  assert.equal(tunnel.experimentalStack(stack.value, stack.value), '');
+  assert.equal(tunnel.experimentalStack(stack.value, defaultSettings()), '');
+  assert.equal(tunnel.experimentalStack({tunImplementation:'mixed'}, stack.value),
+    name === 'mixed' || name === 'gvisor' ? '' : name);
+}
+assert.match(migratedRoutes.warning, /3 个网段将绕过/);
+for (const range of ['0.0.0.0/0','::/0','2001::1/129','192.0.2.1/-1','!!192.0.2.1','!192.0.2.1',1]) {
+  assert.throws(() => read(JSON.stringify({'route-exclude-address':[range]})));
+}
+const skipped = read(JSON.stringify({ 'strict-route': true, 'clash-api-port':9090, 'unowned-tun':'block',
+  'network-bonding': true, 'certificate-store':'unknown', 'tun-implementation':'unsupported',
+  'direct-port': 9090, 'enable-direct-port': true, 'enable-redirect-port': true,
+  'tls-tricks':{'spoof-sni':'private.example'}, mtu: 1480, 'sensitive-key': 1 }));
+for (const label of ['严格路由','控制端口','未归属流量','多网并用','证书库','网络栈','TLS 伪装']) {
+  assert.ok(skipped.warning.includes(label));
+}
+assert.equal(skipped.warning.match(/直连端口/g).length, 1);
+assert.match(skipped.warning, /重定向端口/);
+assert.doesNotMatch(skipped.warning, /private|sensitive|9090/);
+assert.equal(skipped.value.certificateStore, defaultSettings().certificateStore);
+assert.equal(skipped.value.mtu,1480);
+assert.throws(() => read('{"network-bonding":true}'), /多网并用/);
 console.log('PASS Android nested options, untrusted imports, validation, traffic warnings, protection and listener guards');
+
+// Run the production save and import actions with deterministic dialog responses.
+function action(owner, start, end, env) {
+  const file = fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/settings',owner+'.ets'),'utf8');
+  const code = file.slice(file.indexOf(start),file.indexOf(end,file.indexOf(start)));
+  const js = ts.transpileModule('class Action {' + code + '}',
+    {compilerOptions:{target:ts.ScriptTarget.ES2021}}).outputText;
+  return new (new Function(...Object.keys(env),js+'\nreturn Action;')(...Object.values(env)))();
+}
+async function approvalTests() {
+  const env = {...load('./SettingsStore'),...tunnel, previewPreferences,
+    core:{readPaste:async()=>['{"tun-implementation":"system"}']}};
+  let prompt;
+  const saves = [];
+  const page = Object.assign(action('SettingsEditors','  private commit()','  @Builder',env),{
+    config:defaultSettings(),inbound:true,mtu:'1500',stackName:'mixed',ranges:[],rangeText:'',
+    selfBundle:'org.example.self',text:s=>s,onCommit:next=>saves.push(next.tunImplementation),
+    getUIContext:()=>({showAlertDialog:dialog=>{prompt=dialog;}})});
+  page.commit();
+  assert.match(prompt.message,/mixed/);
+  prompt.primaryButton.action();
+  assert.deepEqual(saves,[]);
+  page.commit();
+  page.stackName='system';
+  prompt.secondaryButton.action();
+  assert.deepEqual(saves,[]);
+  page.commit();
+  prompt.secondaryButton.action();
+  assert.deepEqual(saves,['system']);
+  const incoming = Object.assign(action('SettingsTransfer','  private async read(','  private async write(',env),{
+    config:defaultSettings(),selfBundle:'org.example.self',onDone:()=>{},
+    getUIContext:()=>({getPromptAction:()=>({showToast:()=>{}})}),
+    onSave:async next=>{saves.push(next.tunImplementation);return true;}});
+  for (const answers of [[false],[true,false],[true,true]]) {
+    const allow = answers.length===2 && answers[1];
+    incoming.confirm=async()=>answers.shift();
+    await incoming.read(false);
+    assert.deepEqual(answers,[]);
+    assert.equal(saves.length,allow?2:1);
+    assert.equal(incoming.config.tunImplementation,'gvisor');
+  }
+  console.log('PASS experimental stack entry, stale action, cancelled import and explicit second approval');
+}
+approvalTests().catch(error=>{console.error(error);process.exitCode=1;});

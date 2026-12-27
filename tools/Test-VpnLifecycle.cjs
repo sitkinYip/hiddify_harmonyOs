@@ -91,6 +91,10 @@ function simulation(options = {}) {
         rejectLeak(data);
         assert.equal(data.bundleName, app.applicationInfo.name);
         const channel = load('./VpnChannel');
+        if (api.losePhase && channel.Signal[data.code] === api.losePhase) {
+          api.losePhase = '';
+          return;
+        }
         if (event === channel.COMMAND) {
           api.signals.push(channel.Signal[data.code]);
           if (api.dropCommands) return;
@@ -190,7 +194,7 @@ function simulation(options = {}) {
       on: (_, fn) => { peerClosed = fn; },
       connect: async () => {
         if (options.noSocket) throw Error('unavailable');
-        onPeer({ close: async () => peerClosed() });
+        onPeer({ close: async () => peerClosed(), on(name, fn) { if (name === 'close') api.lostPeer = fn; } });
       },
       close: async () => {}
     })
@@ -362,6 +366,7 @@ function simulation(options = {}) {
   };
   function load(id) {
     if (id === './ProviderOptions') id = '../settings/ProviderOptions';
+    if (id === './SettingsStore') id = '../settings/SettingsStore';
     if (mocks[id]) return mocks[id];
     if (modules.has(id)) return modules.get(id);
     if (!source.has(id)) {
@@ -402,6 +407,11 @@ function simulation(options = {}) {
   };
   api.expect = state => assert.equal(states.at(-1), state, states.join(' > '));
   api.node = async (op, index = -1, detail = '') => JSON.parse(await api.ui.nodeCommand(op, index, detail));
+  api.staleSample = () => {
+    const channel = load('./VpnChannel');
+    deliver(channel.STATUS, { bundleName:app.applicationInfo.name, code:channel.Signal.Stats,
+      data:api.requested.session, parameters:{detail:JSON.stringify(counters)} });
+  };
   api.staleQuery = () => {
     const channel = load('./VpnChannel');
     channel.notify(app.applicationInfo.name, channel.COMMAND, crypto.randomUUID(), channel.Signal.Query);
@@ -421,7 +431,9 @@ async function check(name, options, test) {
   pendingTest = name;
   const app = simulation(options);
   await app.attach();
-  await app.ui.connect();
+  app.losePhase = options.losePhase;
+  if (options.card) app.background();
+  await app.ui.connect(!!options.card);
   await app.advance(0);
   await test(app);
   if (['Connected', 'Blocked'].includes(app.states.at(-1)) && app.destroyed < app.sockets) {
@@ -586,6 +598,111 @@ async function main() {
     app.expect('Failed');
   });
   await check('authorization denied', { deny: true }, app => app.expect('Failed'));
+  for (const losePhase of ['Awaiting', 'Activate', 'AutoReady', 'Ready']) {
+    await check('card recovers a dropped ' + losePhase + ' without duplicating the tunnel',
+      { card:true, auto:losePhase === 'AutoReady', losePhase }, async app => {
+        await app.advance(4000);
+        app.expect('Connected');
+        assert.equal(app.losePhase, '');
+        assert.equal(app.sockets, 1);
+        assert.equal(app.probes, 2);
+        assert.equal(app.stopped, 0);
+        assert.equal(app.samples.length, 0);
+      });
+  }
+  await check('card authenticates a rebuilt Want without a foreground transition',
+    { card:true, want:() => ({}), dropFirstActivation:true }, async app => {
+      await app.advance(1500);
+      app.expect('Connected');
+      assert.ok(app.activationLost);
+      assert.equal(app.sockets, 1);
+      app.dropStatus = true;
+      await app.advance(45000);
+      assert.equal(app.stopped, 0);
+      app.dropStatus = false;
+      app.foreground();
+      await app.advance(1000);
+      app.expect('Connected');
+      assert.equal(app.probes, 4);
+    });
+  await check('a closed owner socket requires a second signal before ending a headless tunnel',
+    {card:true}, async app => {
+      app.expect('Connected');
+      app.lostPeer();
+      await app.advance(6000);
+      app.expect('Connected');
+      assert.equal(app.stopped, 0);
+    });
+  await check('a headless tunnel cannot appear connected after both IPC channels disappear',
+    {card:true, settings:{notify:true}}, async app => {
+      app.expect('Connected');
+      app.dropStatus = true;
+      app.lostPeer();
+      await app.advance(250);
+      app.staleSample();
+      await app.advance(9500);
+      app.expect('Failed');
+      assert.equal(app.destroyed, 1);
+      assert.equal(app.noticeClosed, 1);
+      assert.match(app.detail, /扩展连接已中断/);
+      assert.match(app.ui.incidents.rows[0].message, /扩展连接已中断/);
+    });
+  await check('a late peer event never stops the new session', {card:true}, async app => {
+    const late = app.lostPeer;
+    await app.ui.disconnect();
+    await app.advance(0);
+    await app.ui.connect(true);
+    await app.advance(0);
+    app.dropStatus = true;
+    late();
+    await app.advance(10000);
+    app.expect('Connected');
+    app.dropStatus = false;
+    assert.equal(app.stopped, 1);
+  });
+  for (const missing of ['Reload', 'Reloading', 'Ready']) {
+    await check('reloading recovers a lost ' + missing + ' without reloading twice', {}, async app => {
+      app.losePhase = missing;
+      app.ui.reload();
+      await app.advance(39000);
+      app.expect('Connected');
+      assert.equal(app.losePhase, '');
+      assert.equal(app.reloads.length, 1);
+      assert.equal(app.probes, 4);
+      assert.equal(app.stopped, 0);
+    });
+  }
+  await check('a foreground replacement racing a rule reload waits for its own verified route',
+    { delayReload:true }, async app => {
+      app.updatedRules();
+      app.ui.reload(true);
+      await app.advance(0);
+      app.expect('Reloading');
+      app.resumeReload();
+      await app.advance(3500);
+      app.expect('Connected');
+      assert.equal(app.starts.length, 2);
+      assert.equal(app.probes, 4);
+      assert.equal(app.sockets, 1);
+    });
+  await check('a lost background protection command is retried without foregrounding the app',
+    {card:true, settings:{killSwitch:true, notify:true}, noReply:true, losePhase:'Fault'}, async app => {
+      await app.advance(12000);
+      app.expect('Blocked');
+      assert.equal(app.starts.length, 2);
+      assert.equal(app.destroyed, 0);
+    });
+  await check('card never spins forever on a lost protection channel',
+    {card:true, settings:{killSwitch:true}, noReply:true, losePhase:'Fault'}, async app => {
+      app.dropCommands = true;
+      await app.advance(20000);
+      app.expect('Unconfirmed');
+      assert.equal(app.destroyed, 0);
+      app.dropCommands = false;
+      app.foreground();
+      await app.advance(1000);
+      app.expect('Blocked');
+    });
   for (const key of ['both','session','owner']) {
     await check('first system authorization omitted ' + key + ' and requires live ownership confirmation',
       { want: ({parameters}) => key === 'both' ? {} : {parameters: key === 'owner' ?

@@ -1,10 +1,11 @@
 import { uiMaterial, promptAction } from '@kit.ArkUI';
 import { AUTO_NODE, bestNode, VpnProfile } from '../profiles/ProfileStore';
 import { NodeView } from '../profiles/NodeSession';
+import { pairRate } from './NodeRate';
 import { displaySize } from './HdyProfileCard';
 import { HdyNodeIcon } from './HdyNodeIcon';
 import { nodeLabel } from './NodeRegion';
-import { eligibleDelays, FlagInfo, flagFor } from '../profiles/NodeDiagnostics';
+import { eligibleDelays, FlagInfo, flagFor, warningLabel } from '../profiles/NodeDiagnostics';
 import { nodeMaterial, USE_FLAT_PANELS } from './Material';
 import { keepLabel, keepSettings, KeepTop, toggleKeep } from '../profiles/KeepTop';
 import { HdyKeepTop } from './HdyKeepTop';
@@ -12,6 +13,7 @@ import { HdySpeedTest } from './HdySpeedTest';
 import { compareSpeeds, isUnreadable, signalBars, SpeedPlan } from '../profiles/SpeedPlan';
 
 export class NodesController {
+  openSpeed: number = -2;
   back: () => boolean = (): boolean => false;
 }
 
@@ -50,20 +52,17 @@ function rank(value: number, ascending: boolean): number {
   return value > 0 ? (ascending ? value : -value) : (value === -1 ? 2e12 : 1e12);
 }
 
-function rate(value: number): string {
-  return value > 0 ? displaySize(value) + '/s' : value === -3 ? '排队中' :
-    value === -2 ? '测速中' : value === -1 ? '失败' : '—';
-}
-
 @Component
 export struct HdyNodes {
   @Prop @Watch('profileChanged') profile: VpnProfile;
   @Prop online: boolean = false;
   controller: NodesController = new NodesController();
+  onHistoryFailure: () => void = (): void => {};
   onKeep: (profile: VpnProfile, value: KeepTop) => Promise<boolean> = async (): Promise<boolean> => false;
   @Prop autoLabel: string;
   @Prop lowest: boolean;
   @Prop @Watch('refresh') protocols: string[];
+  @Prop warnings: string[] = [];
   @Prop @Watch('refresh') view: NodeView;
   @Prop switching: number;
   @Prop flags: FlagInfo[] = [];
@@ -97,6 +96,11 @@ export struct HdyNodes {
     this.alive = true;
     this.loadHistory();
     this.refresh();
+    const requested = this.controller.openSpeed;
+    this.controller.openSpeed = -2;
+    if (requested >= 0 && requested < this.profile.nodes.length) {
+      this.speed(requested);
+    }
     this.controller.back = (): boolean => {
       if (this.testingIndex !== -2) {
         this.speed(-2);
@@ -158,7 +162,9 @@ export struct HdyNodes {
           this.used = [];
           this.filter(this.searchText);
         } catch {
-          this.getUIContext().getPromptAction().showToast({ message: '未能清除节点使用记录' });
+          if (this.alive && this.profile.id === target.id) {
+            this.onHistoryFailure();
+          }
         }
       } }
     });
@@ -335,6 +341,15 @@ export struct HdyNodes {
     return this.lowest ? bestNode(eligibleDelays(this.view.values.delays, this.view.sleeping, this.view.excluded)) : -1;
   }
 
+  private risk(index: number): string {
+    if (index < 0) {
+      return '';
+    }
+    const warning = warningLabel(this.warnings[index] ?? '');
+    const upgrade = this.view.upgrades?.includes(index) ? '服务器需升级' : '';
+    return warning && upgrade ? warning + ' · ' + upgrade : warning || upgrade;
+  }
+
   private subtitle(index: number): string {
     if (index === -1) {
       if (this.view.distributed) {
@@ -479,6 +494,11 @@ export struct HdyNodes {
             .maxLines(2)
             .fontColor($r('app.color.ui_text'))
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.risk(index)) {
+            Text(this.risk(index)).fontSize(12).fontColor($r('app.color.ui_error'))
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .id('hdy-warning-' + index)
+          }
           if (this.subtitle(index)) {
             Text(this.subtitle(index))
               .fontSize(12)
@@ -487,7 +507,7 @@ export struct HdyNodes {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           if (this.view.values.downloads[index] || this.view.values.uploads[index]) {
-            Text('↓ ' + rate(this.view.values.downloads[index]) + '   ↑ ' + rate(this.view.values.uploads[index]))
+            Text(pairRate(this.view.values.downloads[index], this.view.values.uploads[index]))
               .fontSize(12)
               .fontColor($r('app.color.ui_secondary'))
           }

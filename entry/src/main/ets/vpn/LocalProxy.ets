@@ -4,6 +4,7 @@ import { commonEventManager } from '@kit.BasicServicesKit';
 import core from 'libhiddify.so';
 import { ProfileStore, CHAIN_ERRORS } from '../profiles/ProfileStore';
 import { effectiveSettings, loadSettings, localProxyOpen } from '../settings/SettingsStore';
+import { NoticeStyle } from '../notifications/TransferTask';
 import { TunnelNotice } from '../notifications/TunnelNotice';
 import { NetworkWatch } from './NetworkWatch';
 import { SessionNodes } from './NodeCommands';
@@ -44,6 +45,10 @@ export class LocalProxy {
   private watching: boolean = false;
   private updates?: commonEventManager.CommonEventSubscriber;
   private notice: TunnelNotice = new TunnelNotice();
+
+  set noticeStyle(value: NoticeStyle) {
+    this.notice.style = value;
+  }
   private nodes?: SessionNodes;
   private closed: boolean = false;
   private invoked: boolean = false;

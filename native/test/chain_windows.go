@@ -39,7 +39,7 @@ func chainTests() error {
 			}
 		}
 	}
-	fmt.Fprintln(output, "Independent chain selectors: both directions, fastest, manual, rollback, dead hop, missing profile and alias cycle passed")
+	fmt.Fprintln(output, "Independent chain selectors: both directions, fastest, isolated transfers, manual, rollback, dead hop, missing profile and alias cycle passed")
 	fmt.Fprintln(output, "Two-hop HTTPS for both orders and subscription layouts, cycle exclusion and fail-closed routing passed")
 	return checkTLSSettings()
 }
@@ -200,6 +200,38 @@ func checkChainGroup(mode, target string) error {
 	}
 	if r := command(`{"op":"chainTest","index":1}`); r.Code != ok || !r.Testing || command(`{"op":"chainCancel"}`).Testing {
 		return errors.New("secondary scan could not be canceled")
+	}
+	if r := command(`{"op":"metadata","secondary":true,"index":2}`); r.Code != ok || r.Meta == nil || r.Meta.Protocol != "http" || r.Meta.Index != 2 || r.Meta.Port == 0 {
+		return fmt.Errorf("secondary metadata missing: %+v", r.Meta)
+	}
+	if r := command(`{"op":"metadata","secondary":true,"index":2,"hidden":true}`); r.Code != ok || r.Meta.Port != 0 || r.Meta.Server.IP != "" {
+		return errors.New("secondary metadata ignored privacy")
+	}
+	if mode == config.ChainStatusUnblocker {
+		if r := command(`{"op":"locate","secondary":true,"index":2}`); r.Code != chainLoop {
+			return errors.New("queried an entry as a public exit")
+		}
+	}
+	// The only allowed transfer destination is this test's TLS fixture. Both
+	// directions must stay on the selected group and leave the main group alone.
+	child := s.proxies.chain
+	child.mu.Lock()
+	child.transferURL = target
+	child.mu.Unlock()
+	if r := command(`{"op":"chainSpeed","speed":{"size":1,"direction":"both","mask":"10"}}`); r.Code == ok || r.Testing {
+		return errors.New("secondary accepted a plan with the wrong member count")
+	}
+	if r := command(`{"op":"chainSpeed","index":2,"speed":{"size":1,"direction":"both"}}`); !r.Testing || r.Code != ok {
+		return fmt.Errorf("secondary transfer failed to start, code %d", r.Code)
+	}
+	if r := wait(); r.Code != ok || r.Downloads[2] <= 0 || r.Uploads[2] <= 0 || r.Active != 2 || r.Downloads[1] != 0 {
+		return fmt.Errorf("secondary transfer results, code %d down=%v up=%v", r.Code, r.Downloads, r.Uploads)
+	}
+	if primary := command(`{"op":"status"}`); primary.Selected != 0 || primary.Downloads[0] != 0 || primary.Uploads[0] != 0 {
+		return errors.New("secondary transfer altered primary")
+	}
+	if r := command(`{"op":"chainClearSpeed"}`); r.Code != ok || r.Active != 2 || r.Delays[2] <= 0 || r.Downloads[2] != 0 || r.Uploads[2] != 0 {
+		return errors.New("secondary transfer reset changed routing or latency")
 	}
 	if chosen := command(`{"op":"chainSelect","index":1}`); chosen.Code != ok || chosen.Selected != 1 || command(`{"op":"status"}`).Selected != 0 {
 		return errors.New("secondary selection changed primary")

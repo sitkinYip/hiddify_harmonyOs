@@ -26,10 +26,13 @@ import (
 	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/certificate"
 	"github.com/sagernet/sing-box/dns"
+	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 )
 
@@ -66,22 +69,69 @@ func (*fixtureDNS) Exchange(_ context.Context, msg *mdns.Msg) (*mdns.Msg, error)
 
 type platform struct {
 	input, output int
+	owner         *ownerBinding
+	stackName     string
+	afterStart    func()
+	afterClose    func()
 	addresses     []netip.Addr
 	stats         *traffic
 }
 
 type wire struct {
 	ingress, client *channel.Endpoint
+	nat             chan []byte
 	stats           *traffic
 }
 
 var link *wire
 
+// The host has no VPN handle. Count the overlay's calls and leave the
+// listener on loopback. Outbound and proxy sockets must not call this.
+func (w *wire) BindVPNListener(fd int) {
+	if fd < 0 {
+		panic("invalid listener descriptor")
+	}
+	w.stats.natBind.Add(1)
+}
+
 func (p *platform) OpenInterface(opts *tun.Options, _ option.TunPlatformOptions) (tun.Tun, error) {
+	p.owner = currentOwner.Load()
 	for _, prefix := range append(opts.Inet4Address, opts.Inet6Address...) {
 		p.addresses = append(p.addresses, prefix.Addr())
 	}
-	link = &wire{channel.New(64, opts.MTU, ""), channel.New(64, opts.MTU, ""), p.stats}
+	link = &wire{ingress: channel.New(64, opts.MTU, ""), client: channel.New(64, opts.MTU, ""), stats: p.stats}
+	if p.stackName == "mixed" || p.stackName == "system" {
+		// The kernel-backed stacks start TCP listeners on the TUN addresses.
+		// Supply loopback addresses on this host without creating a real NIC.
+		opts.Inet4Address[0] = netip.MustParsePrefix("127.0.0.1/30")
+		opts.Inet6Address[0] = netip.MustParsePrefix("::1/126")
+		link.nat = make(chan []byte, 8)
+	}
+	if p.stackName == "sing15" {
+		w := link
+		memory := tun.NewMemoryTun(tun.MemoryTunOptions{MTU: int(opts.MTU), Outbound: func(packets []*buf.Buffer) {
+			defer buf.ReleaseMulti(packets)
+			for _, packet := range packets {
+				_, _ = w.Write(packet.Bytes())
+			}
+		}})
+		p.afterStart = func() {
+			go func() {
+				for pkt := w.client.ReadContext(context.Background()); pkt != nil; pkt = w.client.ReadContext(context.Background()) {
+					v := pkt.ToView()
+					w.stats.up.Add(uint64(v.Size()))
+					_, err := memory.Write(v.AsSlice())
+					v.Release()
+					pkt.DecRef()
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+		p.afterClose = func() { _ = w.Close() }
+		return memory, nil
+	}
 	return link, nil
 }
 
@@ -89,6 +139,9 @@ func (w *wire) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) {
 	return w.ingress, stack.NICOptions{}, nil
 }
 func (w *wire) Start() error {
+	if w.nat != nil {
+		return nil
+	}
 	go w.pump(w.client, w.ingress, true)
 	go w.pump(w.ingress, w.client, false)
 	return nil
@@ -123,10 +176,32 @@ func inject(to *channel.Endpoint, frame []byte) {
 	pkt.DecRef()
 }
 
-func (w *wire) Name() (string, error)    { return "hdy0", nil }
-func (w *wire) Read([]byte) (int, error) { return 0, errors.ErrUnsupported }
+func (w *wire) Name() (string, error) { return "hdy0", nil }
+func (w *wire) Read(b []byte) (int, error) {
+	if w.nat == nil {
+		return 0, errors.ErrUnsupported
+	}
+	pkt := w.client.ReadContext(context.Background())
+	if pkt == nil {
+		return 0, os.ErrClosed
+	}
+	v := pkt.ToView()
+	n := copy(b, v.AsSlice())
+	v.Release()
+	pkt.DecRef()
+	w.stats.up.Add(uint64(n))
+	return n, nil
+}
 func (w *wire) Write(frame []byte) (int, error) {
 	w.stats.down.Add(uint64(len(frame)))
+	if w.nat != nil && ((len(frame) >= 40 && frame[0]>>4 == 4 && frame[9] == 6) ||
+		(len(frame) >= 60 && frame[0]>>4 == 6 && frame[6] == 6)) {
+		select {
+		case w.nat <- bytes.Clone(frame):
+		default:
+		}
+		return len(frame), nil
+	}
 	w.stats.recordReply(frame)
 	inject(w.client, frame)
 	return len(frame), nil
@@ -189,6 +264,44 @@ func proxyReply(ln net.Listener, expected netip.Addr, port uint16) error {
 	return err
 }
 
+// Check the system stack's translated SYN, then emulate local delivery to
+// its real listener. No packet is sent to the destination outside the fixture.
+func transferNAT(ctx context.Context, client *stack.Stack, target tcpip.FullAddress, network tcpip.NetworkProtocolNumber, ipv6 bool) (net.Conn, error) {
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		conn, _ := gonet.DialContextTCP(dialCtx, client, target, network)
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case syn := <-link.nat:
+			if (syn[0]>>4 == 6) != ipv6 {
+				continue
+			}
+			offset, addr, proto := 20, netip.MustParseAddr("127.0.0.1"), "tcp4"
+			if ipv6 {
+				offset, addr, proto = 40, netip.IPv6Loopback(), "tcp6"
+			}
+			local := binary.BigEndian.Uint16(syn[offset:])
+			remote := binary.BigEndian.Uint16(syn[offset+2:])
+			if !bytes.Equal(syn[offset-addr.BitLen()/8:offset], addr.AsSlice()) || syn[offset+13]&2 == 0 || local < 10000 || remote == 0 {
+				return nil, errors.New("invalid loopback NAT mapping")
+			}
+			d := net.Dialer{LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(addr, local))}
+			conn, err := d.DialContext(ctx, proto, netip.AddrPortFrom(addr, remote).String())
+			if err == nil {
+				_ = conn.(*net.TCPConn).SetLinger(0)
+			}
+			return conn, err
+		}
+	}
+}
+
 func transfer(ln net.Listener, client *stack.Stack, src, dst netip.Addr) error {
 	network := header.IPv4ProtocolNumber
 	if dst.Is6() {
@@ -207,7 +320,13 @@ func transfer(ln net.Listener, client *stack.Stack, src, dst netip.Addr) error {
 	if dst.Is6() {
 		bind.Port++
 	}
-	conn, err := gonet.DialTCPWithBind(ctx, client, bind, target, network)
+	var conn net.Conn
+	var err error
+	if link.nat != nil {
+		conn, err = transferNAT(ctx, client, target, network, dst.Is6())
+	} else {
+		conn, err = gonet.DialTCPWithBind(ctx, client, bind, target, network)
+	}
 	if err != nil {
 		select {
 		case proxyErr := <-answer:
@@ -229,7 +348,7 @@ func transfer(ln net.Listener, client *stack.Stack, src, dst netip.Addr) error {
 	if _, err = io.ReadFull(conn, reply[:]); err != nil || string(reply[:]) != "pong" {
 		return errors.New("no proxied reply")
 	}
-	if !link.stats.hasReply(port) || link.stats.hasReply(port+2) {
+	if link.nat == nil && (!link.stats.hasReply(port) || link.stats.hasReply(port+2)) {
 		return errors.New("wrong local port marked for the TCP reply")
 	}
 	return <-answer
@@ -267,7 +386,9 @@ func testDNS(ln net.Listener, client *stack.Stack, stats *traffic) error {
 	return nil
 }
 
-func run() error {
+func run(stackName string) error {
+	queried.Store(false)
+	unexpected.Store(false)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -278,7 +399,8 @@ func run() error {
 	  {"type":"socks","tag":"selected","server":"loop.invalid","server_port":%d},
 	  {"type":"direct","tag":"bypass"}
 	]}`
-	s, code := openProxy(1, fmt.Sprintf(profile, ln.Addr().(*net.TCPAddr).Port), "selected", os.TempDir())
+	s, code := openWithSettings(1, fmt.Sprintf(profile, ln.Addr().(*net.TCPAddr).Port), "selected", os.TempDir(),
+		fmt.Sprintf(`{"tunImplementation":%q}`, stackName))
 	if code != 0 {
 		return fmt.Errorf("start error %d", code)
 	}
@@ -309,6 +431,13 @@ func run() error {
 		return err
 	}
 	up, down, answered := s.stats.up.Load(), s.stats.down.Load(), s.stats.answered.Load()
+	var listeners uint64
+	if stackName == "mixed" || stackName == "system" {
+		listeners = 2
+	}
+	if count := s.stats.natBind.Load(); count != listeners {
+		return fmt.Errorf("kernel TCP listener callbacks %d, want %d", count, listeners)
+	}
 	fmt.Fprintf(output, "up=%d down=%d answered=%d\n", up, down, answered)
 	if up == 0 || down == 0 || answered != 2 {
 		return errors.New("missing traffic or answer events")
@@ -320,6 +449,14 @@ func run() error {
 }
 
 func main() {
+	// Fail the build if the Windows test-only overlay is missing.
+	if !tun.LoopbackWithoutFirewall {
+		panic("missing loopback firewall stub")
+	}
+	if len(os.Args) == 2 && os.Args[1] == "-stacks" {
+		checkStacks()
+		return
+	}
 	if err := testMixed(); err != nil {
 		fmt.Fprintln(output, err)
 		os.Exit(1)
@@ -365,8 +502,40 @@ func main() {
 		fmt.Fprintln(output, err)
 		os.Exit(1)
 	}
-	if err := run(); err != nil {
+	checkStacks()
+}
+
+func checkStacks() {
+	if err := testOwnerRouting(); err != nil {
 		fmt.Fprintln(output, err)
 		os.Exit(1)
+	}
+	for _, raw := range []string{`{"certificateStore":"none"}`, `{"tunImplementation":"unknown"}`} {
+		if _, ok := readSettings(raw); ok {
+			fmt.Fprintln(output, "unsupported transport options accepted")
+			os.Exit(1)
+		}
+	}
+	for _, name := range []string{"system", "chrome", "mozilla"} {
+		s, valid := readSettings(fmt.Sprintf(`{"certificateStore":%q}`, name))
+		ctx := libbox.BaseContext(nil)
+		cfg, code := s.platformProfile(ctx, false, os.TempDir())
+		if !valid || code != ok || cfg.Certificate == nil || cfg.Certificate.Store != name {
+			fmt.Fprintln(output, "certificate settings mismatch:", name, code)
+			os.Exit(1)
+		}
+		store, err := certificate.NewStore(ctx, nil, *cfg.Certificate)
+		if err != nil || store.Pool() == nil || store.StoreKind() != name || (name != "system" && len(store.Pool().Subjects()) == 0) {
+			fmt.Fprintln(output, "failed to initialize certificate store:", name, err)
+			os.Exit(1)
+		}
+	}
+	fmt.Fprintln(output, "Certificate stores: system, chrome and mozilla loaded, unknown settings rejected")
+	for _, stack := range []string{"gvisor", "sing15", "mixed", "system"} {
+		fmt.Fprintln(output, "Testing TUN stack:", stack)
+		if err := run(stack); err != nil {
+			fmt.Fprintln(output, stack, err)
+			os.Exit(1)
+		}
 	}
 }

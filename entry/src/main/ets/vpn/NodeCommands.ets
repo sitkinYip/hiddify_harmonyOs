@@ -29,6 +29,7 @@ interface Part {
 interface Result {
   usage?: number[];
   invalid?: number[];
+  upgrades?: number[];
   sleeping?: number[];
   excluded?: number[];
   code: number;
@@ -59,7 +60,7 @@ function validIndex(index: number): boolean {
 }
 
 function chainCommand(op: string): boolean {
-  return ['chainSelect', 'chainStatus', 'chainTest', 'chainCancel', 'chainRollback'].includes(op);
+  return ['chainSelect', 'chainStatus', 'chainTest', 'chainSpeed', 'chainClearSpeed', 'chainCancel', 'chainRollback'].includes(op);
 }
 
 function allowed(op: string, index: number): boolean {
@@ -88,7 +89,7 @@ function parseResult(data: string): Result {
     code: raw.code, selected: raw.selected, active: distributed ? -1 : raw.active, testing: raw.testing === true,
     distributed: distributed, recent: distributed && validIndex(recent) ? recent : -1,
     delays: numbers(raw.delays), uploads: numbers(raw.uploads), downloads: numbers(raw.downloads),
-    usage: numbers(raw.usage ?? []), invalid: numbers(raw.invalid ?? []),
+    usage: numbers(raw.usage ?? []), invalid: numbers(raw.invalid ?? []), upgrades: numbers(raw.upgrades ?? []),
     sleeping: numbers(raw.sleeping ?? []), excluded: numbers(raw.excluded ?? [])
   };
 }
@@ -177,7 +178,7 @@ export class NodeClient {
 
 async function invoke(op: string, index: number, detail: string = ''): Promise<Result> {
   let speed: SpeedPlan | undefined = undefined;
-  if (op === 'speed') {
+  if (op === 'speed' || op === 'chainSpeed') {
     if (!detail || detail.length > 4608) {
       return failure(20);
     }
@@ -232,7 +233,7 @@ export class SessionNodes {
     const info = request.op === 'diagnostic';
     let body: string;
     try {
-      body = info ? await this.diagnostics.execute(request.detail ?? '', this.nodes.length, this.hidden) :
+      body = info ? await this.diagnostics.execute(request.detail ?? '', this.nodes.length, this.hidden, this.chainCount, this.chainRevision) :
         JSON.stringify(await this.dispatch(request.op, request.index, request.detail));
     } catch {
       body = JSON.stringify(failure(20));
@@ -264,7 +265,7 @@ export class SessionNodes {
     }
     try {
       if (op === 'diagnostic') {
-        return await this.diagnostics.execute(detail, this.nodes.length, this.hidden);
+        return await this.diagnostics.execute(detail, this.nodes.length, this.hidden, this.chainCount, this.chainRevision);
       }
       return JSON.stringify(await this.dispatch(op, index, detail));
     } catch {
@@ -277,7 +278,14 @@ export class SessionNodes {
     if (this.closed || !allowed(op, index) || index >= (chain ? this.chainCount : this.nodes.length)) {
       return failure(20);
     }
-    if (chain && (!this.chainCount || detail !== this.chainRevision)) {
+    if (op === 'chainSpeed') {
+      // A stale sheet must never run a transfer against another subscription.
+      const prefix = this.chainRevision + ':';
+      if (!this.chainCount || !detail.startsWith(prefix)) {
+        return failure(26);
+      }
+      detail = detail.slice(prefix.length);
+    } else if (chain && (!this.chainCount || detail !== this.chainRevision)) {
       return failure(26);
     }
     if (this.switching && op !== 'cancel') {

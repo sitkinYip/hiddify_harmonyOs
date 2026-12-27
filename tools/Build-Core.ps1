@@ -34,7 +34,8 @@ if (!(Test-Path -LiteralPath "$root\build-profile.json5")) {
 }
 Push-Location -LiteralPath $Core
 try {
-    if ((git rev-parse HEAD) -ne 'bb574df75ae6f703420e1748657eecc2e9fff9ce') {
+    $coreRevision = git rev-parse HEAD
+    if ($coreRevision -ne 'bb574df75ae6f703420e1748657eecc2e9fff9ce') {
         throw 'Expected hiddify-core v6.2.1.'
     }
     $modules = git submodule status --recursive
@@ -54,7 +55,7 @@ try {
         $library = "$out\libhdygo.so"
         $overlay = & "$root\tools\Core-Overlay.ps1" -Core $Core -OutDir $out
         go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=8 -tags $tags -buildmode=c-shared `
-            -ldflags '-s -w -checklinkname=0 -extldflags=-Wl,-soname,libhdygo.so' -o $library @sources
+            -ldflags "-s -w -X main.coreRevision=v6.2.1@$coreRevision -checklinkname=0 -extldflags=-Wl,-soname,libhdygo.so" -o $library @sources
         if ($LASTEXITCODE) { throw "Go build failed for $abi" }
         $symbols = llvm-nm.exe -D --defined-only -j $library
         $required = @('HdyCheck','HdyStart','HdyStop','HdyParse','HdyFree','HdyConnect','HdyStats','HdyHasReply',

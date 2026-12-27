@@ -1,10 +1,12 @@
 import { AppSettings, copySettings, DIRECT_DNS, DNS_KEYS, REMOTE_DNS, routeFamily, validateSettings,
-  needsTransferConsent, transferBudget, setRegionalDns } from './SettingsStore';
+  needsTransferConsent, transferBudget, setRegionalDns, TRUST_STORES, TRUST_LABELS, TUN_STACKS,
+  validTunnelRange } from './SettingsStore';
 import { copyProviderHops, providerValues, providerFromJson, providerJson } from './ProviderOptions';
 
 // Only portable network preferences belong to a settings file. In particular,
 // never serialize a ProfileStore, permissions, a device ID or the full model.
 const OPTIONS: Record<string, string> = {
+  'certificate-store': 'certificateStore', 'tun-implementation': 'tunImplementation',
   'region': 'routeRegion', 'resolve-destination': 'resolveDestination', 'block-quic': 'blockQuic',
   'default-outbound': 'final', 'ipv6-mode': 'ipv6Mode', 'mtu': 'mtu', 'bypass-lan': 'bypassLan',
   'remote-dns-address': 'dns', 'direct-dns-address': 'directDns', 'remote-dns-domain-strategy': 'dnsStrategy',
@@ -90,6 +92,9 @@ export function exportPreferences(config: AppSettings, anonymous: boolean): stri
   output['service-mode'] = config.serviceMode === 'proxy' ? 'proxy' : 'vpn';
   output['enable-tun'] = config.serviceMode !== 'proxy';
   if (!anonymous) {
+    const ranges = config.tunExcludeRanges ?? [];
+    output['route-exclude-address'] = ranges.filter((entry: string): boolean => !entry.startsWith('!'));
+    put(output, 'harmony.inactive-ranges', ranges.filter((entry: string): boolean => entry.startsWith('!')));
     output['local-proxy-in-vpn'] = !!config.localProxyInVpn;
     output['allow-connection-from-lan'] = !!config.allowConnectionFromLan;
   }
@@ -100,6 +105,63 @@ export interface SettingsPreview {
   value: AppSettings;
   count: number;
   warning: string;
+}
+
+// Never repeat an untrusted key, URL, rule or credential in a warning.
+function platformDifferences(root: Record<string, Object>, warnings: string[]): void {
+  const labels: Record<string, string> = {
+    'strict-route': '系统级严格路由', 'network-bonding': '多网并用', 'unowned-tun': '未归属流量策略',
+    'clash-api-port': 'Clash 控制端口', 'log-level': '日志级别', 'find-process': '来源应用查询',
+    'kill-switch': '断网保护', 'lan-sharing-trusted-wifi': '受信 Wi-Fi', 'auto-redirect': '系统重定向',
+    'use-system-tls-engine': '系统 TLS 引擎', 'tls-tricks.spoof-sni': 'TLS 伪装', 'chain-status': '链路启用状态',
+    'tproxy-port': 'TProxy 端口', 'enable-tproxy-port': 'TProxy 端口', 'direct-port': '直连端口',
+    'enable-direct-port': '直连端口', 'redirect-port': '重定向端口', 'enable-redirect-port': '重定向端口',
+    'lan-sharing-trust-wired': '受信有线网络', 'set-system-proxy': '系统代理', 'route-rule': '自定义路由规则'
+  };
+  const skipped: string[] = [];
+  for (const key of Object.keys(labels)) {
+    const value = read(root, key);
+    if (value !== undefined && value !== null && value !== '' && !skipped.includes(labels[key]) &&
+      (!Array.isArray(value) || (value as Object[]).length > 0)) {
+      skipped.push(labels[key]);
+    }
+  }
+  if (skipped.length) {
+    warnings.push('未迁移' + skipped.join('、') + '。');
+  }
+  const known = Object.keys(OPTIONS).map((key: string): string => key.split('.')[0])
+    .concat(Object.keys(labels).map((key: string): string => key.split('.')[0]))
+    .concat(['extra-security', 'unblocker', 'psiphon-keep-server', 'service-mode', 'enable-tun',
+      'local-proxy-in-vpn', 'allow-connection-from-lan', 'route-exclude-address']);
+  const other = Object.keys(root).filter((key: string): boolean => !known.includes(key)).length;
+  if (other > 0) {
+    warnings.push('另有 ' + other + ' 项不适用，已跳过。');
+  }
+}
+
+function importTunnelRanges(root: Record<string, Object>, next: AppSettings, warnings: string[]): boolean {
+  const enabled = root['route-exclude-address'];
+  const disabled = read(root, 'harmony.inactive-ranges');
+  if (enabled === undefined && disabled === undefined) {
+    return false;
+  }
+  if (!Array.isArray(enabled) || (disabled !== undefined && !Array.isArray(disabled))) {
+    throw new Error(INVALID);
+  }
+  const entries = (enabled as string[]).concat((disabled ?? []) as string[]);
+  if (entries.length > 256 || entries.some((value: string, index: number): boolean =>
+    typeof value !== 'string' || value.startsWith('!') !== (index >= (enabled as string[]).length) ||
+      !validTunnelRange(value.replace(/^!/, '')))) {
+    throw new Error('排除网段无效，未应用设置');
+  }
+  next.tunExcludeRanges = entries;
+  const amount = (enabled as string[]).length;
+  if (amount > 0) {
+    warnings.push(amount + ' 个网段将绕过 VPN 和分流规则。' + (next.killSwitch ? '断网保护期间停用。' : ''));
+  } else {
+    warnings.push('将清空已启用的排除网段。');
+  }
+  return true;
 }
 
 export function previewPreferences(config: AppSettings, source: string, bundle: string): SettingsPreview {
@@ -132,6 +194,25 @@ export function previewPreferences(config: AppSettings, source: string, bundle: 
     if (field === 'testUrl' && typeof value === 'string' && value.startsWith('http://')) {
       warnings.push('测速地址需使用 HTTPS，已保留原地址。');
       continue;
+    }
+    if (field === 'tunImplementation') {
+      if (!TUN_STACKS.includes(value as string)) {
+        warnings.push('网络栈不可用，保留当前网络栈。');
+        continue;
+      }
+      if (value !== 'gvisor' && next.tunImplementation !== value) {
+        warnings.push('导入的网络栈仍处于实验阶段。连接失败时，请切回 gVisor。');
+      }
+    }
+    if (field === 'certificateStore') {
+      const index = TRUST_STORES.indexOf(value as string);
+      if (index < 0) {
+        warnings.push('无法识别证书库，保留当前证书库。');
+        continue;
+      }
+      if (next.certificateStore !== value) {
+        warnings.push('代理和 DNS 将使用' + TRUST_LABELS[index] + '证书库。');
+      }
     }
     if (field === 'lanSharingPassword' && typeof value === 'string' && !value.trim()) {
       continue;
@@ -197,8 +278,12 @@ export function previewPreferences(config: AppSettings, source: string, bundle: 
     count++;
     privateFields = true;
   }
+  if (importTunnelRanges(root, next, warnings)) {
+    count++;
+  }
+  platformDifferences(root, warnings);
   if (!count) {
-    throw new Error('没有可导入的网络设置');
+    throw new Error('没有可导入的网络设置。' + warnings.join(''));
   }
   // An import never grants permission to start listening or to use a provider.
   if (next.localProxyAuth && !next.lanSharingPassword?.trim()) {

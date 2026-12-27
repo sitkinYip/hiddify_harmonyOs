@@ -5,6 +5,7 @@ import { nodeMaterial } from '../components/Material';
 import { copyProfileText } from '../profiles/ProfileOutput';
 import { chooseListFile, saveListFile } from './ListFile';
 import { AppSettings } from './SettingsStore';
+import { experimentalStack } from './TunnelOptions';
 import { SettingsPreview, previewPreferences, exportPreferences } from './SettingsExchange';
 
 @Component
@@ -67,6 +68,12 @@ export struct HdySettingsTransfer {
       const change = this.connected ? '连接可能短暂中断。' : '';
       if (!await this.confirm('导入 ' + plan.count + ' 项设置？',
         '将覆盖对应设置，保留订阅和节点。' + change + plan.warning, '导入') || this.gone) {
+        return;
+      }
+      const stack = experimentalStack(this.config, plan.value);
+      if (stack && (!await this.confirm('启用实验网络栈？',
+        stack + ' 仍处于实验阶段，切换时可能短暂断网。若无法联网，请在入站设置中切回 gVisor。取消将放弃本次导入。',
+        '确认启用并导入') || this.gone)) {
         return;
       }
       if (baseline !== JSON.stringify(this.config)) {

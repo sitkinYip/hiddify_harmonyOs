@@ -29,6 +29,7 @@ type nodeMeta struct {
 	Server     nodeAddress  `json:"server"`
 	Exit       nodeAddress  `json:"exit"`
 	Warning    string       `json:"warning"`
+	Reason     string       `json:"reason,omitempty"`
 	Upgrade    string       `json:"upgrade"`
 	RemoveAt   int64        `json:"removeAt"`
 	Failure    string       `json:"failure"`
@@ -227,7 +228,7 @@ func (s *inspectionState) update(gen uint64, meta nodeMeta) {
 func describeNode(index int, row option.Outbound, hidden bool) (nodeMeta, string) {
 	row = plainNode(row)
 	meta := nodeMeta{Index: index, Protocol: row.Type, Hop: "off", Services: []siteAnswer{}}
-	if option.InsecureReason(row.Options) != "" {
+	if meta.Reason = option.InsecureReason(row.Options); meta.Reason != "" {
 		meta.Warning = "insecure"
 	}
 	if hidden {
@@ -302,6 +303,13 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 		// Egress and service checks must use the live exit selector. The
 		// main member alone is an entry, not a complete outbound path.
 		target.outbound = p.chain.engine.selector
+	} else if options.fixedProvider() && target.outbound != nil {
+		// A shared exit cannot be measured through an inactive entry.
+		if index != c.state.Active && index != c.state.Selected {
+			target.outbound = nil
+		} else {
+			target.outbound = p.provider
+		}
 	}
 	if hopTag != "" {
 		// An extra-security exit is reachable only through the selected
@@ -336,7 +344,8 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 		}
 		return meta, target
 	}
-	if adapter.InsecureReason(manager, mainTag) != "" {
+	if reason := adapter.InsecureReason(manager, mainTag); reason != "" {
+		meta.Reason = reason
 		meta.Warning = "insecure"
 	}
 	if changes := adapter.SunsetWarnings(manager, mainTag, time.Now()); len(changes) > 0 {
@@ -349,6 +358,29 @@ func (s *session) describeLive(index int, hidden bool) (nodeMeta, inspectionTarg
 		if index < len(c.failures) && c.failures[index] != "" {
 			meta.Failure = c.failures[index]
 		}
+	}
+	return meta, target
+}
+
+// The secondary controller has its own indices, history and cancellation.
+// An entry is not an exit. Never send a service or location check through
+// an entry alone, even if its own latency probe succeeds.
+func (s *session) describeSecondary(index int, hidden bool) (nodeMeta, inspectionTarget) {
+	p := s.proxies
+	var row option.Outbound
+	tag := chainMemberTag(index)
+	for _, candidate := range p.managed {
+		if candidate.Tag == tag {
+			row = candidate
+			break
+		}
+	}
+	meta, host := describeNode(index, row, hidden)
+	options := s.nodes.settings
+	target := inspectionTarget{host: host, dns: p.dns, testURL: options.TestURL, ipInfoURL: options.IPInfoURL,
+		timeout: time.Duration(options.TimeoutMs) * time.Millisecond}
+	if options.ChainStatus == config.ChainStatusExtraSecurity {
+		target.outbound = p.chain.engine.out[index]
 	}
 	return meta, target
 }
@@ -379,6 +411,12 @@ func metadataCommand(q request) status {
 		return response.withCode(notConnected)
 	}
 	c, state := s.nodes, &s.inspection
+	if q.Secondary {
+		c, state = s.proxies.chain, &s.hopInspection
+		if c == nil {
+			return response.withCode(missingNode)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state.mu.Lock()
@@ -401,7 +439,7 @@ func metadataCommand(q request) status {
 			index = state.pinned
 		} else {
 			index = c.state.Active
-			if c.state.Distributed && s.proxies.balance != nil {
+			if !q.Secondary && c.state.Distributed && s.proxies.balance != nil {
 				// The controller's scan reference is not an observed exit.
 				index = -1
 				if recent := s.proxies.balance.recent(); recent >= 0 && recent < len(c.state.Delays) && c.state.Delays[recent] != -1 {
@@ -410,10 +448,16 @@ func metadataCommand(q request) status {
 			}
 		}
 	}
-	if index < 0 || index >= len(s.proxies.out) || index >= len(c.state.Delays) {
+	if index < 0 || index >= len(c.engine.out) || index >= len(c.state.Delays) {
 		return response.withCode(missingNode)
 	}
-	meta, target := s.describeLive(index, q.Hidden)
+	var meta nodeMeta
+	var target inspectionTarget
+	if q.Secondary {
+		meta, target = s.describeSecondary(index, q.Hidden)
+	} else {
+		meta, target = s.describeLive(index, q.Hidden)
+	}
 	if previous, exists := state.entries[index]; exists {
 		meta.Running = previous.Running
 		meta.Services = previous.Services

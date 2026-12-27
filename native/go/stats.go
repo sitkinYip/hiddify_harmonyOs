@@ -17,6 +17,7 @@ import (
 // IP byte counts include headers, delivery attempts and DNS. Only sing-box's
 // first-answer notification is evidence of a TCP answer via the outbound.
 type traffic struct {
+	natCounters
 	totals                       func() (int64, int64)
 	readerStopped                atomic.Bool
 	up, down, answered           atomic.Uint64
@@ -30,42 +31,10 @@ var currentTraffic atomic.Pointer[traffic]
 // Keep one bit per local port per session. A bit means that the TUN
 // accepted a TCP payload from port 443. Do not retain IPs or packet data.
 func (t *traffic) recordReply(packet []byte) {
-	if len(packet) < 20 {
+	proto, tcp := transportData(packet)
+	if proto != 6 || len(tcp) < 20 {
 		return
 	}
-	var start, end int
-	switch packet[0] >> 4 {
-	case 4:
-		start = int(packet[0]&15) * 4
-		end = int(binary.BigEndian.Uint16(packet[2:4]))
-		if start < 20 || packet[9] != 6 || binary.BigEndian.Uint16(packet[6:8])&0x3fff != 0 {
-			return // not TCP or fragmented
-		}
-	case 6:
-		start = 40
-		end = start + int(binary.BigEndian.Uint16(packet[4:6]))
-		if end > len(packet) {
-			return
-		}
-		for next := packet[6]; next != 6; {
-			if start+2 > end {
-				return
-			}
-			switch next {
-			case 0, 43, 60: // Hop-by-hop, routing and destination options
-				next = packet[start]
-				start += (int(packet[start+1]) + 1) * 8
-			default:
-				return // fragments or non-TCP traffic
-			}
-		}
-	default:
-		return
-	}
-	if end > len(packet) || start+20 > end {
-		return
-	}
-	tcp := packet[start:end]
 	hlen := int(tcp[12]>>4) * 4
 	if hlen < 20 || hlen >= len(tcp) || binary.BigEndian.Uint16(tcp[:2]) != 443 || tcp[13]&0x06 != 0 {
 		return // exclude SYN, RST and payload-free ACKs
@@ -147,6 +116,10 @@ func snapshot() string {
 		"up":      up, "down": down, "answered": s.answered.Load(),
 		"failures": s.failures.Load(), "lookups": s.lookups.Load(), "lastError": s.lastError.Load(),
 		"bootstrap": s.bootstrap.Load(), "bootstrapFailed": s.bootstrapFailed.Load(),
+		"natFound": s.natFound.Load(), "natBind": s.natBind.Load(), "natBindFail": s.natBindFail.Load(),
+		"natSyn": s.natSyn.Load(), "natWrite": s.natWrite.Load(), "natAck": s.natAck.Load(),
+		"natBack": s.natBack.Load(), "natRst": s.natRst.Load(),
+		"dnsReq": s.dnsReq.Load(), "dnsReply": s.dnsReply.Load(),
 	})
 	return string(data)
 }

@@ -32,19 +32,20 @@ const { normalizeProfileLink, wrappedSubscription } = moduleUnderTest('ProfileIn
 const { subscriptionOrigin } = moduleUnderTest('ProfileOverrides', {
   '@kit.ArkTS': {url: {URL: {parseURL: input => new URL(input)}}}
 });
-const { profileSource } = moduleUnderTest('Subscription');
+const { profileSource, SubscriptionJob } = moduleUnderTest('Subscription', { './ProfileReport': report });
 
 // Exercise production actions independently of ArkUI's declarative builder syntax.
 const index = source('pages/Index');
 const actions = [
-  'prepare', 'openSetting', 'importOrigin', 'beginFileAuth', 'endFileAuth',
+  'prepare', 'openSetting', 'importOrigin', 'sourceOrigin', 'tabLabel', 'beginFileAuth', 'endFileAuth',
   'editContent', 'clearDraft', 'paste', 'pasteClicked', 'showManual', 'showPanel', 'preview', 'inputContext',
-  'incoming', 'chooseImport', 'importCurrent', 'chooseDuplicate', 'canChange', 'apply', 'refreshProfile',
+  'incoming', 'chooseImport', 'importCurrent', 'allowDirect', 'addFree', 'chooseDuplicate', 'canChange', 'apply', 'refreshProfile',
+  'beginProfileChange', 'syncProfileSession', 'showProfileResult', 'refreshFailed', 'profileChangeFailed', 'retryUnlock',
   'refreshed', 'flash', 'notifyFailure', 'toast', 'stop', 'selectProfile', 'pinProfile', 'backToProfiles',
   'editProfile', 'detailProfile', 'saveDetail', 'removeProfile', 'batchUpdate', 'failedProfiles',
   'staleProfiles', 'clearStale', 'scheduleUpdates', 'panelHeight', 'saveAutoMode', 'persistSettings',
   'rulesUpdated', 'networkOptions', 'confirmRebuild', 'failedLogin', 'loginIfNeeded', 'submitLogin', 'cancelLogin',
-  'activeLabel', 'activeMode', 'activeName', 'activeDescription'
+  'activeLabel', 'activeMode', 'activeName', 'activeDescription', 'hopProfile', 'loadHopCatalog', 'text', 'isHopExit', 'homeMember', 'displayHop', 'hopName', 'member', 'inspect', 'secondaryView'
 ].map(name => {
   const match = index.match(new RegExp('^  private (?:async )?' + name + '\\([\\s\\S]*?^  }', 'm'));
   assert.ok(match, name);
@@ -59,8 +60,13 @@ function fixture() {
   let incoming = [];
   const imports = [], requests = [], events = [], toasts = [], restarts = [], rebuilds = [], reloads = [], stops = [];
   const fake = {
+    ...moduleUnderTest('NodeDiagnostics'),
+    localizedMode: (label,language) => language === 'en' && label === '轮询' ? 'Round robin' : label,
+    useEnglish: choice => choice === 'en',
+    emptyHop: () => ({code:0, selected:-1, active:-1, testing:false, delays:[]}),
+    tunnelRouteKey: c => JSON.stringify(c.tunExcludeRanges ?? []),
     ...management, ...schedule, ...report, core: {}, profileText, pasteError, normalizeProfileLink, VpnState,
-    wrappedSubscription, subscriptionOrigin, profileSource,
+    wrappedSubscription, subscriptionOrigin, profileSource, SubscriptionJob,
     SETTINGS_UNAVAILABLE: 'settings locked', databaseName: async (_, name) => name,
     loadSettings: () => fake.readSettings(), hasOldStores: async () => false,
     ProfileStore: class { constructor() { fake.profileOpens++; } },
@@ -104,9 +110,9 @@ function fixture() {
     async importProfile(...args) { imports.push(args); return { nodes: ['Demo'] }; }
   };
   const page = Object.assign(new ui.Actions(), {
-    syncDesktop() {},
+    syncDesktop() {}, loadCatalog() {},
     active: true, visible: true, storesReady: true, sheetVisible: true, panel: HdyPanel.Add, pasteTicket: 0, pasting: false,
-    store, files: [], importRows: [], authRow: '', retryFiles: new Map(), pendingInputs: [], inputName: '', inputText: '', username: '', password: '',
+    store, files: [], importRows: [], authRow: '', retryFiles: new Map(), pendingInputs: [], inputName: '', inputText: '', inputOrigin: '', username: '', password: '',
     coreStatus: HdyCoreState.Ready, profiles: items.map(p => ({ ...p })), nodeView: { testing: false },
     config: { userAgent: 'test', chainStatus: 'off' }, saving: false, refreshingId: '', switching: -2,
     vpnStatus: VpnState.Idle, sessionId: 'session-1', batchRows: [], batchRunning: false,
@@ -126,7 +132,7 @@ function fixture() {
       async disconnect() { stops.push(page.sessionId); }
     },
     record(text, warning = false) { events.push([text, warning]); },
-    handleSystemAction() {}, pageVisibility() {}, ruleSchedule: {configure() {}},
+    handleSystemAction() {}, pageVisibility() {}, checkVersion() {}, ruleSchedule: {configure() {}},
     getUIContext: () => ({
       getHostContext: () => ({}),
       getPromptAction: () => ({ showToast: ({ message }) => toasts.push(message) }),
@@ -149,6 +155,77 @@ function fixture() {
 const link = 'https://example.invalid/config';
 async function run() {
   {
+    const {page,store,requests}=fixture();
+    const start = Promise.withResolvers();
+    store.refresh = async (id, agent, auth, secret, job) => {
+      requests.push(id);
+      job.start();
+      start.resolve();
+      return job.wait(new Promise(()=>{}));
+    };
+    const run = page.batchUpdate(page.profiles);
+    await start.promise;
+    assert.ok(page.canCancel);
+    assert.ok(page.showBatch);
+    page.sheetVisible=false;
+    page.showPanel(HdyPanel.Updates);
+    assert.equal(page.panel,HdyPanel.Updates);
+    page.download.cancel();
+    await run;
+    assert.deepEqual(requests,['a']);
+    assert.equal(page.batchRunning,false);
+    assert.equal(page.batchStopped,true);
+    assert.equal(page.canCancel,false);
+    assert.equal(page.batchRows.some(row=>row.failed),false);
+    console.log('PASS minimize, reopen and cancel a running batch without starting the next row');
+  }
+  {
+    const {page,imports}=fixture();
+    page.addFree({title:'Test',sublink:link,features:['fragment']});
+    await page.done;
+    assert.equal(imports[0][8],12);
+    assert.deepEqual(imports[0][9],['fragment']);
+    page.showPanel(HdyPanel.Add);
+    page.showManual(link);
+    page.periodChanged=true;
+    page.period=2;
+    page.hours='0';
+    await page.importCurrent();
+    assert.match(page.issue,/8760/);
+    page.hours='48';
+    await page.importCurrent();
+    assert.equal(imports[1][8],48);
+    assert.equal(imports[1][9],undefined);
+    page.showPanel(HdyPanel.Add);
+    page.showManual(link);
+    page.periodChanged=true;
+    page.period=1;
+    await page.importCurrent();
+    assert.equal(imports[2][8],-1);
+    console.log('PASS explicit and disabled intervals on add, validated hours and no catalog setting spillover');
+  }
+  {
+    const { page } = fixture();
+    page.showManual();
+    assert.equal(page.sourceOrigin(), '');
+    page.editContent('https://one.invalid/path?secret=hidden#name');
+    assert.equal(page.sourceOrigin(), 'https://one.invalid');
+    page.editContent('http://two.invalid:8080/a');
+    assert.equal(page.sourceOrigin(), 'http://two.invalid:8080');
+    page.editContent('https://user:pass@three.invalid/path');
+    assert.equal(page.sourceOrigin(), '');
+    page.editContent(link);
+    page.clearDraft();
+    assert.equal(page.sourceOrigin(), '');
+    for (const [language, home, settings] of [['zh', '主页', '设置'], ['en', 'Home', 'Settings'], ['zh', '主页', '设置']]) {
+      page.language = language;
+      assert.deepEqual([page.tabLabel(0), page.tabLabel(1)], [home, settings]);
+    }
+    assert.match(index, /Text\(this\.sourceOrigin\(\)\)/);
+    assert.match(index, /Text\(this\.tabLabel\(index\)\)/);
+    console.log('PASS live origin changes, credential rejection, draft reset and tab language changes');
+  }
+  {
     const {page, store, fake} = fixture();
     const calls = [];
     assert.equal(page.importOrigin('hiddify://import/https://sub.invalid:8080/config?key=token#bank.example'),
@@ -158,8 +235,9 @@ async function run() {
     fake.picked = [{name:'First',text:link},{name:'Second',text:'https://auth.invalid/b'}, {name:'Third',text:'https://auth.invalid/c'}];
     store.importProfile = async (text,name,ua,copy,auth,secret) => {
       calls.push([name,auth,secret]);
-      if (name === 'Second' && !auth) throw Error('订阅需要用户名和密码');
-      if (name === 'Third' && !secret) throw Error('请使用服务商提供的解锁密码');
+      if (name === 'Second' && !auth) throw new report.ProfileAccessError(report.ProfileAccess.Login);
+      if (name === 'Second' && !secret) throw new report.ProfileAccessError(report.ProfileAccess.Password);
+      if (name === 'Third' && !secret) throw new report.ProfileAccessError(report.ProfileAccess.Password);
       return {nodes:['Example']};
     };
     await page.chooseImport('file');
@@ -167,18 +245,26 @@ async function run() {
     assert.equal(page.retryFiles.size, 2);
     assert.equal(page.importRows[1].challenge,'auth');
     page.beginFileAuth(page.importRows[1]);
+    assert.equal(page.sourceOrigin(), 'https://auth.invalid');
     page.username = 'demo';
     page.password = 'temporary';
     await page.importCurrent();
+    assert.equal(page.importRows[1].challenge,'both');
+    assert.ok(page.authRequired && page.needsUnlock);
+    page.unlockPassword = 'second-secret';
+    await page.importCurrent();
     assert.equal(page.password, '');
+    assert.equal(page.unlockPassword, '');
+    assert.equal(page.sourceOrigin(), '');
     assert.equal(page.importRows[2].challenge,'unlock');
     page.beginFileAuth(page.importRows[2]);
     page.unlockPassword = 'unlock';
     await page.importCurrent();
-    assert.deepEqual(calls.map(c => c[0]), ['First','Second','Third','Second','Third']);
+    assert.deepEqual(calls.map(c => c[0]), ['First','Second','Third','Second','Second','Third']);
     assert.deepEqual(calls[3][1], {username:'demo',password:'temporary'});
-    assert.equal(calls[4][1],undefined);
-    assert.equal(calls[4][2],'unlock');
+    assert.deepEqual(calls[4].slice(1),[{username:'demo',password:'temporary'},'second-secret']);
+    assert.equal(calls[5][1],undefined);
+    assert.equal(calls[5][2],'unlock');
     assert.equal(page.retryFiles.size, 0);
     assert.equal(page.importRows.filter(r => r.failed).length, 0);
     assert.doesNotMatch(JSON.stringify(page.importRows), /https:|temporary|unlock/);
@@ -256,6 +342,40 @@ async function run() {
   console.log('PASS trust confirmation preserves the original login attempt while the connection state changes');
   {
     const {page} = fixture();
+    Object.assign(page.config, { chainGroup:true, chainStatus:'extra_security', chainProfileId:'b', chainNode:'3' });
+    const hop = page.profiles[1];
+    page.hopState = { active:0, delays:[56], uploads:[10], downloads:[20], testing:false };
+    assert.deepEqual(page.secondaryView().values, { delays:[56], uploads:[10], downloads:[20] });
+    let q;
+    const reply = {code:0, meta:{index:0, server:{country:'JP'}, exit:{country:'DE',ip:'192.0.2.1'}}};
+    page.controller.diagnostics = async input => {
+      q = JSON.parse(input);
+      return JSON.stringify(reply);
+    };
+    page.vpnStatus = VpnState.Connected;
+    page.flags = [];
+    page.observedExit = '';
+    assert.equal((await page.inspect('locate',0,[],true)).code,0);
+    assert.deepEqual(q,{op:'locate',index:0,sites:[],secondary:true,revision:String(hop.updatedAt)});
+    assert.equal(page.observedExit,reply.meta.exit.ip);
+    assert.deepEqual(page.flags,[], 'never store exit metadata against the main group');
+    page.observedExit = '';
+    hop.protectedConfig = true;
+    await page.inspect('metadata',0,[],true);
+    assert.equal(page.observedExit,'');
+    hop.protectedConfig = false;
+    await page.inspect('metadata',0);
+    assert.equal(page.observedExit,'', 'entry metadata must not supply the displayed exit address');
+    page.controller.diagnostics = async () => {
+      page.profiles[1] = {...hop, updatedAt:hop.updatedAt+1};
+      return JSON.stringify(reply);
+    };
+    assert.equal((await page.inspect('inspectStatus',0,[],true)).code,14);
+    assert.equal(page.observedExit,'');
+    console.log('PASS exit diagnostics separated by group and revision, protected and stale data withheld');
+  }
+  {
+    const {page} = fixture();
     const profile = page.profiles[0];
     profile.nodes = ['🇯🇵 东京 01', '香港 02'];
     profile.selected = '#hdy-auto#';
@@ -278,6 +398,18 @@ async function run() {
     assert.equal(page.activeName(), '东京 01');
     assert.equal(page.activeMode(), '');
     assert.equal(page.activeDescription(), '选择节点，东京 01');
+    page.language = 'en';
+    profile.selected = '#hdy-auto#';
+    page.nodeView.recent = -1;
+    assert.equal(page.activeName(), 'Auto · Round robin');
+    Object.assign(page.config, {chainGroup:true, chainStatus:'extra_security',chainProfileId:'b',chainNode:'#hdy-auto#'});
+    page.hopState = {active:-1};
+    assert.equal(page.displayHop(), 'Auto');
+    assert.equal(page.homeMember(), -1);
+    page.hopState.active = 0;
+    page.profiles[1].nodes = ['自动选择'];
+    assert.equal(page.homeMember(), 0);
+    assert.equal(page.displayHop(), '自动选择', 'do not translate a user-supplied node name');
     console.log('PASS home flag source, title and accessible name follow the selected or latest assigned member');
   }
   {
@@ -405,8 +537,10 @@ async function run() {
     assert.equal(page.saving, false);
     assert.equal(page.writing, false);
     fake.failWrite = false;
-    assert.equal(await page.persistSettings({...next,chainStatus:'extra_security',chainMode:'warp'}), false);
-    assert.equal(items[0].selected, '1');
+    const provider = fixture();
+    provider.page.vpnStatus = VpnState.Idle;
+    assert.equal(await provider.page.persistSettings({...next,chainStatus:'extra_security',chainMode:'warp'}), true);
+    assert.equal(provider.items[0].selected, '#hdy-auto#');
     page.vpnStatus = VpnState.Starting;
     assert.equal(await page.persistSettings(next), false);
     assert.equal(fake.nextSettings, undefined);
@@ -414,7 +548,7 @@ async function run() {
     assert.equal(await page.persistSettings(next), true);
     assert.equal(items[0].selected, '#hdy-auto#');
     assert.deepEqual(restarts, []);
-    console.log('PASS automatic selection rollback, fixed exits, starting and offline changes');
+    console.log('PASS automatic selection rollback, provider selection, starting and offline changes');
   }
   {
     const { page } = fixture();
@@ -512,7 +646,8 @@ async function run() {
     assert.ok(page.saving);
     pending.resolve({ contentChanged: false });
     assert.ok(await page.done);
-    assert.deepEqual(requests, [['a', 'test']]);
+    assert.deepEqual(requests.map(args => args.slice(0, 2)), [['a', 'test']]);
+    assert.ok(requests[0][4] instanceof SubscriptionJob);
     assert.deepEqual(events, [['订阅已更新，共 2 个节点', false]]);
     assert.equal(toasts.at(-1), events[0][0]);
     assert.equal(page.refreshingId, '');
@@ -675,6 +810,10 @@ async function run() {
     assert.equal(page.refreshingId, 'a');
     assert.equal(page.batchRunning, true);
     assert.deepEqual(ids(snapshot), ['a', 'b']);
+    page.sheetVisible = false;
+    page.showPanel(HdyPanel.Updates);
+    assert.ok(page.sheetVisible);
+    assert.equal(page.panel, HdyPanel.Updates);
     await page.batchUpdate(page.profiles);
     assert.equal(requests.length, 1);
     assert.equal(restarts.length, 0);
@@ -685,6 +824,12 @@ async function run() {
     assert.equal(page.batchRunning, false);
     assert.equal(page.refreshingId, '');
     assert.equal(management.updateSummary(page.batchRows), '已更新 2 / 2');
+    // ArkUI captures by-value builder arguments at mount. The open report must
+    // subscribe to replacement snapshots for the summary, progress and list.
+    const builder = index.match(/^  resultList\([\s\S]*?^  }/m)[0];
+    assert.match(builder, /updateSummary\(importing \? this\.importRows : this\.batchRows,/);
+    assert.match(builder, /value: this\.batchRows\.filter\(/);
+    assert.match(builder, /ForEach\(importing \? this\.importRows : this\.batchRows,/);
     assert.deepEqual(restarts, ['session-1']);
     assert.equal(events.filter(([text]) => text.includes('重新连接')).length, 1);
     console.log('PASS sequential remote batch, immutable progress, no duplicate and one restart for both hops');
@@ -771,7 +916,8 @@ async function run() {
     assert.equal(page.inputName, 'Preview');
     assert.deepEqual(imports, []);
     await page.importCurrent();
-    assert.deepEqual(imports, [[link, 'Preview', 'test', false, undefined, '', true]]);
+    assert.deepEqual(imports.map(args => args.slice(0, 7)), [[link, 'Preview', 'test', false, undefined, '', true]]);
+    assert.ok(imports[0][7] instanceof SubscriptionJob);
     assert.equal(page.inputText, '');
     page.showPanel(HdyPanel.Add);
     fake.camera = [{ name: 'Camera', text: link }];
@@ -797,7 +943,7 @@ async function run() {
     const login = { username: 'reader', password: 'test-only' };
     const write = store.importProfile;
     store.importProfile = async (...args) => {
-      if (!args[4]) throw Error('订阅需要用户名和密码');
+      if (!args[4]) throw new report.ProfileAccessError(report.ProfileAccess.Login);
       return write(...args);
     };
     page.showManual(link, 'A');
@@ -808,7 +954,7 @@ async function run() {
     page.username = ' ' + login.username + ' ';
     page.password = login.password;
     await page.importCurrent();
-    assert.deepEqual(imports[0], [link, 'A', 'test', false, login]);
+    assert.deepEqual(imports[0].slice(0, 5), [link, 'A', 'test', false, login]);
     assert.equal(page.username, '');
     assert.equal(page.password, '');
     assert.equal(page.authRequired, false);
@@ -820,6 +966,64 @@ async function run() {
     assert.equal(page.password, '');
     assert.equal(page.authRequired, false);
     console.log('PASS Basic challenge stays on the form and changing the source discards credentials');
+  }
+
+  {
+    const { page, store } = fixture();
+    page.showManual(link, 'A');
+    for (const kind of [report.ProfileAccess.Login, report.ProfileAccess.Password, report.ProfileAccess.WrongPassword]) {
+      const forged = Object.assign(Error(new report.ProfileAccessError(kind).message), {kind});
+      store.importProfile = async () => { throw forged; };
+      await page.importCurrent();
+      assert.equal(page.authRequired, false);
+      assert.equal(page.needsUnlock, false);
+      assert.equal(page.issue, forged.message);
+    }
+    const challenge = new report.ProfileAccessError(report.ProfileAccess.Password);
+    challenge.message = 'PRIVATE_SECRET https://example.invalid';
+    store.importProfile = async () => { throw challenge; };
+    await page.importCurrent();
+    assert.equal(page.needsUnlock, true);
+    assert.equal(page.issue, '未能保存配置，请重试');
+    assert.equal(page.inputText,link);
+    assert.equal(report.profileChallenge(challenge,true),'both');
+    console.log('PASS only typed access errors request credentials, regardless of wording or safe display fallback');
+  }
+  {
+    const { page, store, restarts, stops } = fixture();
+    page.vpnStatus = VpnState.Connected;
+    page.sheetVisible = false;
+    const before = page.profiles;
+    const refresh = store.refresh;
+    const unlock = new report.ProfileAccessError(report.ProfileAccess.Password);
+    store.refresh = async () => { throw Error(unlock.message); };
+    page.refreshProfile('a');
+    assert.equal(await page.done,false);
+    assert.equal(page.sheetVisible,false);
+    store.refresh = async (id,agent,auth,secret) => {
+      if (!secret) throw unlock;
+      if (secret !== 'temporary') throw new report.ProfileAccessError(report.ProfileAccess.WrongPassword);
+      return refresh(id,agent,auth);
+    };
+    page.refreshProfile('a');
+    assert.equal(await page.done,false);
+    assert.equal(page.sheetVisible,true);
+    assert.equal(page.unlockRefresh,'a');
+    assert.equal(page.needsUnlock,true);
+    page.unlockPassword = 'wrong';
+    await page.retryUnlock();
+    assert.equal(page.unlockPassword,'');
+    assert.equal(page.unlockRefresh,'a');
+    assert.deepEqual(page.profiles,before);
+    assert.deepEqual(restarts,[]);
+    assert.deepEqual(stops,[]);
+    page.unlockPassword = 'temporary';
+    await page.retryUnlock();
+    assert.deepEqual(restarts,['session-1']);
+    assert.equal(page.unlockPassword,'');
+    assert.equal(page.unlockRefresh,'');
+    assert.equal(page.sheetVisible,false);
+    console.log('PASS a rejected unlock preserves the active subscription and only a successful retry reconnects');
   }
 
   {

@@ -141,15 +141,7 @@ export struct HdyAutoEditor {
       (this.mode === 'spread' && this.selectedStrategy() !== (this.config.balancerStrategy ?? '')));
   }
 
-  private manualRequired(): boolean {
-    return this.changingMode() && this.config.chainStatus === 'extra_security' &&
-      (this.config.chainMode ?? 'profile') !== 'profile';
-  }
-
   private saveHint(): string {
-    if (this.manualRequired()) {
-      return '服务商作为出口时必须手动选择主节点，请先更改链式代理。';
-    }
     if (this.changingMode()) {
       return this.connected ? '保存后切回自动选择并重新连接。' : '保存后切回自动选择。';
     }
@@ -189,9 +181,6 @@ export struct HdyAutoEditor {
   }
 
   private commit(): void {
-    if (this.manualRequired()) {
-      return;
-    }
     const next = this.draft();
     this.errorText = validateSettings(next, this.selfBundle);
     if (this.errorText) {
@@ -349,7 +338,6 @@ export struct HdyAutoEditor {
       }
       Button('保存')
         .id('hdy-auto-save')
-        .enabled(!this.manualRequired())
         .width('100%')
         .height(48)
         .fontColor($r('app.color.ui_control'))

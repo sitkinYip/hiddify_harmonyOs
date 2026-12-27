@@ -18,13 +18,14 @@ function simulation() {
   const context = { applicationInfo: { name: 'test.local' } };
   const stopAgent = { kind: 'stop' };
   const s = { now: 0, starts: [], stops: [], actions: [], publications: [], cancelledAgents: [],
-    watchers: new Set(), logs: [], cancelled: 0, errors: [] };
+    watchers: new Set(), logs: [], cancelled: 0, errors: [], progressAttempts: [] };
   const failure = code => { throw Object.assign(new Error('PRIVATE'), { code }); };
   const tasks = {
     async getAllContinuousTasks() {
       return [{notificationId:901, continuousTaskId:1, backgroundModes:['dataTransfer']}];
     },
     updateDataTransferProgress(ctx, progress) {
+      s.progressAttempts.push(progress.continuousTaskId);
       if (s.progressError) failure(s.progressError);
       assert.equal(ctx, context);
       s.progress.push(progress);
@@ -97,6 +98,22 @@ function simulation() {
   {
     const s = simulation();
     s.progress = [];
+    s.task.style = { speed: false, names: 'Example · North' };
+    assert.equal(await s.start(), true);
+    assert.equal(s.progress[0].progressInfo.title, 'VPN');
+    assert.match(s.progress[0].progressInfo.fileName, /Example · North/);
+    s.task.style = { speed: true, names: '' };
+    s.advance(0, 0, 0);
+    s.advance(4000, 4096, 8192);
+    await flush();
+    assert.doesNotMatch(s.progress.at(-1).progressInfo.fileName, /Example|North/);
+    assert.match(s.progress.at(-1).progressInfo.title, /KB\/s/);
+    await s.task.close();
+    s.check();
+  }
+  {
+    const s = simulation();
+    s.progress = [];
     assert.equal(await s.start(), true);
     assert.equal(s.progress[0].continuousTaskId, 1);
     assert.equal(s.progress[0].wantAgent.kind, 'stop');
@@ -140,7 +157,7 @@ function simulation() {
     assert.equal(s.publications.length, 0);
     s.check();
     const stalled = simulation();
-    stalled.errors.push(1600004);
+    stalled.errors.push(1600014); // live template refused, rollback must precede any fallback
     stalled.stopError = true;
     assert.equal(await stalled.start(), false);
     assert.equal(stalled.cancelled, 1);
@@ -184,6 +201,104 @@ function simulation() {
     s.check();
   }
   console.log('PASS system live view, original ID, counters, throttling and cancellation');
+  for (const managed of [false, true]) {
+    const s = simulation();
+    if (managed) s.progress = [];
+    assert.equal(await s.start(), true);
+    s.advance(0, 0, 0);
+    const sample = async (code = 0, ms = 3000) => {
+      if (managed) s.progressError = code;
+      else if (code) s.errors.push(code);
+      s.advance(ms, s.now + ms, s.now + ms);
+      await flush();
+    };
+    // A service outage must not stop a working task, switch update API,
+    // or create a notification. A good sample resets the backoff.
+    const temporary = managed ? 9800004 : 1600003;
+    await sample(temporary);
+    assert.deepEqual(s.stops, []);
+    assert.equal(s.cancelled, 0);
+    await sample(managed ? 9800007 : 1600009);
+    await sample();
+    assert.equal(s.cancelled, 0);
+    if (managed) {
+      assert.equal(s.publications.length, 0);
+      assert.deepEqual(s.progress.map(item => item.continuousTaskId), [1, 1]);
+      assert.match(s.progress[1].progressInfo.title, /1000 B\/s/);
+    } else {
+      assert.deepEqual(s.publications.map(item => item.id), [901, 901, 901, 901]);
+      assert.match(s.publications.at(-1).template.data.title, /1000 B\/s/);
+    }
+    const attempts = () => managed ? s.progressAttempts.length : s.publications.length;
+    for (const ms of [3000, 3000, 3000, 6000, 12000, 24000, 30000, 30000]) {
+      const count = attempts();
+      await sample(0, ms - 1);
+      assert.equal(attempts(), count);
+      await sample(temporary, 1);
+      assert.equal(attempts(), count + 1);
+      assert.equal(s.cancelled, 0);
+    }
+    assert.deepEqual(s.stops, []);
+    const count = attempts();
+    s.task.style = { speed:true, names:'Fresh' };
+    await sample(0, 30000);
+    const recovered = managed ? s.progress.at(-1).progressInfo : s.publications.at(-1).template.data;
+    assert.match(recovered.fileName, /Fresh/);
+    assert.match(recovered.title, /1000 B\/s/);
+    await sample();
+    assert.equal(attempts(), count + 2, 'resume the 3-second cadence after recovery');
+    assert.ok(s.progressAttempts.every(id => id === 1));
+    assert.ok(s.publications.every(p => !managed && p.id === 901));
+    assert.equal(s.starts.length, 1);
+    await s.task.close();
+    s.check();
+  }
+  for (const code of [0, 201, 9800005, 9800006, 1600007, 1600004, 1600005, 1600014, 1600020]) {
+    const s = simulation();
+    const managed = [0, 201, 9800005, 9800006].includes(code);
+    if (managed) s.progress = [];
+    assert.ok(await s.start());
+    s.advance(0, 0, 0);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (managed) s.progressError = 9800004;
+      else s.errors.push(1600003);
+      s.advance(3000, attempt, attempt);
+      await flush();
+    }
+    if (!code) s.cancel(1);
+    else if (managed) s.progressError = code;
+    else s.errors.push(code);
+    s.advance(6000, 4, 4);
+    await flush();
+    assert.equal(s.cancelled, 1);
+    s.progressError = 0;
+    s.advance(60000, 5, 5);
+    await flush();
+    assert.equal(s.progressAttempts.length + s.publications.length, code ? 5 : 4);
+    assert.equal(s.starts.length, 1);
+    assert.deepEqual(s.stops, code ? [1] : []);
+    s.check();
+  }
+  for (const reason of ['dismiss', 'missing', 'disabled']) {
+    const s = simulation();
+    assert.ok(await s.start());
+    s.errors.push(1600003);
+    s.advance(3000, 1, 1);
+    await flush();
+    assert.equal(s.cancelled, 0);
+    if (reason === 'dismiss') s.cancel(1);
+    else s.errors.push(reason === 'missing' ? 1600007 : 1600004);
+    s.advance(3000, 2, 2);
+    await flush();
+    s.advance(3000, 3, 3);
+    await flush();
+    assert.equal(s.cancelled, 1);
+    assert.deepEqual(s.stops, reason === 'dismiss' ? [] : [1]);
+    assert.equal(s.publications.length, reason === 'dismiss' ? 2 : 3);
+    assert.equal(s.starts.length, 1);
+    s.check();
+  }
+  console.log('PASS capped transfer backoff, latest sample, recovery, cancellation and permission revocation');
   for (const flag of ['agentError', 'subscribeError', 'startError', 'updateError', 'missing']) {
     const s = simulation();
     s[flag] = true;
@@ -191,8 +306,22 @@ function simulation() {
     if (flag === 'missing') s.errors.push(1600007);
     assert.equal(await s.start(), false);
     await s.task.close();
-    assert.equal(s.cancelled, flag === 'missing' ? 1 : 0);
+    assert.equal(s.cancelled, flag === 'missing' || flag === 'updateError' ? 1 : 0);
     assert.equal(s.stops.length, s.publications.length);
+    s.check();
+  }
+  for (const code of [201, 1600005, 1600020]) {
+    const s = simulation();
+    if (code === 201) {
+      s.progress = [];
+      s.progressError = code;
+    } else {
+      s.errors.push(code);
+    }
+    assert.equal(await s.start(), false);
+    await s.task.close();
+    assert.equal(s.cancelled, 1, 'do not fall back to a new notification after an explicit denial');
+    assert.equal(s.publications.length, code === 201 ? 0 : 1);
     s.check();
   }
   {

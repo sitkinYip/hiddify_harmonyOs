@@ -1,4 +1,8 @@
 interface HiddifyNative {
+  /** VPN extension only. Register before starting the tunnel. Return an empty string on an unknown owner. */
+  registerOwnerFinder(callback: (protocol: number, localAddress: string, localPort: number,
+    remoteAddress: string, remotePort: number) => string): boolean;
+  unregisterOwnerFinder(): void;
   /** Only during the temporary read grant from a successful system PasteButton click. */
   readPaste(): Promise<string[]>;
   /** Runs the isolated Go packet test. Only 42 means the check passed. */

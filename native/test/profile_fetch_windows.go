@@ -8,11 +8,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/hiddify/hiddify-core/v2/confenc"
 )
 
 func testProfileFetch() error {
+	if err := testCancelProfileFetch(); err != nil {
+		return err
+	}
 	var hits atomic.Int32
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -77,5 +81,57 @@ func testProfileFetch() error {
 		}
 	}
 	fmt.Fprintln(output, "Profile fallback download, redirect/credential isolation and standalone HTTP(S) proxies passed")
+	return nil
+}
+
+func testCancelProfileFetch() error {
+	started := make(chan struct{}, 8)
+	closed := make(chan struct{}, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			closed <- struct{}{}
+		case <-time.After(4 * time.Second):
+			fmt.Fprint(w, "unexpected late result")
+		}
+	}))
+	defer server.Close()
+	commandFor := func(op, id string) status {
+		body, _ := json.Marshal(fields{"source": server.URL, "agent": "Fixture"})
+		raw, _ := json.Marshal(request{Op: op, ID: id, Content: string(body)})
+		return command(string(raw))
+	}
+	commandFor("profileFetchCancel", "cancel-before")
+	if commandFor("profileFetch", "cancel-before").Code == 0 || len(started) != 0 {
+		return errors.New("cancelled subscription started")
+	}
+	for _, id := range []string{"in-flight", "new-attempt"} {
+		done := make(chan status, 1)
+		go func() { done <- commandFor("profileFetch", id) }()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			return errors.New("subscription never reached test server")
+		}
+		if commandFor("profileFetch", id).Code == 0 {
+			return errors.New("duplicate download accepted")
+		}
+		commandFor("profileFetchCancel", id)
+		select {
+		case result := <-done:
+			if result.Fetch != nil || result.Code == 0 {
+				return errors.New("cancelled fetch delivered a reply")
+			}
+		case <-time.After(2 * time.Second):
+			return errors.New("subscription cancellation timed out")
+		}
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			return errors.New("cancelled request kept its connection")
+		}
+	}
+	fmt.Fprintln(output, "Subscription cancellation before and during download, duplicate ID rejection and cleanup passed")
 	return nil
 }

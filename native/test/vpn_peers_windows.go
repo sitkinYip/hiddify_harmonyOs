@@ -23,6 +23,9 @@ import (
 	"net/netip"
 	"time"
 
+	awgconn "github.com/amnezia-vpn/amneziawg-go/v3/conn"
+	awgdevice "github.com/amnezia-vpn/amneziawg-go/v3/device"
+	awgtuntest "github.com/amnezia-vpn/amneziawg-go/v3/tun/tuntest"
 	boxTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
 	ovpn "github.com/sagernet/sing-openvpn"
@@ -36,7 +39,7 @@ import (
 )
 
 func testVPNPeers(dir string, output io.Writer) error {
-	for _, kind := range []string{"wireguard", "sstp-client", "openvpn-client"} {
+	for _, kind := range []string{"wireguard", "awg", "sstp-client", "openvpn-client"} {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		err := testVPNPeer(ctx, dir, kind)
 		cancel()
@@ -49,8 +52,8 @@ func testVPNPeers(dir string, output io.Writer) error {
 }
 
 func testVPNPeer(ctx context.Context, dir, kind string) error {
-	if kind == "wireguard" {
-		return testWGPeer(ctx, dir)
+	if kind == "wireguard" || kind == "awg" {
+		return testWGPeer(ctx, dir, kind)
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -213,7 +216,39 @@ func (b *vpnLocalBind) Send(packets [][]byte, ep conn.Endpoint) error {
 	return nil
 }
 
-func testWGPeer(ctx context.Context, dir string) error {
+// The AWG device uses different Go endpoint types. Adapt the single-packet
+// callbacks, keeping the same restricted socket and loopback-only send path.
+type vpnAWGBind struct{ *vpnLocalBind }
+
+func (b *vpnAWGBind) Open(port uint16) ([]awgconn.ReceiveFunc, uint16, error) {
+	reads, port, err := b.vpnLocalBind.Open(port)
+	if err != nil {
+		return nil, 0, err
+	}
+	read := func(packets [][]byte, sizes []int, eps []awgconn.Endpoint) (int, error) {
+		var src [1]conn.Endpoint
+		n, err := reads[0](packets, sizes, src[:])
+		if n == 1 {
+			eps[0] = &awgconn.StdNetEndpoint{AddrPort: src[0].(*conn.StdNetEndpoint).AddrPort}
+		}
+		return n, err
+	}
+	return []awgconn.ReceiveFunc{read}, port, nil
+}
+
+func (*vpnAWGBind) ParseEndpoint(s string) (awgconn.Endpoint, error) {
+	addr, err := netip.ParseAddrPort(s)
+	if err != nil || !addr.Addr().IsLoopback() {
+		return nil, errors.New("unexpected AWG peer")
+	}
+	return &awgconn.StdNetEndpoint{AddrPort: addr}, nil
+}
+
+func (b *vpnAWGBind) Send(packets [][]byte, ep awgconn.Endpoint) error {
+	return b.vpnLocalBind.Send(packets, &conn.StdNetEndpoint{AddrPort: ep.(*awgconn.StdNetEndpoint).AddrPort})
+}
+
+func testWGPeer(ctx context.Context, dir, kind string) error {
 	server, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -222,12 +257,29 @@ func testWGPeer(ctx context.Context, dir string) error {
 	if err != nil {
 		return err
 	}
-	ch := tuntest.NewChannelTUN()
 	bind := &vpnLocalBind{Bind: conn.NewStdNetBind()}
-	dev := device.NewDevice(ch.TUN(), bind, device.NewLogger(device.LogLevelSilent, ""))
+	var dev interface {
+		IpcSet(string) error
+		Up() error
+		Close()
+	}
+	var inbound, outbound chan []byte
+	extra := ""
+	if kind == "awg" {
+		ch := awgtuntest.NewChannelTUN()
+		inbound, outbound = ch.Inbound, ch.Outbound
+		dev = awgdevice.NewDevice(ch.TUN(), &vpnAWGBind{bind}, awgdevice.NewLogger(awgdevice.LogLevelSilent, ""))
+		// Use the upstream AWG test's non-default handshake parameters on both
+		// peers so an accidental fallback to ordinary WireGuard cannot pass.
+		extra = "s1=15\ns2=18\n"
+	} else {
+		ch := tuntest.NewChannelTUN()
+		inbound, outbound = ch.Inbound, ch.Outbound
+		dev = device.NewDevice(ch.TUN(), bind, device.NewLogger(device.LogLevelSilent, ""))
+	}
 	defer dev.Close()
-	if err := dev.IpcSet(fmt.Sprintf("private_key=%x\npublic_key=%x\nallowed_ip=10.8.0.2/32\n", server.Bytes(), client.PublicKey().Bytes())); err != nil {
-		return errors.New("WireGuard fixture configuration failed")
+	if err := dev.IpcSet(fmt.Sprintf("private_key=%x\n%spublic_key=%x\nallowed_ip=10.8.0.2/32\n", server.Bytes(), extra, client.PublicKey().Bytes())); err != nil {
+		return errors.New("peer fixture configuration failed")
 	}
 	if err := dev.Up(); err != nil {
 		return err
@@ -235,7 +287,10 @@ func testWGPeer(ctx context.Context, dir string) error {
 	peer := fields{"address": "127.0.0.1", "port": bind.socket.LocalAddr().(*net.UDPAddr).Port, "public_key": base64.StdEncoding.EncodeToString(server.PublicKey().Bytes()), "allowed_ips": []string{"0.0.0.0/0"}}
 	// This peer only echoes our UDP token. A startup MTU probe would race
 	// the first dial's bind change with its own handshake on the old socket.
-	endpoint := fields{"type": "wireguard", "tag": "fixture", "mtu_discovery": false, "address": []string{"10.8.0.2/32"}, "private_key": base64.StdEncoding.EncodeToString(client.Bytes()), "peers": []fields{peer}}
+	endpoint := fields{"type": kind, "tag": "fixture", "mtu_discovery": false, "address": []string{"10.8.0.2/32"}, "private_key": base64.StdEncoding.EncodeToString(client.Bytes()), "peers": []fields{peer}}
+	if kind == "awg" {
+		endpoint["awg"] = fields{"s1": 15, "s2": 18}
+	}
 	retries := 0
 	return vpnExchange(ctx, dir, endpoint, func() ([]byte, error) {
 		var retry <-chan time.Time
@@ -243,7 +298,7 @@ func testWGPeer(ctx context.Context, dir string) error {
 			retry = time.After(200 * time.Millisecond)
 		}
 		select {
-		case packet := <-ch.Inbound:
+		case packet := <-inbound:
 			return packet, nil
 		case <-retry:
 			// The userspace stack can accept a write before the peer has
@@ -255,7 +310,7 @@ func testWGPeer(ctx context.Context, dir string) error {
 		}
 	}, func(reply []byte) error {
 		select {
-		case ch.Outbound <- reply:
+		case outbound <- reply:
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()

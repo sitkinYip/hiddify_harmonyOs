@@ -96,6 +96,10 @@ function testValidation(store) {
   const valid = patch => validateSettings({ ...defaultSettings(), ...patch }, self);
   assert.equal(valid({}), '');
   assert.equal(defaultSettings().haptics, false);
+  assert.equal(defaultSettings().memoryLimit, false);
+  assert.equal(valid({ theme: 'black', memoryLimit: true }), '');
+  assert.notEqual(valid({ memoryLimit: 'true' }), '');
+  assert.equal(store.effectiveSettings({ ...defaultSettings(), memoryLimit: true }).memoryLimit, true);
   assert.equal(store.localProxyOpen(defaultSettings()), false);
   const sharing = { ...defaultSettings(), serviceMode: 'proxy', lanSharingPassword: 'fixture',
     localProxyAuth: true, allowConnectionFromLan: true, lanSharingAllowedIps: ['192.0.2.8', 'fd00::/8'] };
@@ -505,13 +509,10 @@ function testAutoEditor(store) {
   assert.equal(noProfile.saveHint(), '');
   const provider = open({ ...plain, chainMode: 'psiphon', chainStatus: 'extra_security', chainConsent: 'psiphon' });
   provider.chooseMode('speed');
-  assert.equal(provider.manualRequired(), true);
-  assert.match(provider.saveHint(), /手动选择主节点/);
+  assert.match(provider.saveHint(), /自动选择/);
   provider.commit();
-  assert.equal(provider.dialog, undefined);
-  assert.equal(provider.saved, undefined);
+  assert.ok(provider.dialog || provider.saved?.autoMode === 'speed');
   provider.chooseMode('lowest');
-  assert.equal(provider.manualRequired(), false);
   provider.commit();
   assert.equal(provider.saved.autoMode, 'lowest');
   defaults.setIntervalText('600', true);
@@ -693,7 +694,7 @@ function testProviders(store) {
   const loadComponent = (name, marker, config, direction) => {
     const file = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/settings', name + '.ets'), 'utf8');
     const code = file.slice(0, file.indexOf(marker)).replace('@Component', '')
-      .replace('export struct', 'export class').replace(/@(Prop|State) /g, '') + '\n}';
+      .replace('export struct', 'export class').replace(/@(Prop|State|Link) /g, '') + '\n}';
     const mod = {};
     const imports = { './ProviderOptions': provider, './SettingsStore': store,
       '../components/Material': { nodeMaterial: () => undefined }, '../profiles/ProfileStore': { AUTO_NODE: '#hdy-auto#' } };
@@ -776,7 +777,7 @@ function testProviders(store) {
       assert.ok(validateSettings({ ...choice, chainMode: 'profile', chainProfileId: 'pair', chainNode: 'b' }, self));
     }
     assert.equal(validateChainSelection(front, main, auto, []), '');
-    assert.ok(validateChainSelection(exit, main, auto, []));
+    assert.equal(validateChainSelection(exit, main, auto, []), '');
   }
   const psiphon = { ...plain, chainMode: 'psiphon', chainStatus: 'unblocker', chainConsent: 'psiphon' };
   for (const psiphonRegion of ['', 'AT', 'US', 'JP']) {
@@ -839,7 +840,11 @@ async function testStorage(state) {
   state.locked = true;
   await assert.rejects(ui.loadSettings(context), { message: '无法打开设置库，请解锁设备后重试' });
   state.locked = false;
-  const [first, second] = await Promise.all([ui.loadSettings(context), ui.loadSettings(context)]);
+  let newInstall = false;
+  const [first, second] = await Promise.all([
+    ui.loadSettings(context, () => { newInstall = true; }), ui.loadSettings(context)
+  ]);
+  assert.equal(newInstall, true);
   assert.deepEqual(first, ui.defaultSettings());
   assert.equal(state.opens.length, 2);
   assert.deepEqual(state.opens[1], { name: 'settings.db', securityLevel: 3, encrypt: true });
@@ -873,7 +878,7 @@ async function testStorage(state) {
   const duringConnect = { ...first, bestIndex: 2 };
   await ui.saveSettings(context, duringConnect);
   assert.equal(duringConnect.bestIndex, 2);
-  assert.deepEqual(await extension.loadSettings(context), first);
+  assert.deepEqual(await extension.loadSettings(context, () => assert.fail('saved settings must skip onboarding')), first);
   const updated = ui.copySettings(first);
   updated.rules.reverse();
   updated.rules[1].enabled = false;
@@ -882,6 +887,19 @@ async function testStorage(state) {
   assert.equal(first.rules[0].enabled, true);
   await ui.saveSettings(context, updated);
   assert.deepEqual(await extension.loadSettings(context), updated);
+  const packageName = 'org.example.scoped';
+  const scoped = {...updated,rules:[{...b,packageNames:[packageName]},a]};
+  const conflict = {...scoped,appMode:'exclude',apps:[packageName]};
+  await assert.rejects(ui.saveSettings(context, conflict), /VPN.*停用/);
+  await assert.rejects(ui.saveSettings(context, {...conflict,appMode:'include',apps:['org.example.other']}), /VPN.*停用/);
+  assert.deepEqual(await extension.loadSettings(context),updated);
+  state.db.prepare('UPDATE settings SET payload=? WHERE id=1').run(JSON.stringify(conflict));
+  const loadedConflict = await ui.loadSettings(context);
+  assert.deepEqual(loadedConflict,conflict);
+  assert.match(ui.sourcePolicyIssue(loadedConflict),/VPN/);
+  await ui.saveSettings(context,{...loadedConflict,appMode:'include'});
+  assert.deepEqual((await extension.loadSettings(context)).rules,scoped.rules);
+  await ui.saveSettings(context,updated);
   await assert.rejects(ui.saveSettings(context, { ...updated, fakeDns: 'true' }), /开关/);
   await assert.rejects(ui.saveSettings(context, { ...updated, killSwitchHold: 'false' }), /断网保护/);
   await assert.rejects(ui.saveSettings(context, { ...updated, dnsStrategy: 'autO' }), /优先级/);

@@ -30,12 +30,21 @@ class Owner {
     this.path = pathFor(filesDir, session);
   }
 
-  async listen(): Promise<void> {
+  async listen(onLost: () => void): Promise<void> {
     try {
       this.server = socket.constructLocalSocketServerInstance();
       this.server.on('connect', (peer: socket.LocalSocketConnection) => {
         if (owner === this && !this.peer) {
           this.peer = peer;
+          try {
+            peer.on('close', (): void => {
+              if (owner === this && this.peer === peer) {
+                onLost();
+              }
+            });
+          } catch {
+            hilog.warn(0, 'Hiddify', 'VPN peer monitor unavailable');
+          }
         } else {
           peer.close().catch(() => {});
         }
@@ -63,11 +72,11 @@ class Owner {
 
 let owner: Owner | undefined = undefined;
 
-export async function holdOwner(filesDir: string, session: string): Promise<void> {
+export async function holdOwner(filesDir: string, session: string, onLost: () => void): Promise<void> {
   releaseOwner();
   const instance = new Owner(filesDir, session);
   owner = instance;
-  await instance.listen();
+  await instance.listen(onLost);
   if (instance !== owner) {
     instance.close();
   }

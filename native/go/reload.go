@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/hiddify/hiddify-core/v2/config"
@@ -48,6 +49,12 @@ func reloadPolicy(raw string) int {
 	c, p := active.nodes, active.proxies
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The extension's UID snapshot and the router's owner cache both belong
+	// to one VPN generation. The upstream search level can only increase.
+	if !slices.Equal(next.ownerPackages(), c.settings.ownerPackages()) ||
+		(p.owner != nil && p.owner != currentOwner.Load()) {
+		return rebuildRequired
+	}
 	if next.usesProvider() || next.ChainContent != "" || next.useFakeDNS() != c.settings.useFakeDNS() ||
 		next.bootstrapStrategy() != c.settings.bootstrapStrategy() ||
 		!reflect.DeepEqual(next.ruleFilters(), c.settings.ruleFilters()) ||

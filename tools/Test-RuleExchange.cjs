@@ -340,6 +340,200 @@ async function checkStaging() {
   console.log('PASS delayed downloads, redacted host, deduplication and rollback on failure or close');
 }
 
+async function checkSourceRules() {
+  const names = ['org.example.alpha', 'org.example.beta'];
+  const scoped = { 2:true, 3:'Scoped', 4:3, 6:names };
+  const aliases = ['6', 'package_name', 'package_names', 'packageNames'];
+  for (const field of aliases) {
+    const plan = await preview(file({ 2:true, 3:'Scoped', 4:3, [field]:names }));
+    const item = plan.items[0];
+    assert.equal(item.enabled,false);
+    assert.equal(item.rule.enabled,false);
+    assert.deepEqual(item.rule.packageNames,names);
+    const config = exchange.applyRoutes(base, plan, [], true);
+    valid(config);
+    const rule = config.rules[0];
+    model.setRouteEnabled(config,item.key,true);
+    assert.equal(rule.enabled,false);
+    const clone = settings.copySettings(config);
+    clone.rules[0].packageNames.pop();
+    assert.deepEqual(rule.packageNames,names);
+    const json = exchange.exportRoutes(config,false);
+    assert.deepEqual(JSON.parse(json)['1'][0]['6'],names);
+    assert.doesNotMatch(json,/tokenId|uid|issuedAt/i);
+    assert.deepEqual((await preview(exchange.exportRoutes(config,true))).items[0].rule.packageNames,names);
+    rule.enabled = true;
+    assert.match(settings.validateSettings({...config,serviceMode:'proxy'},self),/VPN/);
+    assert.match(settings.validateSettings(config,names[0]),/本身/);
+    assert.deepEqual(settings.effectiveSettings(config).rules[0].packageNames,names);
+    valid(config);
+  }
+  const url = 'https://example.invalid/scoped.srs';
+  const plan = await preview(file({...scoped,5:[url]}));
+  const staged = [{url,file:'custom-source.srs',name:'set',enabled:false,outbound:'proxy'}];
+  plan.items[0].rule.enabled = true; // Applying a modified preview must still require review.
+  const config = exchange.applyRoutes(base,plan,staged,false);
+  valid(config);
+  assert.equal(config.rules.length,1);
+  assert.equal(config.ruleSets[0].enabled,false);
+  assert.equal(config.rules[0].enabled,false);
+  assert.deepEqual(config.rules[0].ruleSets,['custom-source.srs']);
+  assert.deepEqual(config.rules[0].packageNames,names);
+  for (const invalid of [{4:1},{4:2},{12:[4]},{19:'blocked filter'},{7:['foo']},{8:['path']},{6:['*']},{6:[11]},
+    {6:['com.sitkinyip.hiddify']},{6:[names[1],names[1]]},{6:null},{6:[]},{6:'bad'},{6:['bad name']},
+    {6:Array.from({length:257},(_,i)=>'org.example.'+i)},{3:'builtin:blockAds'},
+    {3:'builtin:appleDirect',6:[],7:['foo']},{18:['(']},{packageNames:names},{uid:[42]}]) {
+    await assert.rejects(preview(file({...scoped,...invalid})));
+  }
+  const p = await preview(file({...scoped,4:'proxy',9:1,10:['443'],15:['example.invalid']}));
+  assert.equal(p.items[0].rule.network,'tcp');
+  assert.deepEqual(p.items[0].rule.ports,['443']);
+  assert.deepEqual(p.items[0].rule.domains,['example.invalid']);
+  const page = component('settings/SettingsPage', ['edit','toggleRule']);
+  Object.assign(page,{config,navigate(section){this.section=section;},publish(){assert.fail('enabling requires review');}});
+  page.toggleRule('rule:'+config.rules[0].id,true);
+  assert.equal(page.section,'rule');
+  assert.equal(page.enablingSource,true);
+  assert.equal(config.rules[0].enabled,false);
+  const rows = [{bundleName:names[0],label:'示例应用',available:true}];
+  assert.equal(model.sourceRows(rows,names,'示例')[0].bundleName,names[0]);
+  assert.equal(model.sourceRows(rows,names,'ALPHA')[0].bundleName,names[0]);
+  assert.equal(model.sourceRows(rows,names,'')[0].available,false);
+  assert.equal(model.sourceRows(rows,names,'other').length,0);
+  const live = [{bundleName:names[0],uid:42,accessTokenId:77,issuedAt:Date.now()}];
+  let snapshot = live;
+  let expiry, granted = true, closed = 0, commits = [];
+  const editor = component('settings/RuleEditor',['verifySources','toggleSource','updateSources','loadSources','commit'],{
+    ownerBindingsExpiry: bs => bs.length ? bs[0].issuedAt+86400000 : 0,
+    loadOwnerBindings:async()=>snapshot,ownerBundle:bs=>granted ? bs[0].bundleName : '',
+    CatalogStore:class {
+      async load() { return {apps:rows.concat([{bundleName:names[1],label:'Unverified'}])}; }
+      async close() { closed++; }
+    },
+    setTimeout(fn) { expiry = fn; return 1; },clearTimeout(){},
+    ruleMatches:async()=>[]
+  });
+  Object.assign(editor,{vpnMode:true, appMode:'all', apps:[], bindings:live, loadingSources:false, packages:[], available:rows,schedule(){},
+    actionKey:'block', sourceQuery:'',getUIContext:()=>({getHostContext:()=>({filesDir:'local'})})});
+  await editor.loadSources();
+  assert.equal(closed,1);
+  assert.deepEqual(editor.sourceResults,rows);
+  for (const [mode,other] of [['include',names[1]],['exclude',names[0]]]) {
+    editor.appMode = mode;
+    editor.apps = [other];
+    editor.toggleSource(rows[0]);
+    assert.deepEqual(editor.packages,[]);
+    assert.match(editor.errorText,/纳入 VPN/);
+    assert.match(await editor.verifySources([names[0]]),/纳入 VPN/);
+  }
+  editor.appMode = 'all';
+  editor.toggleSource({bundleName:names[1],available:true});
+  assert.deepEqual(editor.packages,[]);
+  editor.toggleSource(rows[0]);
+  assert.equal(await editor.verifySources(editor.packages),'');
+  assert.match(await editor.verifySources(names),/失效/);
+  Object.assign(editor, {initial:config.rules[0],enablingSource:true,ruleName:'Reviewed',netKey:'all',picked:[],
+    mode:'all',filter:'',domains:'',suffixes:'',keywords:'',cidrs:'',expressions:'',sourceIps:'',sourcePorts:'',
+    protocols:'',ports:'',onCommit:rule=>commits.push(rule)});
+  granted = false;
+  await editor.commit();
+  assert.match(editor.errorText,/失效/);
+  assert.equal(commits.length,0);
+  granted = true;
+  await editor.commit();
+  assert.deepEqual(commits[0].packageNames,[names[0]]);
+  assert.equal(commits[0].enabled,true);
+  assert.doesNotMatch(JSON.stringify(commits),/uid|accessToken|issuedAt/i);
+  Object.assign(editor,{mode:'contains',filter:'missing',actionKey:'proxy'});
+  await editor.commit();
+  assert.match(editor.errorText,/匹配到节点/);
+  assert.equal(commits.length,1);
+  Object.assign(editor,{mode:'all',filter:'',actionKey:'block'});
+  for (const diff of [{uid:43},{accessTokenId:78},{issuedAt:Date.now()-86400001}]) {
+    snapshot = [{...live[0],...diff}];
+    assert.match(await editor.verifySources(editor.packages),/失效/);
+  }
+  snapshot = [];
+  assert.match(await editor.verifySources(editor.packages),/失效/);
+  expiry();
+  assert.match(editor.sourceNotice,/过期/);
+  assert.equal(editor.sourceResults[0].available,false);
+  editor.toggleSource(editor.sourceResults[0]);
+  assert.deepEqual(editor.packages,[]);
+  editor.domains = 'test.invalid';
+  await editor.commit();
+  assert.match(editor.errorText,/核对来源/);
+  assert.equal(commits.length,1);
+  console.log('PASS source apps, explicit local review, independent package conditions, expiry and transfer isolation');
+}
+
+async function checkSourcePolicy() {
+  const routing = load('settings/AppRouting');
+  const source = 'org.example.source';
+  const other = 'org.example.other';
+  const rule = {...settings.newRule(), name:'Scoped', packageNames:[source], outbound:'block'};
+  const active = {...base, rules:[rule]};
+  const list = routing.appLists(active);
+  list.mode = 'exclude';
+  list.exclude.selected = [source];
+  const excluded = routing.applyAppLists(active,list,true);
+  const paused = routing.applyAppLists(active,list,false);
+  valid(paused);
+  assert.equal(settings.sourcePolicyIssue(paused),'');
+  for (const patch of [excluded, {...active,appMode:'include',apps:[other]},
+      {...active,rules:[{...rule,packageNames:[source,other]}],appMode:'include',apps:[source]}]) {
+    assert.match(settings.sourcePolicyIssue(patch),/Scoped.*VPN.*停用/);
+    assert.match(settings.validateSettings(patch,self),/VPN.*停用/);
+    valid({...patch,rules:[{...rule,enabled:false}]});
+    valid({...patch,rules:[{...rule,packageNames:undefined,ports:['443']}]});
+  }
+  list.exclude.selected = [other];
+  valid(routing.applyAppLists(active,list,true));
+  list.mode = 'include';
+  list.include.selected = [source];
+  valid(routing.applyAppLists(active,list,true));
+  list.include.selected = [other];
+  list.recommended = [source];
+  list.source = 'hiddify';
+  valid(routing.applyAppLists(active,list,true));
+  list.include.deselected = [source];
+  const missing = routing.applyAppLists(active,list,true);
+  assert.match(settings.validateSettings(missing,self),/VPN/);
+  const page = component('settings/SettingsPage',['publish']);
+  let writes = 0;
+  Object.assign(page,{selfBundle:self,persist(){writes++;}});
+  page.publish(excluded,true);
+  assert.equal(writes,0);
+  assert.match(page.errorText,/VPN/);
+  page.publish(missing,true);
+  assert.equal(writes,0);
+  page.publish(paused,true);
+  assert.equal(writes,1);
+  let expiry, loads = 0;
+  const rows = component('settings/SettingsPage',['stopSourceCheck','checkSources','sourceWarning'],{
+    loadOwnerBindings:async()=>{ loads++; return [{bundleName:source,uid:42,issuedAt:Date.now()}]; },
+    ownerBundle:b=>b[0].bundleName,ownerBindingsExpiry:b=>b[0].issuedAt+86400000,
+    setTimeout(fn) { expiry=fn; return 7; },clearTimeout(){}
+  });
+  Object.assign(rows, {config:base,sourceEpoch:0,getUIContext:()=>({getHostContext:()=>({filesDir:'local'})})});
+  await rows.checkSources();
+  assert.equal(loads,0);
+  rows.config = active;
+  const item = {enabled:true,rule};
+  await rows.checkSources();
+  assert.equal(rows.sourceWarning(item),'');
+  const previous = expiry;
+  await rows.checkSources();
+  previous();
+  assert.equal(rows.sourceWarning(item),'');
+  expiry();
+  assert.match(rows.sourceWarning(item),/24 小时.*电脑/);
+  assert.equal(rows.sourceWarning({...item,enabled:false}),'');
+  rows.config = missing;
+  assert.match(rows.sourceWarning(item),/VPN.*停用/);
+  console.log('PASS VPN scope conflict prevention in both editors, active lists, disabled rules and live expiry notices');
+}
+
 async function checkInvalid() {
   for (const bad of [null, [], { ...row, 4: 9 }, { ...row, 12: [6] }, { ...row, 5: ['http://example.invalid'] },
     { ...row, 5: ['https://u:p@example.invalid'] }, { ...row, 5: ['local:../../private'] },
@@ -368,6 +562,8 @@ async function checkInvalid() {
   await checkFormats();
   await checkActions(await checkRoundTrip());
   await checkRegions();
+  await checkSourceRules();
+  await checkSourcePolicy();
   await checkStaging();
   await checkInvalid();
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -84,10 +84,11 @@ func routeRequest(q request) *hcore.RouteTestRequest {
 		}
 		host = plain
 	}
-	return &hcore.RouteTestRequest{Target: host, Process: process, Port: uint32(port), Network: network}
+	return &hcore.RouteTestRequest{Target: host, Process: ownerToken(process), Port: uint32(port), Network: network}
 }
 
 func routeLabel(index int32, rule, action string) string {
+	rule = displayRule(rule)
 	value := fmt.Sprintf("[%d] %s => %s", index, rule, action)
 	if strings.Contains(value, "://") || strings.ContainsAny(value, "@?#") ||
 		strings.IndexFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.In(r, unicode.Cf) }) >= 0 {

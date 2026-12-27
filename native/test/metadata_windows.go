@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"reflect"
 	"os"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -88,7 +88,7 @@ func testMetadata() error {
 	}
 	for _, hidden := range []bool{false, true} {
 		answer := query(request{Op: "metadata", Index: 0, Content: profile, Hidden: hidden})
-		if answer.Code != ok || answer.Meta == nil || answer.Meta.Protocol != "http" || answer.Meta.Warning != "insecure" {
+		if answer.Code != ok || answer.Meta == nil || answer.Meta.Protocol != "http" || answer.Meta.Warning != "insecure" || answer.Meta.Reason != "plaintext" {
 			return errors.New("missing offline metadata")
 		}
 		data, _ := json.Marshal(answer)

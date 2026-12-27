@@ -2,7 +2,7 @@ import { uiMaterial } from '@kit.ArkUI';
 import { NodeView } from '../profiles/NodeSession';
 import { VpnProfile } from '../profiles/ProfileStore';
 import { addressKinds, InfoReply, issueLabel, infoError, NodeAddress, NodeInfo, ServiceResult, serviceName, serviceReason, serviceResult,
-  SITE_IDS, statusDelay } from '../profiles/NodeDiagnostics';
+  SITE_IDS, statusDelay, warningLabel } from '../profiles/NodeDiagnostics';
 import { HdyNodeIcon } from './HdyNodeIcon';
 import { nodeLabel } from './NodeRegion';
 import { nodeMaterial } from './Material';
@@ -34,6 +34,8 @@ export struct HdyNodeInfo {
   @Prop @Watch('visibleChanged') foreground: boolean;
   @Prop label: string;
   @Prop selectServices: boolean = false;
+  @Prop secondary: boolean = false;
+  @Prop isExit: boolean = true;
   request: (op: string, index: number, sites: string[]) => Promise<InfoReply> =
     (_op: string, _index: number, _sites: string[]): Promise<InfoReply> => Promise.resolve({ code: 19 } as InfoReply);
   action: (op: string, index: number, plan?: SpeedPlan) => void = (_op: string, _index: number): void => {};
@@ -195,7 +197,7 @@ export struct HdyNodeInfo {
     }
     .layoutWeight(1).padding({ top: 14, bottom: 14 }).borderRadius(16)
     .backgroundColor(this.surface ? Color.Transparent : $r('app.color.ui_container')).systemMaterial(this.surface)
-    .enabled(!this.view.testing && this.current() >= 0)
+    .enabled((!this.secondary || this.online) && !this.view.testing && this.current() >= 0)
     .id('hdy-info-' + op)
     .onClick((): void => {
       if (op === 'ping') {
@@ -292,7 +294,7 @@ export struct HdyNodeInfo {
             .fontSize(14).fontColor($r('app.color.ui_error')).id('hdy-info-error')
         }
         if (this.info?.warning === 'insecure') {
-          Text('该节点未启用安全验证，请确认服务器可信。').fontColor($r('app.color.ui_error')).fontSize(14)
+          Text(warningLabel(this.info?.reason || 'insecure') + '，请确认服务器可信。').fontColor($r('app.color.ui_error')).fontSize(14)
         }
         if (this.info?.upgrade) {
           Text('REALITY 服务器需要升级' + (this.info.removeAt > 0 ?
@@ -320,6 +322,8 @@ export struct HdyNodeInfo {
             .onClick((): void => { this.run('inspectCancel'); })
         }
       }.height(48)
+    } else if (this.secondary && !this.isExit) {
+      Text('前置节点只测延迟与带宽，出口检测请选主节点').fontSize(14).fontColor($r('app.color.ui_secondary'))
     } else if (this.online) {
       Row({ space: 10 }) {
         Button('服务可用性').id('hdy-info-services').height(48).layoutWeight(1)

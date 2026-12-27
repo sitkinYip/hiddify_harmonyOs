@@ -3,10 +3,10 @@ import { HdyProviderFields } from './ProviderFields';
 import { REGION_KEYS as REGIONS } from './ProviderOptions';
 
 // Hiddify App: lib/core/model/constants.dart. Hyperlink opens the browser only on tap.
-const WARP_TERMS: string = 'https://www.cloudflare.com/application/terms/';
-const WARP_PRIVACY: string = 'https://www.cloudflare.com/application/privacypolicy/';
-const PSIPHON_TERMS: string = 'https://psiphon.ca/en/license.html';
-const PSIPHON_PRIVACY: string = 'https://psiphon.ca/en/privacy.html';
+export const WARP_TERMS: string = 'https://www.cloudflare.com/application/terms/';
+export const WARP_PRIVACY: string = 'https://www.cloudflare.com/application/privacypolicy/';
+export const PSIPHON_TERMS: string = 'https://psiphon.ca/en/license.html';
+export const PSIPHON_PRIVACY: string = 'https://psiphon.ca/en/privacy.html';
 const TUNNELS: string[] = ['自动', 'WireGuard', 'AmneziaWG', 'MASQUE'];
 
 // Keep the choices in sync with PsiphonRegion in singbox_config_enum.dart.
@@ -48,7 +48,7 @@ function consentText(method: string): string {
   return '我同意 ' + (isWarp(method) ? 'Cloudflare WARP' : 'Psiphon') + ' 的服务条款和隐私政策';
 }
 
-function disclosure(method: string): string {
+export function disclosure(method: string): string {
   if (!isWarp(method)) {
     return '连接时，Psiphon 会搜索可用服务器，代理流量会经过 Psiphon。';
   }

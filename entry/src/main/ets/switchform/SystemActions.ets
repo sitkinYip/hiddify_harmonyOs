@@ -2,6 +2,7 @@ import { AbilityConstant, common, Want, wantConstant } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { formInfo } from '@kit.FormKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { AppSettings } from '../settings/SettingsStore';
 
 export function ticketFile(context: common.Context, id: string): string {
   if (!/^[0-9]{1,25}$/.test(id)) {
@@ -23,16 +24,70 @@ export interface SystemAction {
   op: string;
   session: string;
   time: number;
+  card?: string;
+  view?: string;
+}
+
+interface CardAction {
+  zh: string;
+  en: string;
+  caption: string;
+  shortEn: string;
+  enabled: (config: AppSettings) => boolean;
+}
+
+// Keep the accepted commands, editor labels and launcher state in agreement.
+export const CARD_OPTIONS: Record<string, CardAction> = {
+  'extra': { zh: '落地代理', en: 'Exit proxy', caption: '落地', shortEn: 'Exit',
+    enabled: (c: AppSettings): boolean => c.chainStatus === 'extra_security' } as CardAction,
+  'unblocker': { zh: '前置代理', en: 'Entry proxy', caption: '前置', shortEn: 'In',
+    enabled: (c: AppSettings): boolean => c.chainStatus === 'unblocker' } as CardAction,
+  'ipv6': { zh: 'IPv6 路由', en: 'IPv6', caption: 'IPv6', shortEn: 'IPv6',
+    enabled: (c: AppSettings): boolean => c.ipv6 } as CardAction,
+  'apps': { zh: '分应用路由', en: 'Per-app routing', caption: '应用', shortEn: 'Apps',
+    enabled: (c: AppSettings): boolean => !!c.appMode && c.appMode !== 'all' } as CardAction,
+  'share': { zh: '局域网共享', en: 'Share on LAN', caption: '共享', shortEn: 'LAN',
+    enabled: (c: AppSettings): boolean => !!c.allowConnectionFromLan } as CardAction,
+  'kill': { zh: '断网保护', en: 'Kill switch', caption: '保护', shortEn: 'KS',
+    enabled: (c: AppSettings): boolean => !!c.killSwitch } as CardAction,
+  'mode': { zh: '服务模式', en: 'Service mode', caption: 'VPN', shortEn: 'VPN',
+    enabled: (c: AppSettings): boolean => c.serviceMode === 'proxy' && !c.killSwitch } as CardAction
+};
+export const CARD_ACTIONS: string[] = Object.keys(CARD_OPTIONS);
+
+// The sandboxed form receives only its own button labels, never AppSettings.
+export function cardCaptions(buttons: string[], proxy: boolean, english: boolean = false,
+  dimension: number = 2, spoken: boolean = false): string[] {
+  const wide = dimension === 3 && buttons.length <= 3 || buttons.length === 1;
+  return buttons.map((key: string): string => {
+    const action = CARD_OPTIONS[key];
+    if (key === 'mode') {
+      const mode = proxy ? (english ? 'Proxy' : '代理') : 'VPN';
+      return spoken ? (english ? action.en + ', ' : action.zh + '，') + mode : mode;
+    }
+    if (!english) {
+      return spoken ? action.zh : action.caption;
+    }
+    return spoken || (wide && action.en.length <= 11) ? action.en : action.shortEn;
+  });
 }
 
 const PENDING = 'hdyPendingSystemAction';
 const NOTICE = 'hdyPendingNoticeStop';
 
-function enqueue(op: string, session: string = ''): boolean {
-  if (!['connect', 'disconnect', 'toggle'].includes(op)) {
+function enqueue(op: string, session: string = '', id: string = '', view: string = ''): boolean {
+  if (op === 'cardView') {
+    if (!id || (!['customize', 'nodes', 'profiles', 'update'].includes(view) && !CARD_ACTIONS.includes(view))) {
+      return false;
+    }
+  } else if (!['connect', 'disconnect', 'toggle'].includes(op)) {
     return false;
   }
   const pending: SystemAction = { op: op, session: session, time: Date.now() };
+  if (op === 'cardView') {
+    pending.card = id;
+    pending.view = view;
+  }
   // A stale notification must not replace a launcher command while the
   // window is waiting to resume. Validate its session once the core is ready.
   AppStorage.setOrCreate<SystemAction>(session ? NOTICE : PENDING, pending);
@@ -89,6 +144,12 @@ export function receiveSystemAction(context: common.Context, want: Want, launch:
       }
       const expected = readTicket(context, id);
       if (expected && expected === params['hdyTicket']) {
+        // View shortcuts only bring the relevant screen to the foreground.
+        // An unknown view must never reach the legacy toggle fallback.
+        if (params['hdyView'] !== undefined) {
+          const view = params['hdyView'];
+          return typeof view === 'string' && enqueue('cardView', '', id, view);
+        }
         op = 'toggle';
       }
     } catch {

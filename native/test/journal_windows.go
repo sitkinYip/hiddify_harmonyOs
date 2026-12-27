@@ -46,6 +46,7 @@ func testJournal() error {
 	}
 	hcore.Log(hcore.LogLevel_ERROR, hcore.LogType_CORE, "dns timeout private-fixture https://example.com/credential")
 	(&hcore.LogInterface{}).WriteDebugMessage("outbound tcp connection private-fixture")
+	(&hcore.LogInterface{}).WriteDebugMessage("found package name: " + ownerToken("org.fixture.private"))
 	time.Sleep(500 * time.Millisecond)
 	w.stop()
 	page := journalCommand(request{Op: "logGet", Dir: dir}).Journal
@@ -55,7 +56,13 @@ func testJournal() error {
 	if len(journalCommand(request{Op: "logGet", Dir: dir, ID: page.Version}).Journal.Rows) > 0 {
 		return fmt.Errorf("duplicate poll")
 	}
-	r = journalCommand(request{Op: "logArchive", Dir: dir, Settings: `{"ipv6":true,"server":"private-fixture"}`, Content: fmt.Sprintf("[{\"at\":%d,\"kind\":2,\"message\":\"private-fixture\"}]", time.Now().UnixMicro())})
+	rows, _ := json.Marshal(page.Rows)
+	if bytes.Contains(rows, []byte(ownerPrefix)) || bytes.Contains(rows, []byte("org.fixture.private")) {
+		return fmt.Errorf("application identity in journal")
+	}
+	r = journalCommand(request{Op: "logArchive", Dir: dir,
+		Settings: `{"ipv6":true,"server":"private-fixture","rules":[{"packageNames":["org.fixture.private"]}]}`,
+		Content:  fmt.Sprintf("[{\"at\":%d,\"kind\":2,\"message\":\"private-fixture\"}]", time.Now().UnixMicro())})
 	files, err := zip.NewReader(bytes.NewReader(r.Archive), int64(len(r.Archive)))
 	if err != nil || len(files.File) < 3 {
 		return fmt.Errorf("invalid report")
@@ -67,7 +74,8 @@ func testJournal() error {
 		}
 		txt, e := io.ReadAll(fd)
 		fd.Close()
-		if e != nil || bytes.Contains(txt, []byte("private-fixture")) || bytes.Contains(txt, []byte("example.com")) {
+		if e != nil || bytes.Contains(txt, []byte("private-fixture")) || bytes.Contains(txt, []byte("example.com")) ||
+			bytes.Contains(txt, []byte(ownerPrefix)) || bytes.Contains(txt, []byte("org.fixture.private")) {
 			return fmt.Errorf("private data in report")
 		}
 		if f.Name == "events.log" && (!bytes.Contains(txt, []byte("sing-box")) || !bytes.Contains(txt, []byte("App"))) {

@@ -1,23 +1,35 @@
 import { canonicalProtocol, ProtocolLink } from './ProtocolLink';
-import { PROTOCOLS, ProtocolField, SCHEMA } from './ProtocolSchema';
+import { PROTOCOLS, ProtocolField, SCHEMA, STRUCTURED } from './ProtocolSchema';
 
 type NodeObject = Record<string, Object | undefined>;
+
+interface MieruBinding {
+  protocol: string;
+  port: number;
+}
 
 const BASICS: string[] = ['tag', 'name', 'server', 'server_port', 'port', 'uuid', 'username', 'method',
   'cipher', 'password', 'auth_str', 'auth', 'psk', 'userkey', 'version', 'security', 'flow', 'encryption',
   'alter_id', 'alterId', 'packet_encoding', 'q.flow', 'q.encryption', 'q.scy', 'q.aid', 'q.v', 'q.version',
   'q.auth', 'auth-str', 'q.packetEncoding', 'q.userkey', 'plugin', 'plugin_opts', 'plugin-opts',
   'up_mbps', 'down_mbps', 'q.upmbps', 'q.downmbps', 'up', 'down', 'congestion_control', 'q.congestion_control',
-  'network', 'udp', 'address', 'private_key', 'peers', 'servers', 'auth_methods', 'data_ciphers'];
-const MANDATORY_TLS: string[] = ['tuic', 'anytls', 'hysteria', 'hysteria2'];
-const ENDPOINTS: string[] = ['wireguard', 'openvpn-client', 'sstp-client'];
+  'network', 'udp', 'address', 'private_key', 'peers', 'servers', 'auth_methods', 'data_ciphers',
+  'user', 'private_key_passphrase', 'host_key', 'portBindings', 'awg'];
+const MANDATORY_TLS: string[] = ['tuic', 'anytls', 'hysteria', 'hysteria2', 'shadowtls', 'trusttunnel', 'juicity'];
+const ENDPOINTS: string[] = ['wireguard', 'openvpn-client', 'sstp-client', 'awg'];
 
 function endpointFields(type: string): ProtocolField[] {
   const tag: ProtocolField = { key: 'tag', kind: 'text' };
-  if (type === 'wireguard') {
-    return [tag, { key: 'address', kind: 'list' }, { key: 'private_key', kind: 'text' },
+  if (type === 'wireguard' || type === 'awg') {
+    const rows: ProtocolField[] = [tag, { key: 'address', kind: 'list' }, { key: 'private_key', kind: 'text' },
       { key: 'peers', kind: 'json' }, { key: 'mtu', kind: 'number', min: 576, max: 65535 },
-      { key: 'workers', kind: 'number', min: 0, max: 64 }];
+      { key: 'detour', kind: 'text' }];
+    if (type === 'awg') {
+      rows.push({ key: 'awg', kind: 'json' });
+    } else {
+      rows.push({ key: 'workers', kind: 'number', min: 0, max: 64 });
+    }
+    return rows;
   }
   const fields: ProtocolField[] = [tag, { key: 'server', kind: 'text' },
     { key: 'server_port', kind: 'number', min: 1, max: 65535 }, { key: 'username', kind: 'text' },
@@ -267,7 +279,7 @@ export class ProtocolDraft {
 
   protocols(): string[] {
     if (this.format === 'json') {
-      return PROTOCOLS.concat(ENDPOINTS);
+      return PROTOCOLS.concat(ENDPOINTS, STRUCTURED);
     }
     // Hiddify 6.2.1's clash2singbox converter has no Snell mapping.
     return PROTOCOLS.filter((name: string): boolean => this.format !== 'clash' || name !== 'snell');
@@ -325,12 +337,17 @@ export class ProtocolDraft {
 
   private initialize(): void {
     const protocol = this.kind;
-    if (protocol === 'wireguard') {
+    if (protocol === 'wireguard' || protocol === 'awg') {
       return;
     }
-    this.set(this.portKey(), protocol === 'socks' ? '1080' : (protocol === 'http' ? '8080' : '443'));
+    if (protocol === 'sstp-client') {
+      this.set('tls', '{"enabled":true}');
+    }
+    this.set(this.portKey(), protocol === 'ssh' ? '22' : protocol === 'socks' ? '1080' : (protocol === 'http' ? '8080' : '443'));
     if (protocol === 'snell') {
       this.set(this.link ? 'q.version' : 'version', '4');
+    } else if (protocol === 'shadowtls') {
+      this.set('version', '3');
     } else if (protocol === 'shadowsocks') {
       this.set(this.format === 'clash' ? 'cipher' : 'method', 'aes-256-gcm');
     } else if (protocol === 'vmess') {
@@ -463,11 +480,17 @@ export class ProtocolDraft {
       (!this.name || this.name.length > 128 || /[\x00-\x1f\x7f@]|:\/\//.test(this.name))) {
       throw new Error('请填写有效的节点名称');
     }
-    if (this.kind === 'wireguard') {
+    if (this.kind === 'wireguard' || this.kind === 'awg') {
       if (!this.value('private_key') || !this.value('address') || !this.value('peers')) {
         throw new Error('请填写私钥、接口地址和对端');
       }
+      if (this.kind === 'awg' && !this.value('awg').trim().startsWith('{')) {
+        throw new Error('请填写 AmneziaWG 参数');
+      }
       return;
+    }
+    if (this.kind === 'openvpn-client' && !this.value('tls')) {
+      throw new Error('请填写服务端证书或指纹对应的 TLS 参数');
     }
     if (this.kind === 'openvpn-client' && !this.value('server') && this.value('servers')) {
       return;
@@ -479,7 +502,8 @@ export class ProtocolDraft {
     const port = this.value(this.portKey()).trim();
     const ranges = this.value('server_ports').trim();
     const hopping = ['hysteria', 'hysteria2'].includes(this.kind);
-    if (!isPort(port) && !(ENDPOINTS.includes(this.kind) && !port) && !(hopping && ((!port && ranges) ||
+    if (!isPort(port) && !(this.kind === 'mieru' && !port && this.value('portBindings')) &&
+      !(ENDPOINTS.includes(this.kind) && !port) && !(hopping && ((!port && ranges) ||
       (this.link && port.split(',').every((p: string): boolean => validPortRange(p)))))) {
       throw new Error('端口范围为 1–65535');
     }
@@ -487,7 +511,7 @@ export class ProtocolDraft {
       !ranges.split(/\r?\n/).every((s: string): boolean => !s.trim() || validPortRange(s.trim()))) {
       throw new Error('请每行填写一个端口或范围，如 4000:5000');
     }
-    if (['tuic', 'vless', 'vmess'].includes(this.kind) && !this.value('uuid').trim()) {
+    if (['tuic', 'vless', 'vmess', 'juicity'].includes(this.kind) && !this.value('uuid').trim()) {
       throw new Error('请填写 UUID');
     }
     if (this.kind === 'snell' && !this.value('psk')) {
@@ -504,7 +528,17 @@ export class ProtocolDraft {
     if (this.kind === 'shadowsocks' && !method) {
       throw new Error('请选择加密方式');
     }
-    if (!this.value('password') && (['tuic', 'trojan', 'anytls', 'hysteria2'].includes(this.kind) ||
+    if (['mieru', 'trusttunnel'].includes(this.kind) && !this.value('username')) {
+      throw new Error('请填写用户名');
+    }
+    if (this.kind === 'ssh' && !this.value('password') && !this.value('private_key')) {
+      throw new Error('请填写密码或私钥');
+    }
+    if (this.kind === 'ssh' && !this.value('host_key').trim()) {
+      throw new Error('请提供经核实的服务器主机公钥');
+    }
+    if (!this.value('password') && (['tuic', 'trojan', 'anytls', 'hysteria2', 'juicity', 'trusttunnel', 'mieru'].includes(this.kind) ||
+      (this.kind === 'shadowtls' && Number(this.value('version')) > 1) ||
       (this.kind === 'shadowsocks' && method !== 'none'))) {
       throw new Error('请填写密码');
     }
@@ -606,6 +640,10 @@ export class ProtocolDraft {
       } else {
         setValue(data, key, typedValue(field, value));
       }
+    }
+    if (this.kind === 'mieru' && !this.value('portBindings') && data['server_port']) {
+      const binding: MieruBinding = { protocol: 'TCP', port: Number(data['server_port']) };
+      data['portBindings'] = [binding];
     }
     return this.link ? this.link.serialize(changes) : JSON.stringify(data, null, 2);
   }

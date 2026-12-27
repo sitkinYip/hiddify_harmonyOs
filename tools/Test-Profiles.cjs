@@ -123,6 +123,14 @@ function fixture() {
   const core = {
     async command(raw) {
       const command = JSON.parse(raw);
+      if (command.op === 'profileFetchCancel') {
+        api.stopped = command.id;
+        return '{"code":0}';
+      }
+      if (command.op === 'profileFetch' && api.nativePending) {
+        api.started = command.id;
+        return api.nativePending;
+      }
       if (command.op === 'profileDecode' || command.op === 'profileSeal') {
         const value = command.content;
         const options = JSON.parse(command.settings || '{}');
@@ -186,7 +194,9 @@ function fixture() {
         case 'PRIVATE_UPDATED': return JSON.stringify({ code: 0, nodes: ['North', names[1]] });
         case 'PRIVATE_REPLACED': return JSON.stringify({ code: 0, nodes: ['South'] });
         case 'PRIVATE_LOCAL': return JSON.stringify({ code: 0, nodes: ['Local'] });
+        case 'PRIVATE_SERVERLESS': return JSON.stringify({code:0,nodes:['Direct'],types:['direct']});
         case 'PRIVATE_EMPTY': return '{"code":13}';
+        case 'PRIVATE_LOCKED': return '{"code":13,"locked":true}';
         case 'PRIVATE_PARTIAL': return JSON.stringify({ code: 0, nodes: names,
           invalid: 2, unsupported: 3, dependent: 1, filtered: 0, reason: 'transport', error: 'PRIVATE_ERROR' });
         case 'PRIVATE_DROPPED': return JSON.stringify({ code: 13, nodes: [], invalid: 0, unsupported: 2,
@@ -281,6 +291,172 @@ function persisted({ contentChanged, ...summary }) {
 }
 
 async function main() {
+  const quota = {}, github = {}, catalog = {};
+  compile('ProfileQuota')(quota);
+  compile('PublicGithub')(github);
+  compile('FreeProfiles')(catalog);
+  const mirror = 'https://cache.example.org/gh';
+  const prefix = 'https://raw.githubusercontent.com/hiddify/Android-GFW-Apps/refs/heads/master/';
+  const release = 'https://api.github.com/repos/sitkinYip/hiddify_harmonyOs/releases?per_page=30';
+  for (const value of [url, prefix + 'proxy_cn?private', prefix + 'direct_us', prefix + '../other',
+    github.FREE_CATALOG + '?token=fake', release + '&key=fake']) {
+    assert.deepEqual(github.publicUrls(value, mirror), []);
+  }
+  assert.deepEqual(github.publicUrls(release, mirror), [release, mirror + '/' + release]);
+  for (const bad of ['http://proxy.example.org', 'https://localhost', 'https://169.254.169.254', 'https://127.1',
+    'https://0x7f000001', 'https://[::1]', 'https://foo.local', mirror + '/../', mirror + '/%2f',
+    mirror + '?secret', mirror + '#tag', 'https://user:pass@public.example.org', 'https://proxy.example.org:65536']) {
+    assert.equal(github.githubMirror(bad), '');
+    assert.equal(github.publicUrls(github.FREE_CATALOG, bad).length, 2);
+  }
+  for (const target of [github.FREE_CATALOG, prefix + 'proxy_cn', prefix + 'direct_ir']) {
+    const list = github.publicUrls(target, mirror + '/');
+    assert.deepEqual([list[0], list[2]], [target, mirror + '/' + target]);
+    assert.match(list[1], /^https:\/\/cdn\.jsdelivr\.net\/gh\/hiddify\//);
+  }
+  const entry = {region:['CN'], title:{en:'Demo', zh:'演示'}, tags:{en:['Test']}, sublink:'https://sub.example.org/path'};
+  const features = ['fragment', 'warp_over_proxies', 'psiphon_over_proxies'];
+  const data = JSON.stringify({profiles:[null, {...entry,needed_features:features}, {...entry, region:[]},
+    {...entry,region:['ir']}, {...entry,needed_features:['unknown']}, {...entry,sublink:'https://127.0.0.1/secret'},
+    {...entry,sublink:'https://user:pass@example.org/'}, {...entry,sublink:'http://sub.example.org/config'}]});
+  const cn = catalog.freeProfiles(data, 'cn');
+  assert.equal(cn.length, 2);
+  assert.equal(catalog.freeProfiles(data, 'other').length, 1);
+  assert.equal(cn[0].title,'演示');
+  assert.equal(cn[0].origin,'sub.example.org');
+  assert.equal(cn[0].description,'Test');
+  assert.equal(catalog.catalogOptions(cn[0].features), 'Psiphon 链式代理、TLS 分片');
+  assert.equal(catalog.reviewedEntry(cn[0], ''), undefined);
+  assert.equal(catalog.reviewedEntry(cn[0], 'warp'), undefined);
+  assert.deepEqual(catalog.reviewedEntry(cn[0], 'psiphon').features, ['fragment', 'psiphon']);
+  assert.deepEqual(catalog.reviewedEntry(cn[1], '').features, []);
+  for (const id of ['psiphon','warp']) {
+    assert.equal(catalog.freeProfiles(JSON.stringify({profiles:[{...entry,needed_features:[id]}]}), 'cn').length, 0);
+    const requested = [id + '_over_proxies'];
+    const raw = overrides.acceptedHints(undefined, undefined, requested);
+    assert.ok(!raw.enabled.includes('chain'));
+    const legacy = overrides.storedProfileHints({chain:id, enabled:['chain'], catalog:requested});
+    assert.equal(legacy.chain, id);
+    assert.ok(!legacy.enabled.includes('chain'));
+    assert.ok(!overrides.acceptedHints(undefined, legacy).enabled.includes('chain'));
+    const item = catalog.freeProfiles(JSON.stringify({profiles:[{...entry,needed_features:requested}]}), 'cn')[0];
+    const confirmed = overrides.acceptedHints(undefined, legacy, catalog.reviewedEntry(item,id).features);
+    assert.equal(confirmed.chain,id);
+    assert.deepEqual(confirmed.enabled,['chain']);
+    const runtime = settings.defaultSettings();
+    overrides.applyProfileHints(runtime, confirmed);
+    assert.equal(runtime.chainConsent,id);
+    assert.equal(runtime.chainMode,id);
+  }
+  // Exercise the real dialog callbacks without mounting ArkUI or reading a catalog online.
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/components/HdyImportOptions.ets'), 'utf8');
+  const methods = source.slice(source.indexOf('  private accept('), source.indexOf('  @Builder'));
+  const Review = new Function('catalogProvider', 'catalogOptions', 'reviewedEntry',
+    ts.transpileModule('class Review {' + methods + '}',
+      {compilerOptions:{ target:ts.ScriptTarget.ES2021 }}).outputText + '\nreturn Review;')(
+        catalog.catalogProvider, catalog.catalogOptions, catalog.reviewedEntry);
+  const review = Object.assign(new Review(), { expanded:true, pending:-1, entries:cn });
+  const granted = [];
+  let dialog;
+  review.getUIContext = () => ({showAlertDialog:value=>{dialog=value;}});
+  review.onFree = item => granted.push(item.features);
+  review.review(cn[0],0);
+  dialog.primaryButton.action();
+  assert.equal(review.pending,-1);
+  review.review(cn[0],0);
+  dialog.secondaryButton.action();
+  assert.equal(review.pending,0);
+  assert.deepEqual(granted,[]);
+  review.accept(cn[0],'warp');
+  assert.deepEqual(granted,[]);
+  review.accept(cn[0],'psiphon');
+  assert.deepEqual(granted,[['fragment','psiphon']]);
+  assert.equal(review.pending,-1);
+  console.log('PASS public GitHub URL allowlist, fallback, region filtering and separate provider consent');
+  await check('quota precedence, decimals, unlimited vs missing data, date limits and relative times', async app => {
+    const stamp = 1700000000000;
+    const read = app.sub.readUsage;
+    assert.equal(quota.quotaStatus(read(''), stamp), '');
+    assert.equal(quota.quotaStatus(read('total=0'), stamp), '长期有效');
+    assert.equal(quota.quotaStatus(read('total=5.2; upload=4.5; download=1.95'),stamp),'流量已用尽');
+    assert.equal(quota.quotaStatus(read('total=5;download=5;expire=1699999999'),stamp),'已过期');
+    assert.equal(quota.quotaStatus(read('total=5;expire=' + (1700000000 + 365 * 86400)),stamp),'剩余 365 天');
+    assert.equal(quota.quotaStatus(read('total=5;expire=' + (1700000000 + 366 * 86400)),stamp),'长期有效');
+    assert.equal(quota.noQuotaLimit(read('total=' + (10 * 2**40))),false);
+    assert.equal(quota.noQuotaLimit(read('total=' + (10 * 2**40 + 1))),true);
+    assert.equal(quota.quotaStatus(read('expire=1700000000000;total=-5'),stamp),'');
+    assert.equal(quota.updatedAgo(stamp - 2 * 3600000, stamp),'2 小时前');
+  });
+  await check('catalog choices survive refresh but cannot re-enable disabled features', async app => {
+    app.expectedRequests = 3;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_UPDATED'), response('PRIVATE_ORIGINAL'));
+    const initial = await app.ui.importProfile(url,'Demo','',false,undefined,'',true,undefined,12,
+      catalog.reviewedEntry(cn[0], 'psiphon').features);
+    assert.equal(initial.intervalHours,12);
+    const renewed = await app.ui.refresh(initial.id);
+    assert.equal(renewed.hints.chain,'psiphon');
+    assert.deepEqual(renewed.hints.enabled.sort(), ['chain','fragment']);
+    const options = JSON.parse(await app.ui.nativeSettings(await app.ui.active(), settings.defaultSettings()));
+    assert.equal(options.tlsFragment,true);
+    assert.equal(options.chainMode,'psiphon');
+    await app.ui.edit(initial.id, 'Demo', 'PRIVATE_UPDATED', 12, renewed.updatedAt, undefined, undefined, []);
+    assert.deepEqual((await app.ui.refresh(initial.id)).hints.enabled, []);
+  });
+  await check('cancel HTTP import and retry without stale insert, status mutation or credential leaks', async app => {
+    app.expectedRequests = 3;
+    const logs = [], late = Promise.withResolvers();
+    const job = new app.sub.SubscriptionJob(status => logs.push(status));
+    app.replies.push(response('', {}, 503), late.promise);
+    const importing = app.ui.importProfile(url, 'Demo', '', false, undefined, '', true, job, -1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(logs.some(line => /第 1 次重试/.test(line)));
+    assert.doesNotMatch(logs.join(),/PRIVATE_|https?:/);
+    job.cancel();
+    await fails(importing, /取消/);
+    late.resolve(response('PRIVATE_UPDATED'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal((await app.ui.list()).length, 0);
+    app.replies.push(response('PRIVATE_ORIGINAL'));
+    const again = await app.ui.importProfile(url, 'Demo', '', false, undefined, '', true, undefined, -1);
+    assert.equal(again.intervalHours,-1);
+  });
+  await check('cancel native fallback by unique ID and ignore a successful late reply', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), transportError);
+    const existing = await app.ui.importProfile(url, 'Demo');
+    const job = new app.sub.SubscriptionJob(() => {});
+    const late = Promise.withResolvers();
+    app.nativePending = late.promise;
+    const update = app.ui.refresh(existing.id, '', undefined, undefined, job);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(app.started);
+    job.cancel();
+    await fails(update, /取消/);
+    assert.equal(app.started, app.stopped);
+    late.resolve(JSON.stringify({code:0, fetch:{status:200, body:'PRIVATE_UPDATED', header:{}}}));
+    await new Promise(resolve => setImmediate(resolve));
+    const [after] = await app.ui.list();
+    assert.deepEqual(after.nodes,existing.nodes);
+    assert.equal(after.updatedAt,existing.updatedAt);
+    assert.equal(after.lastFailure,'');
+  });
+  await check('direct mode needs consent, cannot replace a proxy or run with kill switch or a chain', async app => {
+    app.expectedRequests = 2;
+    app.replies.push(response('PRIVATE_ORIGINAL'), response('PRIVATE_SERVERLESS'));
+    const before = await app.ui.importProfile(url,'Demo');
+    await fails(app.ui.refresh(before.id), /单独导入/);
+    assert.deepEqual((await app.ui.active()).nodes, names);
+    await fails(app.ui.importProfile('PRIVATE_SERVERLESS', 'Direct'), /未同意/);
+    const added = await app.ui.importProfile('PRIVATE_SERVERLESS','D','',false,undefined,'',false,
+      undefined,undefined,undefined,async () => true);
+    assert.equal(added.serverless, true);
+    const active = await app.ui.active();
+    assert.equal(active.serverless, true);
+    const defaults = settings.defaultSettings();
+    assert.equal(JSON.parse(await app.ui.nativeSettings(active, defaults)).serverless, true);
+    await fails(app.ui.nativeSettings(active,{...defaults, killSwitch:true}), /断网保护/);
+    await fails(app.ui.nativeSettings(active,{...defaults, chainStatus:'extra_security'}), /链式代理/);
+  });
   await check('manual node history and clearing speeds are isolated from profiles and pings', async app => {
     const current = await app.ui.importProfile('PRIVATE_ORIGINAL', 'Current');
     const other = await app.ui.importProfile('PRIVATE_UPDATED', 'Other');
@@ -436,7 +612,7 @@ async function main() {
     await fails(app.ui.select(first.id, '#hdy-auto#', names[0]), /失效/);
     app.settings = {chainStatus:'extra_security',chainMode:'warp'};
     const fixed = await app.ui.importProfile('PRIVATE_ORIGINAL', '');
-    assert.equal(fixed.selected, names[0]);
+    assert.equal(fixed.selected, '#hdy-auto#');
     await fails(app.ui.select(first.id, '#hdy-auto#', names[1]), /失效/);
     assert.equal((await app.extension.active()).id, fixed.id);
     app.settings = {};
@@ -547,7 +723,10 @@ async function main() {
   await check('usage headers, import links and local validation', async ({ sub }) => {
     assert.deepEqual(sub.readUsage(' Upload=12; DOWNLOAD=34; total=1000; expire=2000000000; other=9'), usage);
     assert.deepEqual(sub.readUsage('upload=-1; download=1.1; total=9007199254740992; expire=bad'),
-      { upload: 0, download: 0, total: 0, expire: 0 });
+      { upload: 0, download: 1, total: 0, expire: 0 });
+    assert.deepEqual(sub.readUsage('upload=0.9;download=1.8;total=0;expire=7'),
+      { upload: 0, download: 1, total: 0, expire: 0, unlimited: true });
+    assert.equal(sub.readUsage('').unlimited, undefined);
     for (const verb of ['import', 'install-config']) {
       assert.equal(sub.unwrapImport(' hiddify://' + verb + '/' + encodeURIComponent(url) + ' '), url);
     }
@@ -621,9 +800,8 @@ async function main() {
     assert.equal((await runtime()).ipInfoUrl, undefined);
     const save = () => app.ui.edit(p.id, p.name, 'PRIVATE_ORIGINAL', p.intervalHours, p.updatedAt,
       undefined, undefined, ['test','ip','chain','fragment','quic']);
-    await fails(save(), /手动选择/);
-    await app.ui.select(p.id, names[0]);
     await save();
+    assert.equal((await app.ui.active()).selected, '#hdy-auto#');
     const live = await runtime();
     assert.equal(live.ipInfoUrl, headers['ipinfo-url']);
     assert.equal(live.testUrl, headers['connection-test-url']);
@@ -786,8 +964,8 @@ async function main() {
       assert.deepEqual(disabled.provider, { keepServer: true });
       assert.equal(config.chainNode, 'PRIVATE_NODE');
       const exit = {...config, chainStatus: 'extra_security'};
-      await fails(app.extension.nativeSettings(auto, exit), /手动选择/);
-      assert.equal(JSON.parse(await app.extension.nativeSettings(fixed, exit)).bestIndex, -1);
+      assert.equal(JSON.parse(await app.extension.nativeSettings(auto, exit)).chainStatus, 'extra_security');
+      assert.equal(JSON.parse(await app.extension.nativeSettings(fixed, exit)).chainStatus, 'extra_security');
       for (const wrong of ['', undefined, provider === 'warp' ? 'psiphon' : 'warp']) {
         await fails(app.extension.nativeSettings(fixed, {...config, chainConsent: wrong}), /授权/);
         assert.equal(await app.ui.measurementKey({...config, chainConsent: wrong}), '');
@@ -1110,6 +1288,39 @@ async function main() {
     assert.match(previous.lastFailure, /HTTP 404/);
     assert.equal((await app.ui.detail(one.id)).content, 'PRIVATE_UPDATED');
     assert.equal((await app.ui.detail(two.id)).content, 'PRIVATE_LOCAL');
+  });
+
+  await check('typed challenges survive refresh without replacing the selected profile or leaking remote data', async app => {
+    const { Login, Password, WrongPassword } = report.ProfileAccess;
+    const challenges = [
+      [response('',{'www-authenticate':'Basic realm="PRIVATE_REALM"'},401),Login],
+      [response('',{'WWW-Authenticate':'Digest realm="PRIVATE_REALM", bAsIc realm="PRIVATE_OTHER"'},401),Login],
+      [response('',{'www-authenticate':'Bearer realm="PRIVATE_REALM, Basic access"'},401),undefined],
+      [response('',{'www-authenticate':'Digest realm=basic'},401),undefined],
+      [() => { throw {code:2300094}; },Login],
+      [response('PRIVATE_LOCKED'),Password],
+      [response('henc://PRIVATE_UNSUPPORTED'),Password],
+      [response('henc://PRIVATE_UNSUPPORTED'),WrongPassword],
+      [response('',{'www-authenticate':'Bearer realm="PRIVATE_REALM"'},401),undefined]
+    ];
+    app.expectedRequests = challenges.length + 1;
+    app.replies.push(response('PRIVATE_ORIGINAL'));
+    const active = await app.ui.importProfile(url,'Test');
+    await app.ui.select(active.id,names[1]);
+    for (const [reply,kind] of challenges) {
+      app.replies.push(reply);
+      const secret = kind === WrongPassword ? 'PRIVATE_WRONG' : undefined;
+      await assert.rejects(app.ui.refresh(active.id,'',undefined,secret),error => {
+        assert.equal(error instanceof report.ProfileAccessError,kind !== undefined);
+        assert.equal(error.kind,kind);
+        assert.doesNotMatch(error.message,/PRIVATE_|https?:\/\//);
+        return true;
+      });
+      const [saved] = await app.ui.list();
+      assert.deepEqual([saved.id,saved.updatedAt,saved.selected],[active.id,active.updatedAt,names[1]]);
+      assert.doesNotMatch(saved.lastFailure,/PRIVATE_|https?:\/\//);
+      assert.equal((await app.ui.detail(saved.id)).content,'PRIVATE_ORIGINAL');
+    }
   });
 
   await check('Basic challenge, encrypted persistence, no redirect, replacement and credential removal', async app => {

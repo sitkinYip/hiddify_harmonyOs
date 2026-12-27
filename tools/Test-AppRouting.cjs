@@ -84,7 +84,10 @@ const http={
     return {responseCode:reply[0],result:new TextEncoder().encode(reply[1]).buffer};
   },destroy(){}}),RequestMethod:{GET:'GET'},HttpDataType:{ARRAY_BUFFER:0}
 };
+const github = load('../profiles/PublicGithub', {});
+global.AppStorage = {get:() => ''};
 const remote = load('AppRecommendations',{'./AppRouting':r,'./SettingsStore':s,
+  '../profiles/PublicGithub':github,
   './AppCatalog':{CatalogStore}, '@kit.NetworkKit':{http},
   '@kit.ArkTS':{util:{TextDecoder:{create:()=>({decodeToString:bytes=>Buffer.from(bytes).toString()})}}}});
 async function scheduled(config) {

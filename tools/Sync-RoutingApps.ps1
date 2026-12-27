@@ -1,7 +1,8 @@
 # Run on a trusted host connected to your own debug device. Only bundle names,
-# labels and matching local PNGs go to this app's private cache. No web lookup.
+# labels and matching local PNGs go to this app's private cache. The optional
+# owner experiment is a separate, short-lived snapshot for explicit packages.
 [CmdletBinding()]
-param([string]$Device, [string]$IconDirectory, [switch]$NoIcons)
+param([string]$Device, [string]$IconDirectory, [switch]$NoIcons, [string[]]$OwnerBundleName)
 
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot\harmonyos-windows\scripts\Use-DevEco.ps1"
@@ -122,4 +123,7 @@ try {
 } finally {
     [Console]::OutputEncoding = $before
     if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+}
+if ($OwnerBundleName) {
+    & "$PSScriptRoot\Sync-OwnerBindings.ps1" -Device $Device -BundleName $OwnerBundleName
 }

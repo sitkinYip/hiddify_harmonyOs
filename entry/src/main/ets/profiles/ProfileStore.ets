@@ -7,14 +7,14 @@ import { ensureRules } from '../settings/RuleFiles';
 import { providerRuntime, ProviderRuntime } from '../settings/ProviderOptions';
 import { ruleVersions, RuleVersions } from '../settings/BuiltinRules';
 import { checkSize, mayBeHttpProxy, profileSource, protectedContent, readSubscription, Subscription,
-  unwrapImport, Usage } from './Subscription';
+  SubscriptionJob, unwrapImport, Usage } from './Subscription';
 import { failureStart, isStale, MAX_INTERVAL_HOURS } from './ProfileSchedule';
 import { filterChoices, FilterOptions, nativeBody, normalizedFilter, ProfileFilter } from './ProfileFilter';
-import { NodeOmissions, nodeOmissions, parseFailure, profileFailure } from './ProfileReport';
+import { NodeOmissions, nodeOmissions, parseFailure, ProfileAccess, ProfileAccessError, profileFailure } from './ProfileReport';
 import { chosenMember, DEFAULT_KEEP, KeepKinds, keepMatches, KeepRuntime, KeepTop, keepOverride, keepSettings } from './KeepTop';
 import { nodeRegion } from '../components/NodeRegion';
-import { acceptedHints, applyProfileHints, ProfileHints, ProfileRuntime } from './ProfileOverrides';
-import { NEED_PASSWORD, WRONG_PASSWORD, protectCommand, receiveShare, SharedText } from './ProfileProtection';
+import { acceptedHints, applyProfileHints, ProfileHints, ProfileRuntime, storedProfileHints } from './ProfileOverrides';
+import { protectCommand, receiveShare, SharedText } from './ProfileProtection';
 
 export const AUTO_NODE = '#hdy-auto#';
 
@@ -22,8 +22,7 @@ const READ_CHAIN = '无法读取链式代理配置';
 const STALE_CHAIN = '链式代理节点已失效，请重新选择';
 const INVALID_CHAIN = '请检查链式代理类型和地区设置';
 const CONSENT_REQUIRED = '请在链式代理设置中确认服务商授权';
-const MANUAL_REQUIRED = '使用服务商作为出口时，请先手动选择主节点';
-export const CHAIN_ERRORS: string[] = [READ_CHAIN, STALE_CHAIN, INVALID_CHAIN, CONSENT_REQUIRED, MANUAL_REQUIRED];
+export const CHAIN_ERRORS: string[] = [READ_CHAIN, STALE_CHAIN, INVALID_CHAIN, CONSENT_REQUIRED];
 
 export interface Measurements {
   delays: number[];
@@ -44,6 +43,7 @@ const PROBE_FIELDS: string[] = [
   'chainMode', 'chainConsent', 'psiphonRegion', 'directDns', 'cnDirect', 'splitDns', 'blockAds',
   'routeRegion',
   'chainStatus', 'chainProfileId', 'chainNode', 'dns', 'ipv6', 'mtu', 'bypassLan', 'appMode', 'apps', 'final',
+  'certificateStore', 'tunImplementation', 'strictRoute', 'tunExcludeRanges',
   'tlsFragment', 'tlsFragmentPackets', 'tlsFragmentSize', 'tlsFragmentSleep', 'tlsMixedSniCase',
   'tlsPadding', 'tlsPaddingSize', 'testUrl', 'timeoutMs', 'intervalSec', 'toleranceMs', 'concurrency',
   'autoMode', 'balancerStrategy', 'transferCheck', 'uploadBytes', 'downloadBytes', 'blockQuic'
@@ -64,6 +64,7 @@ export function noMeasurements(): Measurements {
 }
 
 export interface VpnProfile extends Usage {
+  serverless?: boolean;
   hints?: ProfileHints;
   hasVpnLogin?: boolean;
   needsLogin?: boolean;
@@ -138,6 +139,7 @@ function authHeader(source: string, auth?: ProfileAuth): string {
 // Extend the existing encrypted JSON field. Legacy rows still hold just Usage.
 // Keep credentials out of VpnProfile, sharing, validation errors and URLs.
 interface StoredUsage extends Usage {
+  serverless?: boolean;
   hints?: ProfileHints;
   hasVpnLogin?: boolean;
   needsLogin?: boolean;
@@ -209,9 +211,11 @@ function retainLogins(profile: VpnProfile, parsed: ParsedNodes, saved?: StoredPr
 
 function storedUsage(profile: VpnProfile, authorization: string, logins?: VpnLogin[]): string {
   const data: StoredUsage = {
+    serverless: profile.serverless,
     hints: profile.hints,
     hasVpnLogin: profile.hasVpnLogin, needsLogin: profile.needsLogin, vpnLogins: logins,
     upload: profile.upload, download: profile.download, total: profile.total, expire: profile.expire,
+    unlimited: profile.unlimited,
     pinned: profile.pinned, intervalHours: profile.intervalHours, serverHours: profile.serverHours,
     failedSince: profile.failedSince, lastAttempt: profile.lastAttempt, lastFailure: profile.lastFailure,
     protectedConfig: profile.protectedConfig, authorization: authorization, filter: profile.filter,
@@ -231,6 +235,7 @@ function selectedNode(parsed: ParsedNodes, previous: string, keep?: KeepTop): st
 }
 
 export interface SessionProfile {
+  serverless?: boolean;
   chainCount?: number;
   chainRevision?: number;
   updatedAt?: number;
@@ -246,7 +251,13 @@ export interface SessionProfile {
   bestKey?: string;
 }
 
+export interface NodeCatalog {
+  types: string[];
+  warnings: string[];
+}
+
 interface ParseSummary extends NodeOmissions {
+  warnings?: string[];
   vpn?: VpnHint[];
   code: number;
   locked?: boolean;
@@ -257,12 +268,14 @@ interface ParseSummary extends NodeOmissions {
 }
 
 interface ParsedNodes extends KeepKinds {
+  warnings: string[];
   vpn?: VpnHint[];
   nodes: string[];
   omissions?: NodeOmissions;
 }
 
 interface RuntimeOptions extends AppSettings {
+  serverless?: boolean;
   provider?: ProviderRuntime;
   chainKeepTop?: KeepRuntime;
   keepTop?: KeepRuntime;
@@ -372,14 +385,15 @@ function summary(row: relationalStore.ResultSet): VpnProfile {
       selected: row.getString(3),
       updatedAt: row.getLong(4),
       remote: row.getLong(5) === 1,
-      hints: usage.hints,
+      hints: storedProfileHints(usage.hints),
       pinned: usage.pinned ?? false, intervalHours: usage.intervalHours ?? -1, serverHours: usage.serverHours ?? 0,
       failedSince: usage.failedSince ?? 0, lastAttempt: usage.lastAttempt ?? 0, lastFailure: usage.lastFailure ?? '',
       hasAuth: !!usage.authorization, protectedConfig: usage.protectedConfig ?? false,
       hasVpnLogin: usage.hasVpnLogin, needsLogin: usage.needsLogin,
       keepHeader: usage.keepHeader, keepTop: usage.keepTop ? keepOverride(usage.keepTop, usage.keepHeader) : undefined,
       filter: normalizedFilter(usage.filter), omissions: nodeOmissions(usage.omissions),
-      upload: usage.upload, download: usage.download, total: usage.total, expire: usage.expire
+      upload: usage.upload, download: usage.download, total: usage.total, expire: usage.expire,
+      unlimited: usage.unlimited, serverless: usage.serverless
     };
   } catch {
     throw new Error('配置记录不完整');
@@ -388,17 +402,17 @@ function summary(row: relationalStore.ResultSet): VpnProfile {
 
 async function reveal(content: string, password: string): Promise<string> {
   if (!password) {
-    throw new Error(NEED_PASSWORD);
+    throw new ProfileAccessError(ProfileAccess.Password);
   }
   let plain = '';
   try {
     const task: Promise<string> = core.unlock(content, password);
     plain = (await task).trim();
   } catch {
-    throw new Error(WRONG_PASSWORD);
+    throw new ProfileAccessError(ProfileAccess.WrongPassword);
   }
   if (!plain || protectedContent(plain)) {
-    throw new Error(WRONG_PASSWORD);
+    throw new ProfileAccessError(ProfileAccess.WrongPassword);
   }
   checkSize(plain);
   if (profileSource(plain) && !mayBeHttpProxy(plain)) {
@@ -425,8 +439,11 @@ async function readNodes(sub: Subscription, filter?: ProfileFilter, password?: s
     if (sub.proxyFailure) {
       throw new Error(sub.proxyFailure);
     }
+    if (reason instanceof ProfileAccessError) {
+      throw reason;
+    }
     if (protectedContent(sub.content)) {
-      throw new Error(NEED_PASSWORD);
+      throw new ProfileAccessError(ProfileAccess.Password);
     }
     throw new Error((reason as Error).message || '配置读取失败');
   }
@@ -444,14 +461,20 @@ async function parseSummary(content: string, filtered: boolean = false): Promise
     throw new Error('配置读取失败，请检查格式和大小');
   }
   if (result.locked) {
-    throw new Error(NEED_PASSWORD);
+    throw new ProfileAccessError(ProfileAccess.Password);
   }
   if (result.code !== 0 || !Array.isArray(result.nodes) || !result.nodes.length ||
     result.nodes.some((node: string): boolean => typeof node !== 'string' || !node)) {
     throw new Error(parseFailure(result.code, result, filtered));
   }
   return { nodes: result.nodes, vpn: result.vpn, types: result.types ?? [], transports: result.transports ?? [],
-    security: result.security ?? [], omissions: nodeOmissions(result) };
+    security: result.security ?? [], warnings: result.warnings ?? [], omissions: nodeOmissions(result) };
+}
+
+function checkRouteType(profile: VpnProfile, parsed: ParsedNodes): void {
+  if (parsed.types.includes('direct') !== !!profile.serverless) {
+    throw new Error('出站方式已改变，请单独导入新配置');
+  }
 }
 
 export class ProfileStore {
@@ -506,7 +529,10 @@ export class ProfileStore {
             protectedConfig: usage.protectedConfig || protectedContent(rows.getString(1)),
             nodes: JSON.parse(rows.getString(3)) as string[], bestIndex: -1 };
           if (usage.hints) {
-            active.hints = usage.hints;
+            active.hints = storedProfileHints(usage.hints);
+          }
+          if (usage.serverless === true) {
+            active.serverless = true;
           }
           if (usage.hasVpnLogin) {
             active.hasVpnLogin = true;
@@ -554,6 +580,10 @@ export class ProfileStore {
     await ensureRules(this.context, config);
     const refs = await ruleVersions(this.context, config);
     const options = runtimeOptions(config, refs);
+    if (profile.serverless && (options.killSwitch || options.chainStatus !== 'off')) {
+      throw new Error('无服务器直连与断网保护或链式代理不兼容');
+    }
+    options.serverless = profile.serverless === true ? true : undefined;
     const keep: KeepRuntime = keepSettings(profile.keepTop, profile.keepTop?.count);
     if (keep.countries.length) {
       keep.regions = profile.nodes.map((name: string): string => nodeRegion(name).toUpperCase());
@@ -573,12 +603,6 @@ export class ProfileStore {
       options.ruleChoices = options.ruleChoices.filter(choice => choice.profile === profile.id);
     }
     if (options.chainMode !== 'profile') {
-      if (options.chainStatus === 'extra_security') {
-        if (profile.selected === AUTO_NODE || !profile.nodes.includes(profile.selected)) {
-          throw new Error(MANUAL_REQUIRED);
-        }
-        options.bestIndex = -1;
-      }
       return JSON.stringify(options);
     }
     if (options.chainStatus === 'off') {
@@ -603,6 +627,9 @@ export class ProfileStore {
                 throw new Error(STALE_CHAIN);
               }
               const usage = JSON.parse(rows.getString(2)) as StoredUsage;
+              if (usage.serverless) {
+                throw new Error(STALE_CHAIN);
+              }
               if (options.chainGroup) {
                 profile.chainCount = nodes.length;
                 profile.chainRevision = rows.getLong(3);
@@ -635,23 +662,35 @@ export class ProfileStore {
     throw new Error(STALE_CHAIN);
   }
 
-  async types(profile: VpnProfile): Promise<string[]> {
-    const active = await this.active();
-    if (active.id !== profile.id) {
-      return [];
+  async nodeMetadata(profile: VpnProfile, index: number): Promise<string> {
+    const saved = await this.stored(profile.id);
+    if (saved.profile.updatedAt !== profile.updatedAt || index < 0 || !profile.nodes[index] ||
+      saved.profile.nodes[index] !== profile.nodes[index]) {
+      return '{"code":14}';
     }
-    const result = await parseSummary(active.content);
-    return result.nodes.length === profile.nodes.length && result.nodes.every((name: string, index: number): boolean =>
-      name === profile.nodes[index]) ? result.types : [];
+    const task: Promise<string> = core.command(JSON.stringify({ op: 'metadata', index: index,
+      content: nativeBody(saved.content, saved.profile.filter),
+      hidden: !!saved.profile.protectedConfig || protectedContent(saved.content) }));
+    return task;
   }
 
-  async keepKinds(profile: VpnProfile): Promise<KeepKinds> {
+  async catalog(profile: VpnProfile): Promise<NodeCatalog> {
+    const parsed = await this.checkedSummary(profile);
+    return { types: parsed.types, warnings: parsed.warnings };
+  }
+
+  private async checkedSummary(profile: VpnProfile): Promise<ParsedNodes> {
     const saved = await this.stored(profile.id);
     const parsed = await parseSummary(nativeBody(saved.content, saved.profile.filter));
     if (saved.profile.updatedAt !== profile.updatedAt || parsed.nodes.length !== profile.nodes.length ||
       !parsed.nodes.every((name: string, i: number) => name === profile.nodes[i])) {
       throw new Error('配置已更新，请重新打开后编辑');
     }
+    return parsed;
+  }
+
+  async keepKinds(profile: VpnProfile): Promise<KeepKinds> {
+    const parsed = await this.checkedSummary(profile);
     return { types: parsed.types, transports: parsed.transports, security: parsed.security };
   }
 
@@ -882,8 +921,9 @@ export class ProfileStore {
 
   // All updates replace one row conditionally. A late download or edit cannot
   // undo a selection, overwrite a newer revision, or revive a removed profile.
-  private async update(saved: StoredProfile, values: relationalStore.ValuesBucket): Promise<void> {
+  private async update(saved: StoredProfile, values: relationalStore.ValuesBucket, job?: SubscriptionJob): Promise<void> {
     const store = await this.database();
+    job?.finish();
     try {
       const current = saved.profile;
       const target = new relationalStore.RdbPredicates('profiles');
@@ -1004,9 +1044,6 @@ export class ProfileStore {
     }
     const changes: relationalStore.ValuesBucket = { label: label };
     if (profile.hints && enabledHints && JSON.stringify(enabledHints) !== JSON.stringify(profile.hints.enabled)) {
-      if (enabledHints.includes('chain') && profile.selected === AUTO_NODE) {
-        throw new Error(MANUAL_REQUIRED);
-      }
       profile.hints.enabled = enabledHints.slice();
       changes['updated'] = Math.max(Date.now(), profile.updatedAt + 1);
     }
@@ -1016,6 +1053,7 @@ export class ProfileStore {
         throw new Error('请填写配置内容，不能填写订阅链接');
       }
       const parsed = await parseSummary(nativeBody(body, next), !!next);
+      checkRouteType(profile, parsed);
       saved.vpnLogins = retainLogins(profile, parsed, saved);
       const nodes = parsed.nodes;
       profile.omissions = parsed.omissions;
@@ -1045,6 +1083,7 @@ export class ProfileStore {
     }
     const plain = await reveal(saved.content, password);
     const parsed = await parseSummary(nativeBody(plain, profile.filter), !!profile.filter);
+    checkRouteType(profile, parsed);
     const nodes = parsed.nodes;
     profile.omissions = parsed.omissions;
     profile.protectedConfig = false;
@@ -1056,7 +1095,9 @@ export class ProfileStore {
   }
 
   async importProfile(input: string, name: string, userAgent: string = '', copy: boolean = false,
-    auth?: ProfileAuth, password?: string, subscriptionLink: boolean = false): Promise<VpnProfile> {
+    auth?: ProfileAuth, password?: string, subscriptionLink: boolean = false, job?: SubscriptionJob,
+    interval?: number, features?: string[], consent?: () => Promise<boolean>): Promise<VpnProfile> {
+    job?.check();
     checkSize(input);
     const decoded = await receiveShare(this.context, unwrapImport(input), password);
     const value = decoded.text ?? input;
@@ -1071,18 +1112,29 @@ export class ProfileStore {
     // Never let a failed refresh or an explicitly wrapped subscription turn
     // the saved subscription URL into a different, local profile.
     const sub = await readSubscription(value, userAgent, authorization, this.context,
-      !saved && !subscriptionLink && !password && /^https?:\/\//i.test(input.trim()), encryptedLink);
+      !saved && !subscriptionLink && !password && /^https?:\/\//i.test(input.trim()), encryptedLink, job);
     const filter = saved?.profile.filter;
     const parsed = await readNodes(sub, filter, password, this.context);
+    if (saved) {
+      checkRouteType(saved.profile, parsed);
+    }
+    if (parsed.types.includes('direct')) {
+      job?.finish();
+      if (!consent || !await consent()) {
+        throw new Error('未同意无服务器直连');
+      }
+    }
     let label = name.trim().slice(0, 100);
     if (copy && !label) {
       const original = await this.findSource(input);
       label = await this.copyName(original ? (await this.stored(original)).profile.name : sub.title || '本地配置');
     }
-    return this.save(sub, parsed, label, authorization, true, saved);
+    return this.save(sub, parsed, label, authorization, true, saved, '', job, interval, features, parsed.types.includes('direct'));
   }
 
-  async refresh(id: string, userAgent: string = '', auth?: ProfileAuth, password?: string): Promise<VpnProfile> {
+  async refresh(id: string, userAgent: string = '', auth?: ProfileAuth, password?: string, job?: SubscriptionJob,
+    interval?: number, features?: string[]): Promise<VpnProfile> {
+    job?.check();
     const saved = await this.stored(id);
     if (!saved.source) {
       throw new Error('本地配置不支持刷新');
@@ -1092,43 +1144,55 @@ export class ProfileStore {
     let parsed: ParsedNodes;
     try {
       sub = await readSubscription(saved.source, userAgent, authorization, this.context, false,
-        protectedContent(saved.source));
+        protectedContent(saved.source), job);
       const filter = saved.profile.filter;
       parsed = await readNodes(sub, filter, password, this.context);
+      checkRouteType(saved.profile, parsed);
     } catch (error) {
       // Only sanitized application errors from download/parse go into the
       // status. Preserve both the last successful payload and its revision.
+      job?.check();
       const profile = saved.profile;
       profile.failedSince = failureStart(profile);
       profile.lastAttempt = Date.now();
       profile.lastFailure = profileFailure((error as Error)?.message, '订阅更新失败');
-      await this.update(saved, { usage: storedUsage(profile, saved.authorization, saved.vpnLogins) });
+      await this.update(saved, { usage: storedUsage(profile, saved.authorization, saved.vpnLogins) }, job);
+      if (error instanceof ProfileAccessError) {
+        throw error;
+      }
       throw new Error(profile.lastFailure);
     }
-    return this.save(sub, parsed, '', authorization, false, saved);
+    return this.save(sub, parsed, '', authorization, false, saved, '', job, interval, features);
   }
 
   private async save(sub: Subscription, parsed: ParsedNodes, label: string, authorization: string, activate: boolean,
-    saved?: StoredProfile, preferred: string = ''): Promise<VpnProfile> {
+    saved?: StoredProfile, preferred: string = '', job?: SubscriptionJob, interval?: number, features?: string[],
+    directConsent: boolean = false): Promise<VpnProfile> {
+    job?.check();
+    if (interval !== undefined && (!Number.isInteger(interval) || interval < -1 || interval > MAX_INTERVAL_HOURS)) {
+      throw new Error('请检查自动更新周期');
+    }
     const nodes = parsed.nodes;
     const previous = saved?.profile;
+    if (parsed.types.includes('direct') && !directConsent && !previous?.serverless) {
+      throw new Error('请单独导入无服务器直连配置');
+    }
     let initial = previous?.selected ?? preferred;
     if (!previous && activate && nodes.length > 1) {
-      const settings = await loadSettings(this.context);
-      if (settings.chainStatus !== 'extra_security' || (settings.chainMode ?? 'profile') === 'profile') {
-        initial = AUTO_NODE;
-      }
+      initial = AUTO_NODE;
     }
     const now = Math.max(Date.now(), (previous?.updatedAt ?? 0) + 1);
     const profile: VpnProfile = {
       id: previous?.id ?? util.generateRandomUUID(), name: label || previous?.name || sub.title || '本地配置',
       nodes: nodes, selected: selectedNode(parsed, initial, previous?.keepTop), omissions: parsed.omissions,
       updatedAt: now, remote: sub.source.length > 0, pinned: previous?.pinned ?? false,
-      hints: acceptedHints(sub.hints, previous?.hints),
-      intervalHours: previous?.intervalHours ?? (sub.source ? 0 : -1), serverHours: sub.serverHours ?? 0,
+      serverless: parsed.types.includes('direct') || undefined,
+      hints: acceptedHints(sub.hints, previous?.hints, sub.source ? features : undefined),
+      intervalHours: sub.source ? (interval ?? previous?.intervalHours ?? 0) : -1, serverHours: sub.serverHours ?? 0,
       lastAttempt: sub.source ? now : 0, failedSince: 0, lastFailure: '', hasAuth: authorization.length > 0,
       keepHeader: sub.keepHeader, keepTop: previous?.keepTop ? keepOverride(previous.keepTop, sub.keepHeader) : undefined,
       upload: sub.usage.upload, download: sub.usage.download, total: sub.usage.total, expire: sub.usage.expire,
+      unlimited: sub.usage.unlimited,
       filter: previous?.filter, protectedConfig: protectedContent(sub.content) || protectedContent(sub.source),
       contentChanged: saved?.content !== sub.content
     };
@@ -1141,9 +1205,10 @@ export class ProfileStore {
       if (activate) {
         values['chosen'] = now;
       }
-      await this.update(saved, values);
+      await this.update(saved, values, job);
     } else {
       const store = await this.database();
+      job?.finish();
       try {
         await store.executeSql('INSERT INTO profiles (' + FIELDS +
           ', source, body, chosen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1219,10 +1284,6 @@ export class ProfileStore {
     if (!current || (expected !== undefined && (profiles[0].id !== id || current.selected !== expected)) ||
       (node !== AUTO_NODE && !current.nodes.includes(node))) {
       throw new Error('所选节点已失效，请重新选择');
-    }
-    if (node === AUTO_NODE && current.hints?.enabled.includes('chain') &&
-      (await loadSettings(this.context)).chainStatus === 'off') {
-      throw new Error(MANUAL_REQUIRED);
     }
     const store = await this.database();
     try {

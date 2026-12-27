@@ -11,6 +11,32 @@ export const LAN_RANGES: string[] = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0
   '169.254.0.0/16', '224.0.0.0/4', '0.0.0.0/32', 'fc00::/7', 'fe80::/10', '::1/128', 'ff00::/8', '::/128'];
 export const RULE_ACTIONS: string[] = ['proxy', 'direct', 'direct_with_fragment', 'block'];
 export const RULE_ACTION_NAMES: string[] = ['代理', '直连', '分片直连', '拦截'];
+export const SOURCE_ACTIONS: string[] = ['proxy', 'block'];
+export const SOURCE_ACTION_NAMES: string[] = ['代理', '拦截'];
+
+export interface SourceApp {
+  bundleName: string;
+  label: string;
+  available: boolean;
+}
+
+// Only verified bindings are selectable. A stale or imported package remains
+// visible until explicitly removed, never silently widening the rule.
+export function sourceRows(available: SourceApp[], chosen: string[], query: string): SourceApp[] {
+  const selected = new Set<string>(chosen);
+  const live = new Set<string>(available.map((item: SourceApp): string => item.bundleName));
+  const missing: SourceApp[] = [];
+  for (const name of chosen) {
+    if (!live.has(name)) {
+      missing.push({ bundleName: name, label: '', available: false });
+    }
+  }
+  const needle = query.trim().toLowerCase();
+  const rows = missing.concat(available).filter((item: SourceApp): boolean =>
+    !needle || item.bundleName.toLowerCase().includes(needle) || item.label.toLowerCase().includes(needle));
+  return rows.sort((a: SourceApp, b: SourceApp): number =>
+    Number(selected.has(b.bundleName)) - Number(selected.has(a.bundleName)));
+}
 
 export interface RouteItem {
   region?: string;
@@ -65,7 +91,7 @@ export function setRouteEnabled(config: AppSettings, key: string, enabled: boole
     default:
       const rule = config.rules.find(r => 'rule:' + r.id === key);
       const set = config.ruleSets?.find(r => 'set:' + r.file === key);
-      if (rule) {
+      if (rule && !(enabled && rule.packageNames?.length)) {
         rule.enabled = enabled;
       } else if (set) {
         set.enabled = enabled;

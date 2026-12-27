@@ -1,12 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { http } from '@kit.NetworkKit';
+import { publicUrls } from '../profiles/PublicGithub';
 import { AppCatalog, AppEntry, CatalogStore } from './AppCatalog';
 import { AppLists, AppSettings, currentApps } from './SettingsStore';
 import { applyAppLists, applySuggestions, LIST_LIMIT, regionFile, suggestionsDue } from './AppRouting';
 
 const ORIGIN: string = 'https://raw.githubusercontent.com/hiddify/Android-GFW-Apps/refs/heads/master/';
-const MIRROR: string = 'https://cdn.jsdelivr.net/gh/hiddify/Android-GFW-Apps@master/';
 const NO_LIST: string = '此地区暂无该模式的推荐名单';
 
 // Only a fixed mode/region filename ever crosses the network. Match the
@@ -53,11 +53,11 @@ export async function refreshSuggestions(lists: AppLists, source: string, apps: 
   let text = '';
   if (source === 'hiddify') {
     const file = regionFile(lists.mode, lists.region);
-    for (const base of [ORIGIN, MIRROR]) {
+    for (const url of publicUrls(ORIGIN + file, AppStorage.get<string>('hdyGithubMirror') ?? '')) {
       if (!current()) {
         return undefined;
       }
-      text = await loadText(base + file) ?? '';
+      text = await loadText(url) ?? '';
       if (text) {
         break;
       }

@@ -5,10 +5,12 @@ import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import core from 'libhiddify.so';
 import { AUTO_NODE, CHAIN_ERRORS, ProfileStore } from '../profiles/ProfileStore';
-import { AppSettings, effectiveSettings, loadSettings } from '../settings/SettingsStore';
+import { AppSettings, effectiveSettings, loadSettings, sourcePolicyIssue } from '../settings/SettingsStore';
+import { excludedRoutes } from '../settings/TunnelOptions';
 import { TunnelStats } from './HttpsProbe';
 import { SessionNodes } from './NodeCommands';
 import { NetworkWatch } from './NetworkWatch';
+import { ruleApplications, SourceRules } from './SourceRules';
 import { OwnerWatch } from './VpnOwner';
 import { COMMAND, Signal, STATUS, TUN_ADDRESS, TUN_ADDRESS6, VPN_DNS, listen, notify, unlisten, validVpnId,
   vpnWant } from './VpnChannel';
@@ -39,6 +41,16 @@ interface CoreStats extends TunnelStats {
   bootstrap: number;
   bootstrapFailed: number;
   lastError: number;
+  natFound?: number;
+  natBind?: number;
+  natBindFail?: number;
+  natSyn?: number;
+  natWrite?: number;
+  natAck?: number;
+  natBack?: number;
+  natRst?: number;
+  dnsReq?: number;
+  dnsReply?: number;
 }
 
 function defaultRoute(address: string, family: number): vpnExtension.RouteInfo {
@@ -61,7 +73,7 @@ function networkConfig(settings: AppSettings, bundle: string): vpnExtension.VpnC
       { address: { address: TUN_ADDRESS, family: 1 }, prefixLength: 30 },
       { address: { address: TUN_ADDRESS6, family: 2 }, prefixLength: 64 }
     ],
-    routes: [defaultRoute('0.0.0.0', 1), defaultRoute('::', 2)],
+    routes: [defaultRoute('0.0.0.0', 1), defaultRoute('::', 2)].concat(excludedRoutes(settings)),
     dnsAddresses: [VPN_DNS],
     isIPv4Accepted: true,
     isIPv6Accepted: true,
@@ -94,7 +106,7 @@ function coreFailure(result: number): string {
     case 28:
       return '请在链式代理设置中确认服务商授权';
     case 29:
-      return '使用服务商作为出口时，请先手动选择主节点';
+      return '服务商暂不支持当前操作';
     case 13:
       return '配置中没有可用的代理节点';
     case 14:
@@ -139,16 +151,20 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private destroyed: boolean = false;
   private sampleTimer: number = -1;
   private hasReply: boolean = false;
+  private kernelSamples: number = 0;
   private lastError: number = 0;
   private phase: Signal = Signal.Awaiting;
   private subscriber?: commonEventManager.CommonEventSubscriber;
   private connection?: vpnExtension.VpnConnection;
   private fd: number = -1;
+  private sourceRules: SourceRules = new SourceRules();
   private guard: boolean = false;
   private allowLan: boolean = false;
   private blockedReason: string = '';
   private blocking: boolean = false;
   private pendingReload: string = '';
+  private reloadMarker: string = '';
+  private pendingMarker: string = '';
   private tunnelConfig: string = '';
   private reloading: boolean = false;
   private watching: boolean = false;
@@ -196,11 +212,9 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
           this.ownerLost = true;
           this.close('启动请求已过期，请重试');
         }, 10000);
-        if (this.challenge) {
-          this.requestOwner();
-        } else {
-          this.report();
-        }
+        // Both Awaiting and Activate travel over a best-effort event
+        // channel, including when the original Want is complete.
+        this.requestOwner();
       }
     } catch {
       this.ownerLost = true;
@@ -209,7 +223,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   }
 
   private requestOwner(): void {
-    if (this.phase !== Signal.Awaiting || !this.challenge) {
+    if (this.phase !== Signal.Awaiting) {
       return;
     }
     if (this.session && this.ownerPid) {
@@ -261,7 +275,11 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       if (message.data && message.data !== this.session) {
         return;
       }
-      this.visible = true;
+      const marker = message.parameters?.['marker'] as string;
+      if (marker && validVpnId(marker)) {
+        notify(this.bundle, STATUS, this.session, Signal.PeerAck, marker);
+      }
+      this.visible = message.parameters?.['detail'] !== 'hidden';
       this.report();
       this.reportNetwork();
       return;
@@ -294,7 +312,10 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         this.wakeProvider?.();
       }
     } else if (message.code === Signal.Reload) {
-      this.reload(message.parameters?.['detail'] === 'replace');
+      const marker = message.parameters?.['marker'] as string;
+      if (marker && validVpnId(marker) && marker !== this.reloadMarker && marker !== this.pendingMarker) {
+        this.reload(message.parameters?.['detail'] === 'replace', marker);
+      }
     } else if (message.code === Signal.Verified && this.phase === Signal.Ready) {
       this.verified = true;
       if (this.pendingReload) {
@@ -466,14 +487,18 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     this.pendingReload = replace || this.pendingReload === 'replace' ? 'replace' : 'policy';
   }
 
-  private reload(replace: boolean): void {
+  private reload(replace: boolean, marker: string = ''): void {
     if (this.phase === Signal.Starting) {
+      if (marker) {
+        this.pendingMarker = marker;
+      }
       this.queueReload(replace);
       return;
     }
     if (this.phase !== Signal.Ready && this.phase !== Signal.Blocked) {
       return;
     }
+    this.reloadMarker = marker;
     const rebuild = replace || this.phase === Signal.Blocked;
     this.reloading = true;
     this.phase = Signal.Starting;
@@ -510,6 +535,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   }
 
   private async stopEngine(): Promise<number> {
+    this.sourceRules.detach();
     if (!this.coreInvoked) {
       return 0;
     }
@@ -543,12 +569,17 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         this.close('已切换到代理模式，请重新连接');
         return;
       }
+      const sourceIssue = sourcePolicyIssue(settings);
+      if (sourceIssue) {
+        this.close(sourceIssue, true);
+        return;
+      }
       const config = networkConfig(settings, this.bundle);
       this.guard = !!settings.killSwitch;
       this.reportGuard();
       this.allowLan = settings.killSwitchAllowLan !== false;
       if (this.created && this.tunnelConfig !== JSON.stringify(config)) {
-        this.close('应用范围或 MTU 已变更，请重新连接');
+        this.close('VPN 网卡设置已变更，请重新连接');
         return;
       }
       // Take both default routes before loading a protected profile. The
@@ -590,12 +621,27 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         this.progress('connecting');
       }
       let result = 30;
-      if (!rebuild && this.coreInvoked && !provider) {
+      const names = ruleApplications(settings.rules);
+      if (names.length && profile.serverless) {
+        this.close('按来源应用分流需要代理节点');
+        return;
+      }
+      if (!rebuild && !names.length && this.coreInvoked && !provider) {
         const request: Promise<string> = core.command(JSON.stringify({ op: 'reload', settings: options }));
         result = (JSON.parse(await request) as ProviderStatus).code;
         hilog.info(0, 'Hiddify', 'Core hot reload=%{public}d', result);
       }
       if (result === 30 && this.phase === Signal.Starting) {
+        step = '核对来源应用';
+        const entries = names.length ? await this.sourceRules.prepare(this.context.filesDir, names) : [];
+        if (this.phase !== Signal.Starting) {
+          return;
+        }
+        if (names.length && !entries.length) {
+          this.close('来源应用无法核对，请重新同步或关闭相关规则', true);
+          return;
+        }
+        step = '启动 Go 核心';
         if (await this.stopEngine() !== 0) {
           this.close('无法重载核心，请重试');
           return;
@@ -603,6 +649,15 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         if (this.phase !== Signal.Starting) {
           return;
         }
+        if (names.length) {
+          step = '核对来源应用';
+          if (!this.sourceRules.attach(entries)) {
+            this.close('来源应用无法核对，请重新同步或关闭相关规则', true);
+            return;
+          }
+          step = '启动 Go 核心';
+        }
+        this.kernelSamples = settings.tunImplementation === 'mixed' || settings.tunImplementation === 'system' ? 5 : 0;
         this.coreInvoked = true;
         const task: Promise<number> = core.connectWithOptions(this.fd, profile.content, profile.selected,
           this.context.filesDir, options);
@@ -613,7 +668,9 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       if (result !== 0) {
-        this.close(coreFailure(result));
+        const unverified = (settings.tunImplementation ?? 'gvisor') !== 'gvisor';
+        this.close(unverified && (result === 5 || result === 6) ?
+          `核心启动失败（${result}），请在「入站」切回 gVisor 重试` : coreFailure(result));
         return;
       }
       if (provider && (!await this.waitForProvider(!retrying && settings.chainStatus === 'unblocker') ||
@@ -637,9 +694,23 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         this.watching = true;
       }
       this.reloading = false;
+      // A user reload can race a rules-only rebuild. Finish the requested
+      // generation before asking the controller to validate the new path.
+      if (this.pendingMarker && this.pendingReload) {
+        const marker = this.pendingMarker;
+        const replace = this.pendingReload === 'replace';
+        this.pendingMarker = '';
+        this.pendingReload = '';
+        this.reload(replace, marker);
+        return;
+      }
       this.report();
       this.sampleTimer = setTimeout(() => this.sample(), 800);
     } catch (err) {
+      if (step === '核对来源应用') {
+        this.close('来源应用无法核对，请重新同步或关闭相关规则', true);
+        return;
+      }
       if (step === '读取配置') {
         this.close('没有可用配置，请先导入或更新订阅');
         return;
@@ -697,6 +768,16 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       const counters = JSON.parse(data) as CoreStats;
       if (this.phase !== Signal.Ready) {
         return;
+      }
+      // Limited to early kernel-stack samples. Never log a tuple, route,
+      // node, application name, UID or network identifier.
+      if (this.kernelSamples > 0) {
+        this.kernelSamples--;
+        hilog.info(0, 'Hiddify', 'TUN nat found=%{public}d bind=%{public}d fail=%{public}d syn=%{public}d ' +
+          'write=%{public}d ack=%{public}d back=%{public}d rst=%{public}d dns=%{public}d reply=%{public}d',
+          counters.natFound ?? 0, counters.natBind ?? 0, counters.natBindFail ?? 0,
+          counters.natSyn ?? 0, counters.natWrite ?? 0, counters.natAck ?? 0, counters.natBack ?? 0,
+          counters.natRst ?? 0, counters.dnsReq ?? 0, counters.dnsReply ?? 0);
       }
       if (counters.stopped === 1) {
         this.close('核心已停止接收流量，请重试');
@@ -772,7 +853,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         status = Signal.AutoReady;
       }
     }
-    notify(this.bundle, STATUS, this.session, status, value);
+    notify(this.bundle, STATUS, this.session, status, value, this.reloadMarker);
     if (this.phase === Signal.Starting) {
       // A recreated UI missed acquire(). It must request a fault, not a
       // disconnect, if the in-flight operation exceeds its deadline.
@@ -805,7 +886,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
   }
 
-  private close(detail: string = ''): void {
+  private close(detail: string = '', protectReload: boolean = false): void {
     if (this.phase === Signal.Closing || this.phase === Signal.Closed) {
       return;
     }
@@ -816,11 +897,16 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     this.wakeProvider = undefined;
     this.nodes?.close();
     this.nodes = undefined;
-    if (detail && this.guard && this.created && !this.ownerLost && !this.destroyed) {
+    // Never release an existing TUN into direct mode because a local
+    // package binding expired during a settings reload. A deliberate stop
+    // or owner exit still releases the tunnel even in this state.
+    if (detail && (this.guard || (protectReload && this.reloading)) && this.created &&
+      !this.ownerLost && !this.destroyed) {
       if (this.phase !== Signal.Blocked) {
         this.phase = Signal.Blocked;
         // A retry always rebuilds from the latest saved profile and options.
         this.pendingReload = '';
+        this.pendingMarker = '';
         this.blockedReason = detail;
         this.verified = false;
         this.blocking = true;

@@ -22,14 +22,19 @@ function deferred() {
 function compile(src) {
   const code = ts.transpileModule(src, { compilerOptions: { target: ts.ScriptTarget.ES2021,
     module: ts.ModuleKind.CommonJS } }).outputText;
-  return new Function('exports', 'require', 'Date', 'postCardAction', 'AppStorage', code);
+  return new Function('exports', 'require', 'Date', 'postCardAction', 'AppStorage', 'setTimeout', 'clearTimeout', code);
 }
 const card = source('SwitchCard');
+const editor = source('HdyCardEditor');
 const modules = {
+  ProfileQuota: compile(read('ets/profiles/ProfileQuota.ets')),
   SystemActions: compile(source('SystemActions')),
+  CardPreferences: compile(source('CardPreferences')),
   SwitchFormAbility: compile(source('SwitchFormAbility')),
   SwitchCards: compile(source('SwitchCards')),
   DesktopSession: compile(source('DesktopSession')),
+  CardEditor: compile(editor.slice(0, editor.indexOf('@Component')) + 'export class Editor { ' +
+    editor.slice(editor.indexOf('  private change('), editor.indexOf('  private move(')) + ' }'),
   SwitchCard: compile('export class Card { ' +
     card.slice(card.indexOf('  private pending()'), card.indexOf('  @Builder')) + ' }'),
   EntryAbility: compile(read('ets/entryability/EntryAbility.ets'))
@@ -39,7 +44,7 @@ function fixture() {
     now: 42000, moves: 0, attaches: 0, detaches: 0, lookups: 0, calls: [], posts: [], updates: [], polls: [],
     forms: [{formName, formId:'15', dimension:2}], tickets: new Map([['15', randomUUID()]]),
     config: {serviceMode:'vpn', chainStatus:'off'}, profiles: [{id:'first', selected:'A', nodes:['A','B']}],
-    context: {getApplicationContext: () => ({filesDir:'/private', setColorMode() {}}),
+    context: {applicationInfo:{name:'org.example.vpn'}, getApplicationContext: () => ({filesDir:'/private', setColorMode() {}}),
       moveAbilityToBackground: async () => { f.moves++; }},
     exits: 0,
     last: () => f.updates.at(-1)
@@ -54,22 +59,47 @@ function fixture() {
       this.session = state === VpnState.Connected ? session : '';
       this.change(state, 'detail');
     }
-    async connect() { f.calls.push('connect'); this.emit(VpnState.Starting); }
+    visibility(value) { f.visibility = value; }
+    async connect(fromCard) { f.fromCard = fromCard; f.calls.push('connect'); this.emit(VpnState.Starting); }
     async disconnect() { f.calls.push('disconnect'); this.emit(VpnState.Stopping); }
   }
   const fileId = file => file.match(/^\/private\/hdy-switch-(\d+)$/)?.[1];
+  const options = f.options = new Map();
+  const timers = f.timers = new Map();
+  let seq = 0;
+  const schedule = (callback, ms) => {
+    timers.set(++seq, {callback, ms});
+    return seq;
+  };
+  f.retry = async () => {
+    assert.equal(timers.size, 1, 'exactly one delayed retry');
+    const [id, {callback, ms}] = timers.entries().next().value;
+    assert.ok(ms > 0 && ms <= 5000);
+    timers.delete(id);
+    f.now += ms;
+    callback();
+    await tick();
+  };
   const api = {
-    '@kit.AbilityKit': {UIAbility: class {}, ConfigurationConstant:{ColorMode:{COLOR_MODE_NOT_SET:0}},
+    '@kit.AbilityKit': {UIAbility: class {},
+      appManager:{getRunningProcessInformation:async () => f.processes ?? []}, ConfigurationConstant:{ColorMode:{COLOR_MODE_NOT_SET:0}},
       AbilityConstant:{REASON_MESSAGE_DESKTOP_SHORTCUT:'shortcut'},
       wantConstant:{Params:{LAUNCH_REASON_MESSAGE:'ohos.params.launchReasonMessage'}}},
     '@kit.PerformanceAnalysisKit': {hilog:{info() {}, warn() {}}},
+    '@kit.LocalizationKit': {i18n:{System:{getSystemLanguage: () => f.locale || 'zh-Hans'}}},
     '@kit.ArkTS': {util:{generateRandomUUID:randomUUID}},
     '@kit.CoreFileKit': {fileIo:{
-      readTextSync: file => f.tickets.get(fileId(file)),
+      readTextSync: file => {
+        if (fileId(file)) return f.tickets.get(fileId(file));
+        if (f.optionError) throw {code:f.optionError};
+        if (!options.has(file)) throw {code:13900002};
+        return options.get(file);
+      },
       OpenMode: {WRITE_ONLY:1, CREATE:2, TRUNC:4},
-      openSync: file => ({fd:fileId(file)}),
-      writeSync: (id, value) => { f.tickets.set(id, value); return value.length; },
-      unlinkSync: file => f.tickets.delete(fileId(file)),
+      openSync: file => ({fd:fileId(file) ?? file}),
+      writeSync: (id, value) => { (id.startsWith('/') ? options : f.tickets).set(id, value); return value.length; },
+      renameSync: (before, after) => { options.set(after, options.get(before)); options.delete(before); },
+      unlinkSync: file => fileId(file) ? f.tickets.delete(fileId(file)) : options.delete(file),
       closeSync() {}
     }},
     '@kit.FormKit': {
@@ -77,10 +107,15 @@ function fixture() {
       formInfo: {FormParam:{IDENTITY_KEY:'formId', DIMENSION_KEY:'dimension'}},
       formBindingData: {createFormBindingData: value => value},
       formProvider: {
-        getPublishedRunningFormInfos: async () => { f.lookups++; return f.forms; },
+        getPublishedRunningFormInfos: async () => {
+          f.lookups++;
+          if (f.lookupError) throw {code:1};
+          return f.forms;
+        },
         updateForm: async (id, binding) => {
           assert.equal(binding.instance, id);
           await f.updateWait;
+          if (id === f.failForm) throw {code:2};
           f.updates.push(binding);
         }
       }
@@ -91,12 +126,14 @@ function fixture() {
     '../profiles/ProfileInputs': {receiveProfileWant() {}},
     '../vpn/VpnChannel': {stopVpnOnExit() { f.exits++; }}
   };
-  const storage = new Map();
+  const storage = f.storage = new Map();
   storage.setOrCreate = storage.set;
   for (const [name, run] of Object.entries(modules)) {
     const exports = {};
-    run(exports, id => api[id], {now:() => f.now}, (_, params) => f.posts.push(params), storage);
+    run(exports, id => api[id], {now:() => f.now}, (_, params) => f.posts.push(params), storage,
+      schedule, id => timers.delete(id));
     api['../switchform/' + name] = exports;
+    if (name === 'ProfileQuota') api['../profiles/ProfileQuota'] = exports;
     api['./' + name] = exports;
     if (name === 'EntryAbility') f.EntryAbility = exports.default;
     else if (name === 'SwitchFormAbility') f.SwitchFormAbility = exports.default;
@@ -141,6 +178,16 @@ async function desktopRegistration() {
   await tick();
   assert.equal(f.updates.at(-1).ticket, wide.ticket);
   assert.equal(f.updates.at(-1).formDimension, undefined, 'ticket refresh must not reset a wide form');
+  f.processes = [{processName:'org.example.vpn:form'}];
+  ability.onUpdateForm('28');
+  await tick();
+  assert.equal(f.updates.at(-1).state,'off', 'a restored card cannot retain a cached active tunnel without an owner');
+  for (const processName of ['org.example.vpn','org.example.vpn:vpn']) {
+    f.processes = [{processName:'org.example.vpn:form'}, {processName}];
+    ability.onUpdateForm('28');
+    await tick();
+    assert.equal(f.updates.at(-1).state,undefined, 'a form update never overwrites the live controller');
+  }
   ability.onRemoveForm('28');
   assert.equal(f.cardCommand(f.context, args), '');
   assert.notEqual(bind('28', 3).ticket, wide.ticket);
@@ -166,20 +213,12 @@ async function backgroundCall() {
   await tick();
   assert.deepEqual(f.calls, ['connect']);
   f.controller.emit(VpnState.Connected);
-  ability.onNewWant({parameters:{hdyAction:'disconnect'}}, {});
-  assert.equal(f.takeSystemAction(), undefined);
-  ability.onNewWant({parameters:{hdyAction:'disconnect'}}, {launchReasonMessage:'shortcut'});
-  ability.onForeground();
-  assert.equal(f.takeSystemAction().op, 'disconnect');
+  call(f.tickets.get('15'), 'disconnect');
+  await tick();
+  assert.deepEqual(f.calls, ['connect','disconnect']);
   f.controller.emit(VpnState.Idle);
-  assert.equal(f.moves, 1);
-  ability.onBackground();
-  ability.onNewWant({parameters:{hdyAction:'connect'}}, {launchReasonMessage:'shortcut'});
-  assert.equal(f.takeSystemAction().op, 'connect');
-  ability.onNewWant({}, {});
-  ability.onForeground();
-  f.controller.emit(VpnState.Connected);
-  assert.equal(f.moves, 1, 'Opening the app cancels a pending return to the launcher');
+  assert.equal(f.storage.get('hdyVisible'), false);
+  assert.equal(f.moves, 0);
   assert.equal(f.exits, 0);
   ability.onDestroy();
   assert.equal(f.exits, 1);
@@ -207,7 +246,11 @@ async function commands() {
     button.change();
     assert.equal(parse(f.posts.pop().params), 'disconnect');
   }
-  for (const state of ['starting', 'stopping']) { button.state = state; button.change(); }
+  for (const state of ['starting', 'stopping']) {
+    button.state = state;
+    button.change();
+    assert.equal(parse(f.posts.pop().params), 'refresh');
+  }
   assert.equal(f.posts.length, 0);
   f.tickets.clear();
   assert.equal(parse(request.params), '');
@@ -229,6 +272,13 @@ async function coldStart() {
   await Promise.all([first, second, tick()]);
   assert.deepEqual(f.calls, ['connect']);
   assert.equal(f.last().state, 'starting');
+  assert.equal(f.visibility, false);
+  assert.equal(f.fromCard, true);
+  await s.call('refresh');
+  await tick();
+  assert.equal(f.last().state, 'starting');
+  s.foreground(true);
+  assert.equal(f.visibility, true);
   await s.call('disconnect');
   c.emit(VpnState.Connected);
   await s.call('connect');
@@ -252,6 +302,21 @@ async function coldStart() {
   assert.deepEqual(f.calls, ['connect','disconnect']);
   s.destroy();
   assert.equal(f.detaches, 1);
+}
+
+async function staleSpinner() {
+  const f = fixture(), s = f.session, c = f.controller;
+  s.init(f.context);
+  await s.call('refresh');
+  await tick();
+  assert.equal(f.last().state, 'off');
+  assert.deepEqual(f.calls, []);
+  c.emit(VpnState.Connected);
+  f.config = undefined;
+  await s.call('disconnect');
+  await tick();
+  assert.equal(f.last().state, 'on', 'a preflight error cannot mark a live connection as failed');
+  assert.deepEqual(f.calls, []);
 }
 
 async function restrictions() {
@@ -317,6 +382,131 @@ async function publishing() {
   assert.equal(f.lookups, 3);
 }
 
+async function terminalDelivery() {
+  for (const [busy, final, fault] of [
+    ['starting', 'on', 'lookup'], ['stopping', 'off', 'empty'], ['starting', 'error', 'update'],
+    ['stopping', 'blocked', 'partial'], ['starting', 'unconfirmed', 'ticket']
+  ]) {
+    const f = fixture(), cards = new f.SwitchCards();
+    f.forms.push({formName, formId:'16', dimension:3});
+    f.tickets.set('16', randomUUID());
+    const forms = f.forms;
+    const publish = state => cards.update(f.context, {state, node:'A', proxy:false, up:'—', down:'—'}, true);
+    publish(busy);
+    await tick();
+    assert.equal(f.updates.length, 2);
+    if (fault === 'lookup') f.lookupError = true;
+    if (fault === 'empty') f.forms = [];
+    if (fault === 'partial') f.forms = [forms[0]];
+    if (fault === 'update') f.failForm = '16';
+    if (fault === 'ticket') f.tickets.delete('16');
+    publish(final);
+    await tick();
+    const ticket = randomUUID();
+    f.tickets.set('16', ticket);
+    f.saveCardPreferences(f.context, '16', ticket, {buttons:[], details:false, hideNode:true});
+    f.forms = forms;
+    f.lookupError = false;
+    f.failForm = undefined;
+    await f.retry();
+    assert.deepEqual(f.updates.map(u => [u.instance, u.state]),
+      [['15', busy], ['16', busy], ['15', final], ['16', final]], fault);
+    assert.equal(f.last().ticket, ticket);
+    assert.equal(f.last().node, '');
+    assert.equal(f.timers.size, 0);
+  }
+}
+
+async function disclosureDelivery() {
+  for (const fault of ['lookup', 'empty', 'update', 'inFlight', 'busy', 'removed']) {
+    const f = fixture(), s = f.session, id = '15', ticket = f.tickets.get(id), forms = f.forms;
+    forms.push({formName, formId:'16', dimension:3});
+    f.tickets.set('16', randomUUID());
+    f.saveCardPreferences(f.context, id, ticket, {buttons:[], details:true, hideNode:false});
+    s.init(f.context);
+    s.setProfile(f.profiles[0], false, '', {profile:'Trial', usage:'3 GB', enabled:[]});
+    if (fault === 'busy') f.controller.emit(VpnState.Starting);
+    await tick();
+    const fields = row => [row.node, row.profile, row.usage];
+    assert.deepEqual(fields(f.updates.findLast(row => row.instance === id)), ['A', 'Trial', '3 GB']);
+    const view = Object.assign(new f.Editor(), {items:forms, selected:0, ticket, context:() => f.context});
+    const gate = deferred();
+    if (fault === 'inFlight') {
+      f.updateWait = gate.promise;
+      s.setProfile({...f.profiles[0], selected:'B'}, false, '', {profile:'Trial', usage:'3 GB', enabled:[]});
+      await tick();
+    }
+    if (fault === 'lookup' || fault === 'inFlight') f.lookupError = true;
+    if (fault === 'empty' || fault === 'removed') f.forms = [];
+    if (fault === 'update' || fault === 'busy') f.failForm = id;
+    view.change([], false, true);
+    gate.resolve();
+    await tick();
+    if (fault === 'removed') {
+      for (let n = 0; n < 3; n++) await f.retry();
+      assert.equal(f.timers.size, 0);
+      continue;
+    }
+    const before = f.updates.length;
+    f.lookupError = false;
+    f.failForm = undefined;
+    f.forms = forms;
+    await f.retry();
+    assert.deepEqual(f.updates.slice(before).map(row => row.instance), [id], fault);
+    assert.deepEqual(fields(f.last()), ['', '', ''], fault);
+    assert.equal(f.timers.size, 0);
+  }
+}
+
+async function deliveryBudget() {
+  const f = fixture(), cards = new f.SwitchCards(), forms = f.forms;
+  const publish = state => cards.update(f.context, {state, node:'A', proxy:false, up:'—', down:'—'}, true);
+  f.forms = [];
+  publish('starting');
+  await tick();
+  publish('on');
+  await tick();
+  assert.equal(f.timers.size, 0, 'never retry on devices without cards');
+  f.forms = forms;
+  publish('starting');
+  await tick();
+  f.failForm = '15';
+  publish('on');
+  await tick();
+  assert.equal(f.timers.size, 1);
+  f.failForm = undefined;
+  publish('stopping');
+  await tick();
+  assert.equal(f.timers.size, 0, 'new state retires an old retry');
+  f.forms = [];
+  publish('off');
+  await tick();
+  for (let n = 0; n < 3 && f.timers.size; n++) await f.retry();
+  assert.equal(f.timers.size, 0, 'removed card must not keep polling');
+  assert.deepEqual(f.updates.map(u => u.state), ['starting', 'stopping']);
+  publish('off');
+  await tick();
+  assert.equal(f.timers.size, 0, 'later samples do not resurrect an exhausted retry');
+
+  // A new operation also supersedes a retry whose form lookup is already in flight.
+  f.forms = forms;
+  publish('starting');
+  await tick();
+  f.lookupError = true;
+  publish('error');
+  await tick();
+  const gate = deferred();
+  f.lookupError = false;
+  f.forms = gate.promise;
+  await f.retry();
+  f.forms = forms;
+  publish('off');
+  gate.resolve(forms);
+  await tick();
+  assert.deepEqual(f.updates.map(u => u.state), ['starting', 'stopping', 'starting', 'off']);
+  assert.equal(f.timers.size, 0);
+}
+
 async function traffic() {
   const f = fixture(), s = f.session, c = f.controller;
   assert.deepEqual([-1, 1023, 1024, 1048576].map(f.cardRate), ['0 B/s','1023 B/s','1.0 KB/s','1.0 MB/s']);
@@ -364,44 +554,42 @@ async function traffic() {
   assert.deepEqual([f.last().node, f.last().up, f.last().down], ['', '—','—']);
 }
 
-async function shortcuts() {
-  const f = fixture(), s = f.session, c = f.controller;
-  s.init(f.context);
-  s.shortcut('connect');
-  s.foreground(true);
-  c.emit(VpnState.Starting);
-  assert.equal(f.moves, 0);
-  c.emit(VpnState.Connected);
-  c.emit(VpnState.Connected);
-  assert.equal(f.moves, 1);
-  s.foreground(false);
-  s.shortcut('toggle');
-  s.foreground(true);
-  c.emit(VpnState.Stopping);
-  c.emit(VpnState.Idle);
-  assert.equal(f.moves, 2);
-  for (const cancel of [() => s.cancelReturn(), () => s.foreground(false), () => { f.now += 15001; },
-    () => c.emit(VpnState.Failed), () => c.emit(VpnState.Blocked), () => c.emit(VpnState.Unconfirmed)]) {
-    s.foreground(false);
-    s.shortcut('toggle');
-    s.foreground(true);
-    cancel();
-    s.foreground(true);
-    c.emit(VpnState.Connected);
-    c.emit(VpnState.Idle);
+async function shortcutStaysForeground() {
+  const {Idle, Starting, Connected, Stopping, Failed, Blocked, Unconfirmed} = VpnState;
+  for (const [op, initial, ...states] of [
+    ['connect', Idle, Starting, Connected], ['disconnect', Connected, Stopping, Idle],
+    ['toggle', Idle, Starting, Connected], ['toggle', Connected, Stopping, Idle],
+    ['connect', Connected], ['disconnect', Idle],
+    ['connect', Idle, Starting, Failed], ['connect', Idle, Starting, Blocked],
+    ['connect', Idle, Starting, Unconfirmed]
+  ]) {
+    for (const cold of [true, false]) {
+      const f = fixture();
+      const ability = Object.assign(new f.EntryAbility(), {context:f.context, callee:{on() {}, off() {}}});
+      const want = {parameters:{hdyAction:op}};
+      const shortcut = {launchReasonMessage:'shortcut'};
+      if (cold) {
+        ability.onCreate(want, shortcut);
+        f.controller.emit(initial);
+      } else {
+        ability.onCreate({}, {});
+        ability.onBackground();
+        f.controller.emit(initial);
+        ability.onNewWant(want, {});
+        assert.equal(f.takeSystemAction(), undefined, 'an untrusted Want cannot run a shortcut');
+        ability.onNewWant(want, shortcut);
+      }
+      ability.onForeground();
+      assert.equal(f.takeSystemAction()?.op, op);
+      assert.equal(f.takeSystemAction(), undefined, 'each shortcut is dispatched once');
+      assert.deepEqual(f.calls, [], 'only the foreground page executes the queued action');
+      for (const state of states) f.controller.emit(state);
+      await tick();
+      assert.equal(f.moves, 0, op + ' must leave the application in the foreground');
+      assert.equal(f.storage.get('hdyVisible'), true);
+      ability.onDestroy();
+    }
   }
-  s.shortcut('connect');
-  c.emit(VpnState.Connected);
-  assert.equal(f.moves, 2);
-  s.foreground(false);
-  s.shortcut('connect');
-  s.foreground(true);
-  assert.equal(f.moves, 3, 'a repeated connect returns without starting another tunnel');
-  c.emit(VpnState.Idle);
-  s.foreground(false);
-  s.shortcut('disconnect');
-  s.foreground(true);
-  assert.equal(f.moves, 4, 'disconnect while idle also returns');
 }
 
 async function foregroundNode() {
@@ -510,9 +698,259 @@ async function replaceLookup(fail) {
 async function failedLookup() { await replaceLookup(true); }
 async function staleLookup() { await replaceLookup(false); }
 
+async function independentCardViews() {
+  const f = fixture(), cards = new f.SwitchCards();
+  const context = f.context;
+  const ticket = f.tickets.get('15');
+  const button = Object.assign(new f.Card(), {instance:'15', ticket, state:'on'});
+  for (const key of [...f.CARD_ACTIONS, 'customize', 'profiles', 'update', 'nodes']) {
+    button.view(key);
+    const post = f.posts.pop();
+    assert.equal(post.action, 'router');
+    assert.equal(f.cardCommand(context,JSON.stringify(post.params)), '');
+    assert.ok(f.receiveSystemAction(context, {parameters: {formId:'15', params:JSON.stringify(post.params)}}, {}));
+    const request = f.takeSystemAction();
+    assert.deepEqual([request.op,request.view,request.card],['cardView',key,'15']);
+    assert.equal(f.takeSystemAction(), undefined);
+  }
+  assert.deepEqual(f.calls, []);
+  for (const hdyView of ['', 'toggle', 'disconnect', 'invalid', true]) {
+    const params = JSON.stringify({hdyCard:'15', hdyTicket:ticket, hdyView});
+    assert.equal(f.receiveSystemAction(context, {parameters:{params}}, {}),false);
+    assert.equal(f.takeSystemAction(), undefined);
+  }
+  f.forms.push({formName, formId:'22', dimension:3});
+  f.tickets.set('22',randomUUID());
+  const prefs = {buttons:['mode','apps','ipv6','apps','invalid','kill'], details:true, hideNode:true};
+  f.saveCardPreferences(context,'15', ticket,prefs);
+  const full = f.readCardPreferences(context,'15',ticket);
+  assert.deepEqual(full.buttons,['mode','apps','ipv6','kill']);
+  assert.deepEqual(f.displayedButtons(full.buttons, 1),['mode']);
+  assert.equal(f.displayedButtons(f.CARD_ACTIONS, 3).length,7);
+  assert.throws(() => f.saveCardPreferences(context,'22', ticket,prefs));
+  const status = {state:'on', node:'Example', up:'1 KB/s', down:'2 KB/s', proxy:false, extras:{
+    profile:'Local example', usage:'2 GB', ping:'23 ms', remote:true, feedback:'ok', enabled:['ipv6']}};
+  cards.update(context,status,true);
+  await tick();
+  const [a,b] = f.updates;
+  assert.deepEqual(a.buttons,['mode','apps','ipv6']);
+  assert.deepEqual(a.captions,['VPN','应用','IPv6']);
+  assert.deepEqual(a.enabled,['ipv6']);
+  assert.deepEqual(b.enabled,[]);
+  assert.deepEqual([a.node,a.profile,a.ping,a.usage,a.feedback],['','Local example','23 ms','2 GB','ok']);
+  assert.deepEqual([b.node,b.profile,b.usage,b.buttons],['Example','','',[]]);
+  status.extras.profile = 'https://private.invalid/password';
+  cards.update(context,status,true);
+  await tick();
+  assert.equal(f.updates.at(-2).profile,'');
+  f.tickets.set('15',randomUUID());
+  assert.deepEqual(f.readCardPreferences(context,'15',f.tickets.get('15')), {buttons:[],details:false,hideNode:true});
+  f.deleteCardPreferences(context,'15');
+  assert.deepEqual(f.readCardPreferences(context,'15',ticket),f.defaultCardPreferences());
+
+  // Exercise the foreground dispatcher. A route never saves settings,
+  // updates a subscription or starts a VPN without the in-app action.
+  const rootPage = read('ets/pages/Index.ets');
+  const dispatcher = rootPage.slice(rootPage.indexOf('  private openCardView('), rootPage.indexOf('  private handleSystemAction('));
+  const module = {};
+  compile('const HdyPanel = {Quick:1,Nodes:2,Profiles:3};const VpnState = {Connected:2};' +
+    'const CARD_ACTIONS=' + JSON.stringify(f.CARD_ACTIONS) + ';export class Page { ' + dispatcher + '}')(module);
+  const refreshed = [];
+  const page = Object.assign(new module.Page(), {
+    active:true, visible:true, profiles:[{id:'one',remote:true}],
+    showPanel(key) {this.panel = key;}, homeNodeAction(speed) {assert.equal(speed, false);this.panel = 2;},
+    openSetting(name) { this.section = name; },
+    text(zh) {return zh;}, getUIContext() {return {showAlertDialog: dialog => {this.dialog = dialog;}};},
+    refreshProfile(id) { refreshed.push(id); }, toast() {}
+  });
+  page.openCardView('15','customize');
+  assert.deepEqual([page.editingCard,page.section],['15','cards']);
+  for (const action of f.CARD_ACTIONS) {
+    page.openCardView('15',action);
+    assert.deepEqual([page.panel,page.cardView],[1,action]);
+  }
+  page.openCardView('15','nodes');
+  assert.equal(page.panel,2);
+  page.openCardView('15','profiles');
+  assert.equal(page.panel,3);
+  page.openCardView('15','update');
+  assert.deepEqual(refreshed, []);
+  page.profiles = [{id:'two',remote:true}];
+  page.dialog.secondaryButton.action();
+  assert.deepEqual(refreshed, [], 'ignore profile changes while the confirmation is visible');
+  page.openCardView('15','update');
+  page.dialog.secondaryButton.action();
+  assert.deepEqual(refreshed,['two']);
+  page.section = 'feedback';
+  page.openCardView('15','nodes');
+  assert.equal(page.section,'feedback');
+}
+
+async function cardDisclosure() {
+  const f = fixture(), cards = new f.SwitchCards();
+  const id = '15', ticket = f.tickets.get(id), file = f.ticketFile(f.context,id) + '.options';
+  async function publish() {
+    cards.update(f.context, {state:'on', node:'Example', up:'—', down:'—', proxy:false,
+      extras:{profile:'Trial', usage:'3 GB', enabled:['apps','share']}}, true);
+    await tick();
+    const {node,profile,usage,buttons,enabled} = f.last();
+    return [node,profile,usage,buttons,enabled];
+  }
+  const hidden = ['','','',[],[]];
+  assert.deepEqual(await publish(), ['Example','','',[],[]], 'legacy card without an options file');
+  const settings = {buttons:['apps'], details:true, hideNode:true};
+  f.saveCardPreferences(f.context,id,ticket,settings);
+  assert.deepEqual(await publish(), ['','Trial','3 GB',['apps'],['apps']]);
+  f.optionError = 13900013;
+  assert.deepEqual(await publish(),hidden,'permission denied');
+  f.optionError = 0;
+  for (const bad of ['{', 'null', JSON.stringify({ticket,buttons:[],details:true}),
+    JSON.stringify({...settings,ticket,hideNode:0}), JSON.stringify({...settings,ticket:randomUUID()})]) {
+    f.options.set(file,bad);
+    assert.deepEqual(await publish(),hidden,'missing or invalid authorization');
+  }
+  f.saveCardPreferences(f.context,id,ticket,{...settings,hideNode:false});
+  assert.deepEqual(await publish(), ['Example','Trial','3 GB',['apps'],['apps']]);
+  f.tickets.set(id,randomUUID());
+  assert.deepEqual(await publish(),hidden,'reused form id');
+}
+
+async function cardLabels() {
+  const f = fixture();
+  const keys = ['extra','unblocker','ipv6','apps','share','kill','mode'];
+  assert.deepEqual(f.CARD_ACTIONS,keys);
+  assert.deepEqual([1,2,3].map(f.cardButtonLimit),[1,3,7]);
+  assert.deepEqual(f.cardCaptions(keys,false),['落地','前置','IPv6','应用','共享','保护','VPN']);
+  assert.deepEqual(f.cardCaptions(['mode'],true),['代理']);
+  const cfg = {chainStatus:'extra_security',ipv6:true,appMode:'allow',allowConnectionFromLan:true,
+    serviceMode:'proxy',killSwitch:true};
+  assert.deepEqual(f.cardExtras(cfg).enabled,['extra','ipv6','apps','share','kill']);
+  assert.deepEqual(f.cardExtras({chainStatus:'unblocker',serviceMode:'proxy'}).enabled,['unblocker','mode']);
+  for (const dimension of [1,2,3]) {
+    const buttons = f.displayedButtons(['ipv6','apps','mode','extra','share','kill','unblocker'],dimension);
+    const view = Object.assign(new f.Card(),{buttons,captions:f.cardCaptions(buttons,true),lit:[]});
+    assert.equal(view.label('ipv6'),'IPv6');
+    assert.equal(view.label('ipv6',true),'IPv6，已关闭');
+    view.lit = ['ipv6','mode'];
+    assert.equal(view.label('ipv6'),'✓IPv6');
+    assert.equal(view.label('ipv6',true),'IPv6，已开启');
+    if (dimension > 1) assert.equal(view.label('mode'),'代理');
+  }
+}
+
+async function cardLanguage() {
+  assert.doesNotMatch(card,/^import\s/m,'standalone form must have no app imports');
+  const f = fixture(), s = f.session;
+  const ticket = f.tickets.get('15');
+  const opts = {buttons:['ipv6','kill'],details:false,hideNode:true};
+  const ability = Object.assign(new f.SwitchFormAbility(),{context:f.context});
+  const add = () => ability.onAddForm({parameters:{formId:'15',dimension:3}});
+  f.forms[0].dimension = 3;
+  f.saveCardPreferences(f.context,'15',ticket,opts);
+  assert.equal(add().english,false);
+  s.init(f.context);
+  s.setProfile({...f.profiles[0],name:'Undisclosed'},false,'',
+    f.cardExtras({killSwitch:true,ipv6:true},{name:'Undisclosed'}));
+  await tick();
+  assert.deepEqual(f.last().captions,['IPv6','保护']);
+  f.storage.set('hdyLanguage','en');
+  s.foreground(false);
+  await tick();
+  assert.equal(f.last().english,true);
+  assert.equal(f.last().state,'off');
+  assert.equal(f.last().node,'');
+  assert.equal(f.last().profile,'');
+  assert.deepEqual(f.last().captions,['IPv6','Kill switch']);
+  assert.deepEqual(f.last().enabled,['ipv6','kill']);
+  const view = Object.assign(new f.Card(),f.last(),{lit:f.last().enabled});
+  assert.equal(view.label('kill'),'✓Kill switch');
+  assert.equal(view.label('kill',true),'Kill switch, on');
+  assert.equal(view.status(),'Disconnected');
+  view.change();
+  assert.equal(f.posts.at(-1).params.hdyOp,'connect');
+  for (const state of ['on','starting','stopping','blocked','unconfirmed','error','off']) {
+    view.state = state;
+    for (const proxy of [true,false]) {
+      view.proxy = proxy;
+      assert.doesNotMatch(view.status(),/[\u4e00-\u9fff]/);
+    }
+  }
+  view.state = 'blocked';
+  view.change();
+  assert.equal(f.posts.at(-1).params.hdyOp,'disconnect');
+  for (const [feedback,label] of [['busy','Updating'],['ok','Updated'],['failed','Failed']]) {
+    view.feedback = feedback;
+    assert.equal(view.updateStatus(),label);
+  }
+  f.storage.delete('hdyLanguage');
+  assert.equal(add().english,true,'cold form creation retains the language without a window');
+  assert.deepEqual(add().captions,['IPv6','Kill switch']);
+  f.saveCardPreferences(f.context,'15',ticket,{...opts,buttons:f.CARD_ACTIONS});
+  const wide = add();
+  assert.deepEqual(wide.captions,['Exit','In','IPv6','Apps','LAN','KS','VPN']);
+  assert.deepEqual(wide.spoken,['Exit proxy','Entry proxy','IPv6','Per-app routing','Share on LAN',
+    'Kill switch','Service mode, VPN']);
+  assert.ok(wide.captions.every(c => c.length <= 4));
+  const dense = Object.assign(new f.Card(),wide,{lit:['kill']});
+  assert.equal(dense.label('kill'),'✓KS');
+  assert.equal(dense.label('kill',true),'Kill switch, on');
+  assert.equal(dense.label('apps',true),'Per-app routing, off');
+  f.locale = 'en-US';
+  f.storage.set('hdyLanguage','zh');
+  s.foreground(true);
+  await tick();
+  assert.equal(f.last().english,false);
+  assert.equal(add().english,false);
+  f.storage.set('hdyLanguage','system');
+  s.foreground(false);
+  await tick();
+  assert.equal(f.last().english,true);
+  f.locale = 'zh-Hans';
+  assert.equal(add().english,false);
+  s.foreground(true);
+  await tick();
+  assert.equal(f.last().english,false);
+  assert.deepEqual(f.calls,[]);
+  assert.equal(f.last().ticket,ticket);
+}
+
+async function exitGroupCard() {
+  const f = fixture(), s = f.session, c = f.controller;
+  s.init(f.context);
+  const main = {...f.profiles[0],name:'Profile',upload:1024,download:2048,unlimited:true};
+  const hop = {updatedAt:123,nodes:['Exit A','Exit B']};
+  const cfg = {chainStatus:'extra_security',chainNode:AUTO_NODE};
+  const extras = f.cardExtras(cfg,main,hop,'Exit A',13);
+  assert.deepEqual([extras.noticeSpeed, extras.noticeNames, extras.usage], [true,false,'3.0 KB / ∞']);
+  for (const total of [10 * 1024 ** 4,10 * 1024 ** 4 + 1]) {
+    const data = {...main,total,unlimited:false};
+    assert.equal(f.cardExtras(cfg,data).usage.endsWith('∞'),f.noQuotaLimit(data));
+  }
+  const redacted = f.cardExtras({...cfg,noticeNames:true,noticeSpeed:false}, {...main,protectedConfig:true},hop,'Exit A',13);
+  assert.deepEqual([redacted.profile,redacted.usage,redacted.exit.active,redacted.exit.names,redacted.ping],
+    ['','','',[],'']);
+  assert.deepEqual([redacted.noticeSpeed,redacted.noticeNames],[false,true]);
+  s.setProfile(f.profiles[0],false,'Main',extras);
+  c.emit(VpnState.Connected);
+  await tick();
+  assert.equal(f.last().node, 'Exit A');
+  assert.equal(f.last().ping, '13 ms');
+  assert.equal(JSON.stringify(f.last()).includes('Exit B'), false);
+  f.result = JSON.stringify({code:0,active:1,delays:[13,29]});
+  c.onTraffic(1024,1024);
+  await tick();
+  assert.deepEqual(f.polls.at(-1),['chainStatus',-1,'123']);
+  assert.equal(f.last().node,'Exit B');
+  assert.equal(f.last().ping,'29 ms');
+  s.setProfile({...f.profiles[0],protectedConfig:true},false,'Hidden');
+  await tick();
+  assert.equal(f.last().node,'');
+}
+
 (async () => {
-  for (const run of [desktopRegistration, commands, backgroundCall, coldStart, restrictions, publishing, traffic, shortcuts,
-    cancellation, resetRates, replaceSession, replaceAttachment, failedLookup, staleLookup, foregroundNode]) {
+  for (const run of [desktopRegistration, independentCardViews, cardDisclosure, cardLabels, cardLanguage, exitGroupCard, commands, backgroundCall, coldStart, staleSpinner, restrictions, publishing, traffic, shortcutStaysForeground,
+    cancellation, resetRates, replaceSession, replaceAttachment, failedLookup, staleLookup, foregroundNode,
+    terminalDelivery, disclosureDelivery, deliveryBudget]) {
     try {
       await run();
       console.log('PASS desktop session', run.name);

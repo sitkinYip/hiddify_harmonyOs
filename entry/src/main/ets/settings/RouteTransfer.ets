@@ -7,7 +7,7 @@ import { chooseListFile, saveListFile } from './ListFile';
 import { ImportPlan, previewRoutes, applyRoutes, exportRoutes, ruleHost } from './RuleExchange';
 import { discardRules, importRules } from './RuleFiles';
 import { BUILTIN_LABELS, RouteItem, RULE_ACTION_NAMES, RULE_ACTIONS } from './RouteModel';
-import { AppSettings, BUILTIN_ROUTES, RuleSet, validateSettings } from './SettingsStore';
+import { AppSettings, BUILTIN_ROUTES, RouteRule, RuleSet, validateSettings } from './SettingsStore';
 
 @Component
 export struct HdyRouteTransfer {
@@ -156,6 +156,9 @@ export struct HdyRouteTransfer {
     if (!r.enabled) {
       details.push('停用');
     }
+    if (r.packageNames?.length) {
+      details.push('来源应用 ' + r.packageNames.join('、'));
+    }
     if (r.proxyFilter) {
       details.push(r.proxyFilter);
     }
@@ -198,6 +201,9 @@ export struct HdyRouteTransfer {
         .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
         .onClick((): void => { this.write(true); })
     }.width('100%')
+    if (this.config.rules.some((rule: RouteRule): boolean => !!rule.packageNames?.length)) {
+      Text('导出会包含所选来源应用的包名。').fontSize(14).fontColor($r('app.color.ui_secondary'))
+    }
     if (this.config.ruleSets?.length) {
       Text('导出包含完整规则集地址，分享前请检查访问令牌。本地文件只保存引用，换设备后无法读取。')
         .fontSize(14).fontColor($r('app.color.ui_secondary'))
@@ -208,6 +214,10 @@ export struct HdyRouteTransfer {
   preview() {
     Text('导入 ' + this.plan.items.length + ' 条规则').fontSize(17).fontWeight(FontWeight.Medium)
       .fontColor($r('app.color.ui_text'))
+    if (this.plan.items.some((item: RouteItem): boolean => !!item.rule?.packageNames?.length)) {
+      Text('含来源应用的规则导入后会停用。请在路由列表打开开关，核对本机应用后再启用。')
+        .fontSize(14).lineHeight(20).fontColor($r('app.color.ui_secondary'))
+    }
     Column({ space: 10 }) {
       ForEach(this.plan.items, (item: RouteItem) => {
         Text(this.description(item)).width('100%').fontSize(15).fontColor($r('app.color.ui_text'))

@@ -201,7 +201,7 @@ func (s settings) validateProvider() int {
 }
 
 // This directory is below the app-private work directory supplied by ArkTS.
-// Nothing here is shared with profile exports, settings, or offline tests.
+// Nothing here is shared with profile exports or settings.
 func (s settings) providerDirectory(dir string) string {
 	if s.ChainMode == config.ChainModePsiphon {
 		return filepath.Join(dir, "chain-psiphon")
@@ -220,7 +220,7 @@ func (s settings) initProviderDirectory(dir string) bool {
 
 // Exactly one instance per session. In front of a profile, every member's
 // detour is checked by prepare(). Behind it, the provider is the selector's
-// sole member, and can dial only through the fixed main node. DNS, proxy rules
+// sole member, and dials through the private main selector. DNS, proxy rules
 // and the final outbound still use this selector in both directions.
 func (s settings) providerOptions(built *option.Options, normalized map[string]option.Outbound, cfg *option.Options, selection *option.SelectorOutboundOptions, dir string) (option.Outbound, int) {
 	var none option.Outbound
@@ -233,11 +233,10 @@ func (s settings) providerOptions(built *option.Options, normalized map[string]o
 	tag := s.providerTag()
 	var expected, detour string
 	if s.fixedProvider() {
-		if len(selection.Outbounds) != 1 || selection.Outbounds[0] != selection.Default {
+		if len(selection.Outbounds) == 0 || selection.Default == "" {
 			return none, badChain
 		}
-		expected, detour = selectedTag, selection.Default
-		selection.Default, selection.Outbounds = tag, []string{tag}
+		expected, detour = selectedTag, chainMainTag
 	}
 	path := s.providerDirectory(dir)
 	if cfg.Experimental == nil {

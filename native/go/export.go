@@ -10,6 +10,7 @@ import (
 
 	"github.com/hiddify/hiddify-core/v2/confenc"
 	"github.com/hiddify/hiddify-core/v2/config"
+	"github.com/sagernet/sing-box/option"
 )
 
 //export HdyValidateRules
@@ -68,6 +69,7 @@ func HdyParse(content *C.char) *C.char {
 		Code       int       `json:"code"`
 		Nodes      []string  `json:"nodes"`
 		Types      []string  `json:"types"`
+		Warnings   []string  `json:"warnings,omitempty"`
 		Transports []string  `json:"transports"`
 		Security   []string  `json:"security"`
 		VPN        []vpnHint `json:"vpn,omitempty"`
@@ -85,6 +87,7 @@ func HdyParse(content *C.char) *C.char {
 				node = plainNode(node)
 				result.Nodes = append(result.Nodes, node.Tag)
 				result.Types = append(result.Types, node.Type)
+				result.Warnings = append(result.Warnings, option.InsecureReason(node.Options))
 				result.Transports = append(result.Transports, config.ProxyTransport(node.Options))
 				result.Security = append(result.Security, config.ProxySecurity(node.Options))
 			}

@@ -38,7 +38,8 @@ export enum Signal {
   VpnLogin,
   RequestOwner,
   ConfirmOwner,
-  ProviderChoice
+  ProviderChoice,
+  PeerAck
 }
 
 export function validVpnId(id: string): boolean {
@@ -86,10 +87,11 @@ export function unlisten(subscriber?: commonEventManager.CommonEventSubscriber):
   }
 }
 
-export function notify(bundle: string, event: string, session: string, signal: Signal, detail: string = ''): void {
+export function notify(bundle: string, event: string, session: string, signal: Signal, detail: string = '',
+  marker: string = ''): void {
   try {
     commonEventManager.publish(event, {
-      bundleName: bundle, code: signal, data: session, parameters: { detail: detail }
+      bundleName: bundle, code: signal, data: session, parameters: { detail: detail, marker: marker }
     }, (err) => {
       if (err) {
         hilog.warn(0x0000, 'VpnChannel', 'Event delivery error %{public}d', err.code);

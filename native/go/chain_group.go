@@ -77,6 +77,14 @@ func hopAddresses(node option.Outbound) hopSet {
 			for _, peer := range o.Peers {
 				add(peer.Address, peer.Port)
 			}
+		case *option.AwgEndpointOptions:
+			for _, peer := range o.Peers {
+				add(peer.Address, peer.Port)
+			}
+		case *option.MieruOutboundOptions:
+			for _, binding := range o.PortBindings {
+				add(o.Server, binding.Port)
+			}
 		case *option.OpenVPNClientEndpointOptions:
 			for _, peer := range o.Servers {
 				add(peer.Server, peer.ServerPort)
@@ -309,7 +317,7 @@ func (g *chainGroup) attach(manager adapter.OutboundManager, p *proxySet, s sett
 	if !found || !valid || !selector.SelectOutbound(chainMemberTag(g.initial)) {
 		return false
 	}
-	second := &proxySet{initial: g.initial, preferred: g.initial, secondary: true, selector: selector,
+	second := &proxySet{manager: manager, initial: g.initial, preferred: g.initial, secondary: true, selector: selector,
 		keep: g.keep, router: p.router, dns: p.dns, out: make([]adapter.Outbound, len(g.nodes))}
 	for i, blocked := range g.keep.excluded {
 		if blocked {
@@ -328,7 +336,7 @@ func (g *chainGroup) attach(manager adapter.OutboundManager, p *proxySet, s sett
 			return false
 		}
 	}
-	// No transfer probes or implicit downloads on the other subscription.
+	// Manual bandwidth requests require a plan. Never inherit implicit downloads from the primary group.
 	opts := settings{TestURL: s.TestURL, TimeoutMs: s.TimeoutMs, IntervalSec: s.IntervalSec,
 		Concurrency: s.Concurrency, ToleranceMs: int(config.BalancerTolerance),
 		AutoMode: config.DefaultProxyLowest, ChainStatus: config.ChainStatusOff, KeepTop: s.ChainKeepTop}

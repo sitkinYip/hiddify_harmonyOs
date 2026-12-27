@@ -28,6 +28,9 @@ const kits = {
   }},
   '../settings/SettingsStore': {loadIdentity: async () => ({enabled,seed:'fixture'})}
 };
+const report = {};
+new Function('exports',compile(source('profiles/ProfileReport')))(report);
+kits['./ProfileReport'] = report;
 const api = {};
 new Function('exports','require',compile(source('profiles/ProfileProtection')))(api, id => kits[id]);
 const panel = source('components/HdyShareOptions');
@@ -48,8 +51,10 @@ async function main() {
     assert.equal((await api.receiveShare({},text)).kind,'plain');
   }
   assert.equal(requests.length,0);
-  await assert.rejects(api.receiveShare({},'locked'),/解锁密码/);
-  await assert.rejects(api.receiveShare({},'locked','bad'),/解锁失败/);
+  await assert.rejects(api.receiveShare({},'locked'),e => report.profileChallenge(e) === 'unlock' &&
+    e.kind === report.ProfileAccess.Password && /解锁密码/.test(e.message));
+  await assert.rejects(api.receiveShare({},'locked','bad'),e => report.profileChallenge(e) === 'unlock' &&
+    e.kind === report.ProfileAccess.WrongPassword && /解锁失败/.test(e.message));
   assert.ok(requests.every(q=>!JSON.parse(q.settings).hwid));
   enabled = true;
   assert.equal((await api.receiveShare({},'locked')).text,'LOCAL');

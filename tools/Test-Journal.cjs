@@ -30,4 +30,41 @@ assert.ok(journal.exitLabel(3) && journal.exitLabel(4) && journal.exitLabel(5) &
 assert.equal(journal.appKind('VPN 连接失败'),7);
 assert.deepEqual(JSON.parse(journal.appReport([event])),[{at:5201,level:4,kind:7}]);
 assert.ok(!journal.appReport([event]).includes('private-fixture'));
+const incidents = {};
+const memory = new Map();
+const fileIo = {
+  OpenMode:{WRITE_ONLY:1, CREATE:2, TRUNC:4},
+  readTextSync: file => memory.get(file) ?? '',
+  openSync: file => ({fd:file}),
+  writeSync: (file, data) => { memory.set(file, data); return data.length; },
+  closeSync() {}, unlinkSync: file => memory.delete(file)
+};
+const incidentCode = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/vpn/VpnIncidents.ets'), 'utf8');
+new Function('exports', 'require', ts.transpileModule(incidentCode, {
+  compilerOptions: {target:ts.ScriptTarget.ES2021, module:ts.ModuleKind.CommonJS}
+}).outputText)(incidents, id => id === '@kit.CoreFileKit' ? {fileIo} : journal);
+const history = new incidents.VpnIncidents();
+history.open('/private');
+for (let i = 0; i < 24; ++i) history.failure('PRIVATE_TEXT ' + i);
+history.failure('VPN 扩展无响应，请重试');
+history.noticeLost();
+assert.equal(memory.size, 1);
+const [filename, raw] = [...memory][0];
+assert.doesNotMatch(raw, /PRIVATE_TEXT|VPN|[\u4e00-\u9fff]/);
+const reload = new incidents.VpnIncidents();
+reload.open('/private');
+assert.equal(reload.rows.length, 16);
+assert.match(reload.rows[0].message, /通知/);
+assert.match(reload.rows[1].message, /扩展无响应/);
+assert.equal(reload.rows[1].kind, 7);
+assert.ok(new Set(reload.rows.map(item => item.id)).size === 16);
+assert.doesNotMatch(JSON.stringify(reload.rows), /PRIVATE_TEXT/);
+assert.deepEqual(journal.combinedLogs(reload.rows, [], {...setup, since:reload.rows[0].at}), []);
+reload.clear();
+assert.equal(memory.size, 0);
+memory.set(filename, '[{"code":-1,"at":2},{"code":1,"at":0,"message":"PRIVATE_TEXT"}]');
+const corrupt = new incidents.VpnIncidents();
+corrupt.open('/private');
+assert.deepEqual(corrupt.rows, []);
+console.log('PASS bounded numeric VPN failure history, reason labels, redaction, malformed storage and clear');
 console.log('PASS sources, levels, search, 1000/2500/5000 rows, clear, last exit and export allowlist');

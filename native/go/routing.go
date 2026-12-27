@@ -67,7 +67,8 @@ func (s settings) validRuleSets() bool {
 		return false
 	}
 	for _, r := range s.Rules {
-		if len(r.ProxyFilter) > 512 {
+		if len(r.ProxyFilter) > 512 || !r.validOwnerRule() ||
+			(r.Enabled && len(r.PackageNames) > 0 && (s.Serverless || s.ServiceMode != "tun")) {
 			return false
 		}
 		for _, ref := range r.RuleSets {
@@ -242,6 +243,7 @@ type routingPolicy struct {
 	routes, dns []fields
 	sets        []option.RuleSet
 	protocols   []string
+	ownerSniff  []string
 }
 
 // Preserve rule order. An earlier direct match must still be able to use
@@ -286,10 +288,21 @@ func (p *routingPolicy) sniffRules() []fields {
 		}
 		return []fields{{"network": []string{"tcp", "udp"}, "action": "sniff", "sniffer": names, "timeout": "300ms"}}
 	}
-	if !hasDomains {
-		return []fields{tcp}
+	var rules []fields
+	// App-specific domains are deliberately absent from the shared DNS
+	// policy. Inspect these owners on any port, including QUIC on UDP.
+	if len(p.ownerSniff) != 0 {
+		names := slices.Clone(p.ownerSniff)
+		slices.Sort(names)
+		rules = append(rules, fields{"inbound": "vpn", "package_name": slices.Compact(names),
+			"network": []string{"tcp", "udp"}, "action": "sniff",
+			"sniffer": []string{"tls", "http", "quic"}, "timeout": "300ms"})
 	}
-	return []fields{tcp, {"network": "udp", "port": 443, "action": "sniff", "sniffer": []string{"quic"}, "timeout": "300ms"}}
+	rules = append(rules, tcp)
+	if hasDomains {
+		rules = append(rules, fields{"network": "udp", "port": 443, "action": "sniff", "sniffer": []string{"quic"}, "timeout": "300ms"})
+	}
+	return rules
 }
 
 func (p *routingPolicy) addDNS(match fields, action, directResolver string) {
@@ -311,8 +324,13 @@ func (p *routingPolicy) compile(ctx context.Context, s settings, dir, directReso
 	if !s.validRuleSets() || s.RuleDir != "" && s.RuleDir != root {
 		return false
 	}
-	// These two checks verify the tunnel itself independently of user policy.
-	p.routes = append(p.routes, routeAction(fields{"domain": tunnelProbeHosts, "port": 443, "network": "tcp"}, "proxy"))
+	// A user's blocked app may visit the same sites. In owner mode only
+	// requests identified by the VPN extension as our own get this exception.
+	probe := fields{"domain": tunnelProbeHosts, "port": 443, "network": "tcp"}
+	if len(s.ownerPackages()) != 0 {
+		probe["inbound"], probe["package_name"] = "vpn", []string{ownerToken(ownerSelf)}
+	}
+	p.routes = append(p.routes, routeAction(probe, "proxy"))
 	p.addDNS(fields{"domain": tunnelProbeHosts}, "proxy", directResolver)
 	// Keep the pre-upgrade order when the user has not reordered anything.
 	// A user order references stable keys. Never let an unknown id execute
@@ -439,6 +457,9 @@ func (p *routingPolicy) addRule(ctx context.Context, s settings, r routeRule, ro
 	}
 	if pool := s.pools[strings.TrimSpace(r.ProxyFilter)]; r.Outbound == "proxy" && pool != nil {
 		route["outbound"] = pool.target
+	} else if len(r.PackageNames) != 0 && strings.TrimSpace(r.ProxyFilter) != "" {
+		// An explicit source-specific group must not become the main selector.
+		return false
 	}
 	match := fields{}
 	for _, key := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex"} {
@@ -469,7 +490,11 @@ func (p *routingPolicy) addRule(ctx context.Context, s settings, r routeRule, ro
 	}
 	p.routes = append(p.routes, route)
 	p.protocols = append(p.protocols, r.Protocols...)
-	if len(match) > 0 {
+	// A resolver can serve many applications. A source-app rule must never
+	// shadow existing DNS policy or turn a per-app block into global NXDOMAIN.
+	if len(match) > 0 && len(r.PackageNames) > 0 {
+		p.ownerSniff = append(p.ownerSniff, route["package_name"].([]string)...)
+	} else if len(match) > 0 {
 		action := r.Outbound
 		if route["network"] != nil || len(r.Protocols)+len(r.Ports)+len(r.SourcePorts)+len(r.SourceIPCidrs) > 0 {
 			// A DNS query cannot prove a connection's ports or protocol.

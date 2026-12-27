@@ -100,7 +100,7 @@ type chainIngress struct {
 
 func (p *proxySet) rememberIngress(row *trafficcontrol.TrackerMetadata) {
 	b := p.connections.ingress
-	if b == nil || !isChainOutbound(row.Outbound) {
+	if b == nil || !p.isExit(row.Outbound) {
 		return
 	}
 	main := p.selector.Selected(row.Metadata.Network)
@@ -119,6 +119,10 @@ func isChainOutbound(tag string) bool {
 	return tag == chainBalanceTag || strings.HasPrefix(tag, chainMemberPrefix)
 }
 
+func (p *proxySet) isExit(tag string) bool {
+	return isChainOutbound(tag) || (p.connections.after != "" && p.provider != nil && tag == p.provider.Tag())
+}
+
 func (p *proxySet) ingressTag(id uuid.UUID) string {
 	if id == uuid.Nil && p.selector != nil {
 		// The route preview has no flow ID. It reports the current selector.
@@ -135,7 +139,7 @@ func (p *proxySet) ingressTag(id uuid.UUID) string {
 }
 
 func (p *proxySet) flowIndex(row *trafficcontrol.TrackerMetadata) int {
-	if isChainOutbound(row.Outbound) {
+	if p.isExit(row.Outbound) {
 		return p.usageIndex(p.ingressTag(row.ID))
 	}
 	return p.usageIndex(row.Outbound)
@@ -179,9 +183,6 @@ func (c *nodeCounters) snapshot() []int64 {
 }
 
 func (p *proxySet) usageIndex(tag string) int {
-	if p.provider != nil && tag == p.provider.Tag() {
-		return p.initial
-	}
 	if suffix, ok := strings.CutPrefix(tag, proxyPrefix); ok {
 		if i, err := strconv.Atoi(suffix); err == nil && i >= 0 && i < len(p.out) {
 			return i
@@ -252,7 +253,7 @@ func (p *proxySet) nodeUsage() []int64 {
 	}
 	for _, row := range b.manager.Connections() {
 		tag := row.Outbound
-		if isChainOutbound(tag) {
+		if p.isExit(tag) {
 			tag = p.ingressTag(row.ID)
 		}
 		if group := groups[tag]; group != nil {
@@ -291,7 +292,7 @@ func newConnectionBook(nodes []option.Outbound, options settings) connectionBook
 		b.before = hop
 	case config.ChainStatusExtraSecurity:
 		b.after = hop
-		if options.ChainGroup {
+		if options.ChainGroup || options.fixedProvider() {
 			b.ingress = &chainIngress{entries: make(map[uuid.UUID]string)}
 		}
 	}
@@ -332,7 +333,7 @@ func (p *proxySet) flowChain(t *trafficcontrol.TrackerMetadata) []string {
 				}
 			}
 		default:
-			if isChainOutbound(tag) && p.connections.after != "" {
+			if p.isExit(tag) && p.connections.after != "" {
 				main := p.ingressTag(t.ID)
 				if strings.HasPrefix(main, proxyPrefix) {
 					appendNode(main)
@@ -352,8 +353,6 @@ func (p *proxySet) flowChain(t *trafficcontrol.TrackerMetadata) []string {
 						break
 					}
 				}
-			} else if p.provider != nil && tag == p.provider.Tag() {
-				appendNode(nodeTag(p.initial))
 			} else {
 				appendNode(tag)
 			}
@@ -397,13 +396,13 @@ func (p *proxySet) row(t *trafficcontrol.TrackerMetadata) connectionRow {
 	} else if m.RouteOriginalDestination.Addr.IsValid() {
 		row.Original = connectionAddr(m.RouteOriginalDestination)
 	}
-	if info := m.ProcessInfo; info != nil && len(info.PackageNames) == 1 {
+	if info := m.ProcessInfo; info != nil && len(info.PackageNames) == 1 && !strings.HasPrefix(info.PackageNames[0], ownerPrefix) {
 		row.Process = connectionHost(info.PackageNames[0])
 	}
 	if m.RouteRule != "" {
 		// Use the match recorded at route time. Re-evaluating the current
 		// rules would mislabel connections which survived a policy reload.
-		rule := m.RouteRule
+		rule := displayRule(m.RouteRule)
 		if strings.Contains(rule, "://") || strings.ContainsAny(rule, "@?#") || strings.IndexFunc(rule, unicode.IsControl) >= 0 {
 			rule = "rule"
 		}

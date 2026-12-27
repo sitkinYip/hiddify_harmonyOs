@@ -164,19 +164,18 @@ async function main() {
     assert.equal(app.views.at(-1).recent ?? -1,-1);
   });
   const provider = { chainMode: 'warp_auto', chainConsent: 'warp', chainStatus: 'extra_security' };
-  await check('third-party offline probes never load profiles or enter Go', async (app, session) => {
+  await check('provider probes require consent, both directions allow automatic entries', async (app, session) => {
     for (const chainStatus of ['extra_security', 'unblocker']) {
       for (const op of ['test', 'speed']) {
-        await assert.rejects(session.run(op, -1, {...provider, chainStatus}), /离线测速/);
         await assert.rejects(session.run(op, 0, {...provider, chainStatus, chainConsent: 'psiphon'}), /授权/);
       }
     }
-    await assert.rejects(session.run('select', -1, provider), /手动选择/);
+    await session.run('select', -1, provider);
     await session.run('select', 1, {...provider, chainProfileId: profile.id, chainNode: 'second'});
     await session.run('select', -1, {...provider, chainStatus: 'unblocker'});
     assert.equal(app.loaded, undefined);
     assert.deepEqual(app.offline, []);
-    assert.deepEqual(app.selections, [['one','second'],['one','#hdy-auto#']]);
+    assert.deepEqual(app.selections, [['one','#hdy-auto#'],['one','second'],['one','#hdy-auto#']]);
   });
   await check('live route key and permissions survive changes to the draft', async (app, session) => {
     app.activeRoute = 'provider';
@@ -187,7 +186,7 @@ async function main() {
     assert.equal(app.writes.at(-1).key, 'provider');
     for (const op of ['select', 'test', 'speed']) {
       app.replies.push(response({code:29}));
-      await assert.rejects(session.run(op, 1, {chainStatus:'off'}), op === 'select' ? /断开 VPN/ : /重新连接测速/);
+      await assert.rejects(session.run(op, 1, {chainStatus:'off'}), /当前链路/);
     }
     for (const [code, pattern] of [[21,/尚未就绪/],[26,/链式代理/],[28,/授权/]]) {
       app.replies.push(response({code}));

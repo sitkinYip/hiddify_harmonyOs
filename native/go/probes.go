@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptrace"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,6 +47,32 @@ func (p *speedPlan) valid(index, count int) bool {
 		}
 	}
 	return true
+}
+
+// Compatibility flags appear only after a handshake used a legacy path.
+// Do not wake dormant nodes or expose server names to the UI.
+func (c *controller) upgrades() []int {
+	p := c.engine
+	if p.manager == nil {
+		return nil
+	}
+	now := time.Now()
+	var indices []int
+	for i, out := range p.out {
+		if out == nil {
+			continue
+		}
+		tag := nodeTag(i)
+		if p.secondary {
+			tag = chainMemberTag(i)
+		} else if c.settings.ChainStatus == config.ChainStatusExtraSecurity && !c.settings.usesProvider() && p.chain == nil {
+			tag = "hdy-entry-" + strconv.Itoa(i)
+		}
+		if len(adapter.SunsetWarnings(p.manager, tag, now)) > 0 {
+			indices = append(indices, i)
+		}
+	}
+	return indices
 }
 
 func invalidNodes(p *proxySet) []int {
@@ -246,10 +273,12 @@ func (c *controller) run() {
 // Provider initialization runs in the upstream service. The UI polls status
 // while it is pending and can always stop without waiting for a test cycle.
 func (c *controller) probeReadyLocked() {
-	if c.settings.fixedProvider() || (c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst) {
+	if c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst {
 		return
 	}
-	c.awaitProvider = c.settings.usesProvider() && c.engine.providerStatus() != "ready"
+	// The shared exit can be waiting on an unreachable primary. Test only
+	// the entry candidates so we can recover without bypassing the exit.
+	c.awaitProvider = c.settings.usesProvider() && !c.settings.fixedProvider() && c.engine.providerStatus() != "ready"
 	if !c.awaitProvider {
 		index := c.state.Selected
 		if c.keep != nil || len(c.engine.rulePools) > 0 {
@@ -540,8 +569,14 @@ func (c *controller) routeLocked(i int, balanced bool) bool {
 	if distributed && !c.state.Distributed {
 		c.engine.balance.forgetRecent(-1)
 	}
+	before := c.engine.selector.Selected("tcp")
 	if !c.engine.selector.SelectOutbound(target) {
 		return false
+	}
+	if c.settings.fixedProvider() && (before == nil || before.Tag() != target) {
+		if service, ok := c.engine.provider.(adapter.InterfaceUpdateListener); ok {
+			service.InterfaceUpdated(context.Background())
+		}
 	}
 	if !distributed && c.state.Distributed {
 		c.engine.balance.forgetRecent(-1)

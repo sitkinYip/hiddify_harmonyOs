@@ -11,6 +11,16 @@ struct SwitchCard {
   @LocalStorageProp('up') up: string = '—';
   @LocalStorageProp('down') down: string = '—';
   @LocalStorageProp('proxy') proxy: boolean = false;
+  @LocalStorageProp('profile') profile: string = '';
+  @LocalStorageProp('usage') usage: string = '';
+  @LocalStorageProp('remote') remote: boolean = false;
+  @LocalStorageProp('ping') ping: string = '';
+  @LocalStorageProp('feedback') feedback: string = '';
+  @LocalStorageProp('buttons') buttons: string[] = [];
+  @LocalStorageProp('captions') captions: string[] = [];
+  @LocalStorageProp('spoken') spoken: string[] = [];
+  @LocalStorageProp('english') english: boolean = false;
+  @LocalStorageProp('enabled') lit: string[] = [];
 
   private pending(): boolean {
     return this.state === 'starting' || this.state === 'stopping';
@@ -20,16 +30,30 @@ struct SwitchCard {
     return this.state === 'on' || this.state === 'blocked' || this.state === 'unconfirmed' || this.state === 'stopping';
   }
 
+  private text(zh: string, en: string): string {
+    return this.english ? en : zh;
+  }
+
   private status(): string {
+    const compact = this.formDimension === 1;
     switch (this.state) {
-      case 'on': return this.proxy ? '代理已开' : '已连接';
-      case 'starting': return this.proxy ? '启动中' : '连接中';
-      case 'stopping': return this.proxy ? '关闭中' : '断开中';
-      case 'blocked': return '断网保护';
-      case 'unconfirmed': return '状态未知';
-      case 'error': return this.proxy ? '启动失败' : '连接失败';
-      default: return this.proxy ? '代理已关' : '未连接';
+      case 'on': return this.proxy ? this.text('代理已开', 'Proxy on') : this.text('已连接', 'Connected');
+      case 'starting': return this.proxy ? this.text('启动中', 'Starting') : this.text('连接中', 'Connecting');
+      case 'stopping': return this.proxy ? this.text('关闭中', 'Stopping') :
+        this.text('断开中', compact ? 'Stopping' : 'Disconnecting');
+      case 'blocked': return this.text('断网保护', 'Blocked');
+      case 'unconfirmed': return this.text('状态未知', 'Unknown');
+      case 'error': return this.text(this.proxy ? '启动失败' : '连接失败', compact ? 'Failed' :
+        this.proxy ? 'Start failed' : 'Connection failed');
+      default: return this.proxy ? this.text('代理已关', 'Proxy off') : this.text('未连接', compact ? 'VPN off' : 'Disconnected');
     }
+  }
+
+  private updateStatus(): string {
+    if (this.feedback === 'busy') {
+      return this.text('更新中', 'Updating');
+    }
+    return this.feedback === 'ok' ? this.text('已更新', 'Updated') : this.text('失败', 'Failed');
   }
 
   private ink(): Resource {
@@ -49,10 +73,29 @@ struct SwitchCard {
     postCardAction(this, { action: 'router', abilityName: 'EntryAbility' });
   }
 
-  private change(): void {
-    if (this.pending()) {
+  private view(target: string): void {
+    if (!this.instance || !this.ticket) {
+      this.open();
       return;
     }
+    postCardAction(this, {
+      action: 'router', abilityName: 'EntryAbility',
+      params: { hdyCard: this.instance, hdyTicket: this.ticket, hdyView: target }
+    });
+  }
+
+  private label(key: string, spoken: boolean = false): string {
+    const index = this.buttons.indexOf(key);
+    const caption = (spoken && this.spoken ? this.spoken[index] : '') || this.captions[index] || '';
+    if (!caption || key === 'mode') {
+      return caption;
+    }
+    const on = this.lit.includes(key);
+    return spoken ? caption + (on ? this.text('，已开启', ', on') : this.text('，已关闭', ', off')) :
+      (on ? '✓' : '') + caption;
+  }
+
+  private change(): void {
     if (!this.instance || !this.ticket) {
       this.open();
       return;
@@ -62,7 +105,7 @@ struct SwitchCard {
       action: 'call', abilityName: 'EntryAbility',
       params: {
         method: 'hdySwitch', hdyCard: this.instance, hdyTicket: this.ticket,
-        hdyOp: this.connected() ? 'disconnect' : 'connect'
+        hdyOp: this.pending() ? 'refresh' : this.connected() ? 'disconnect' : 'connect'
       }
     });
   }
@@ -107,10 +150,11 @@ struct SwitchCard {
       .width(44).height(44).accessibilityLevel('no').hitTestBehavior(HitTestMode.None)
     }
     .width(52).height(44).padding(0).backgroundColor(Color.Transparent)
-    .enabled(!this.pending()).opacity(this.pending() ? 0.88 : 1)
+    .opacity(this.pending() ? 0.88 : 1)
     .animation({ duration: 160, curve: Curve.EaseOut })
     .margin({ right: this.formDimension === 1 ? 7 : 10, top: this.formDimension === 1 ? 0 : 8 })
-    .accessibilityText(this.status() + (this.pending() ? '' : this.connected() ? '，断开连接' : '，连接'))
+    .accessibilityText(this.status() + (this.pending() ? this.text('，刷新状态', ', refresh status') :
+      this.connected() ? this.text('，断开连接', ', disconnect') : this.text('，连接', ', connect')))
     .id('hdy-card-switch').onClick((): void => this.change())
   }
 
@@ -125,13 +169,16 @@ struct SwitchCard {
   @Builder
   compact() {
     Column({ space: 3 }) {
-      Text('Hiddify').fontColor($r('app.color.ui_text')).fontWeight(FontWeight.Bold)
+      Text(this.buttons.length ? this.label(this.buttons[0]) : 'Hiddify')
+        .fontColor(this.buttons.length ? $r('app.color.ui_accent') : $r('app.color.ui_text')).fontWeight(FontWeight.Bold)
         .minFontSize(12).maxFontSize(16).maxLines(1)
       this.statusLine(13)
     }
     .justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Start)
     .width('100%').height('100%').padding({ left: 15, right: 60 })
-    .accessibilityText('打开 Hiddify，' + this.status()).onClick((): void => this.open())
+    .accessibilityText(this.text('打开 Hiddify，', 'Open Hiddify, ') + this.status() +
+      (this.buttons.length ? this.text('，', ', ') + this.label(this.buttons[0], true) : ''))
+    .onClick((): void => this.view(this.buttons.length ? this.buttons[0] : 'customize'))
   }
 
   @Builder
@@ -142,12 +189,14 @@ struct SwitchCard {
         .fillColor($r('app.color.ui_accent')).accessibilityLevel('no')
       Text('Hiddify').fontWeight(FontWeight.Bold).fontColor($r('app.color.ui_text'))
         .minFontSize(11).maxFontSize(this.formDimension === 2 ? 14 : 16).maxLines(1)
-      if (this.formDimension === 3 && this.node) {
+      if (this.formDimension === 3) {
         Blank()
         this.statusLine(14)
       }
     }
-    .width('100%').height(44).padding({ right: this.formDimension === 3 ? 58 : 49 })
+    .width('100%').height(this.buttons.length ? 39 : 44).padding({ right: this.formDimension === 3 ? 58 : 49 })
+    .id('hdy-card-configure').accessibilityText(this.text('自定义桌面卡片', 'Customize card'))
+    .onClick((): void => this.view('customize'))
   }
 
   @Builder
@@ -160,14 +209,52 @@ struct SwitchCard {
         .minFontSize(11).maxFontSize(15).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
     }.layoutWeight(1).height(24)
-    .accessibilityText((download ? '下行 ' : '上行 ') + (this.state === 'on' ? (download ? this.down : this.up) : '—'))
+    .accessibilityText((download ? this.text('下行 ', 'Download ') : this.text('上行 ', 'Upload ')) +
+      (this.state === 'on' ? (download ? this.down : this.up) : '—'))
   }
 
   @Builder
   nodeLine(size: number) {
     Text(this.node).fontWeight(FontWeight.Medium).fontColor($r('app.color.ui_text'))
-      .width('100%').fontSize(size).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      .layoutWeight(1).fontSize(size).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       .id('hdy-card-node')
+  }
+
+  @Builder
+  subscription() {
+    Row({ space: 3 }) {
+      Text(this.profile || this.text('配置文件', 'Profile')).fontColor($r('app.color.ui_secondary'))
+        .fontWeight(FontWeight.Medium).minFontSize(11).maxFontSize(13)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).height('100%')
+        .id('hdy-card-profile').accessibilityText(this.text('选择配置文件', 'Select profile'))
+        .onClick((): void => this.view('profiles'))
+      if (this.remote) {
+        if (this.feedback) {
+          Text(this.updateStatus())
+            .fontColor(this.feedback === 'failed' ? $r('app.color.ui_error') : $r('app.color.ui_accent'))
+            .fontSize(12).maxLines(1)
+        } else {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize('16vp').fontColor([$r('app.color.ui_accent')])
+            .width(34).height('100%').accessibilityText(this.text('更新订阅', 'Update subscription')).id('hdy-card-refresh')
+            .onClick((): void => this.view('update'))
+        }
+      }
+    }.width('100%').height(this.buttons.length ? 24 : 28)
+  }
+
+  @Builder
+  shortcuts() {
+    Row({ space: 4 }) {
+      ForEach(this.buttons, (key: string) => {
+        Text(this.label(key)).maxLines(1).minFontSize(10).maxFontSize(12)
+          .fontWeight(FontWeight.Medium).height(28).layoutWeight(1).textAlign(TextAlign.Center)
+          .backgroundColor(this.lit.includes(key) ? $r('app.color.ui_container') : $r('app.color.ui_surface'))
+          .fontColor(this.lit.includes(key) ? $r('app.color.ui_accent') : $r('app.color.ui_secondary'))
+          .borderRadius(15).id('hdy-card-view-' + key)
+          .accessibilityText(this.label(key, true))
+          .onClick((): void => this.view(key))
+      }, (key: string): string => key)
+    }.width('100%').height(28).margin({ top: 2 })
   }
 
   @Builder
@@ -176,28 +263,50 @@ struct SwitchCard {
       this.brand()
       Blank()
       if (this.formDimension === 3) {
-        if (this.node) {
-          this.nodeLine(19)
-        } else {
-          this.statusLine(21)
-        }
-        Row({ space: 12 }) {
+        Row({ space: 8 }) {
+          if (this.node) {
+            this.nodeLine(17)
+          } else {
+            Text(this.text('节点', 'Node')).fontSize(15).fontColor($r('app.color.ui_text')).layoutWeight(1)
+          }
+          if (this.ping) {
+            Text(this.ping).fontSize(13).fontColor($r('app.color.ui_accent')).maxLines(1)
+          }
+        }.height(this.buttons.length ? 22 : 26).width('100%').onClick((): void => this.view('nodes'))
+        Row({ space: 6 }) {
           this.rate(true)
           this.rate(false)
-        }
-        .width('100%').margin({ top: 9 })
+          if (this.usage) {
+            Text(this.usage).minFontSize(10).maxFontSize(12).maxLines(1).layoutWeight(1.4)
+              .fontColor($r('app.color.ui_secondary')).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }.width('100%').height(this.buttons.length ? 21 : 24).onClick((): void => this.open())
       } else {
-        this.statusLine(21)
-        if (this.node) {
-          Column() {
+        Row({ space: 4 }) {
+          this.statusLine(this.buttons.length ? 14 : 18)
+          if (this.ping) {
+            Text(this.ping).minFontSize(10).maxFontSize(12).maxLines(1).layoutWeight(1)
+              .textAlign(TextAlign.End).fontColor($r('app.color.ui_accent'))
+          }
+        }.width('100%').height(20).onClick((): void => this.open())
+        Row() {
+          if (this.node) {
             this.nodeLine(13)
-          }.width('100%').margin({ top: 5 })
+          } else {
+            Text(this.text('选择节点', 'Select node')).fontSize(13).fontColor($r('app.color.ui_secondary'))
+          }
+        }.width('100%').height(20).onClick((): void => this.view('nodes'))
+        if (this.usage && !this.buttons.length) {
+          Text(this.usage).minFontSize(10).maxFontSize(12).maxLines(1).fontColor($r('app.color.ui_secondary'))
         }
+      }
+      this.subscription()
+      if (this.buttons.length) {
+        this.shortcuts()
       }
     }
     .width('100%').height('100%').alignItems(HorizontalAlign.Start)
-    .padding({ left: 16, right: 14, top: 8, bottom: 16 })
-    .onClick((): void => this.open())
+    .padding({ left: 14, right: 12, top: 5, bottom: this.buttons.length ? 7 : 10 })
   }
 
   build() {

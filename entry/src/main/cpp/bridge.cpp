@@ -1,4 +1,5 @@
 #include "napi/native_api.h"
+#include "owner.h"
 
 #include <atomic>
 #include <dlfcn.h>
@@ -38,12 +39,24 @@ struct Engine {
     Free release = symbol<Free>("HdyFree");
     Connect connect = symbol<Connect>("HdyConnect");
     ConnectOptions connectOptions = symbol<ConnectOptions>("HdyConnectWithOptions");
+    SetOwnerFinder setOwnerFinder = symbol<SetOwnerFinder>("HdySetOwnerFinder");
 
     template <typename T> T symbol(const char *name) const
     {
         return handle ? reinterpret_cast<T>(dlsym(handle, name)) : nullptr;
     }
 };
+
+const Engine &GetEngine()
+{
+    static const Engine engine;
+    return engine;
+}
+
+napi_value RegisterOwner(napi_env env, napi_callback_info info)
+{
+    return RegisterOwnerFinder(env, info, GetEngine().setOwnerFinder);
+}
 
 enum class Operation { CHECK, START, STOP, PARSE, CONNECT, CONNECT_OPTIONS, COMMAND, STATS, REPLY,
     UNLOCK, VALIDATE, HOST_ID, SEED, DIGEST };
@@ -96,7 +109,7 @@ struct Job {
 void Execute(napi_env, void *data)
 {
     auto &job = *static_cast<Job *>(data);
-    static const Engine engine;
+    const Engine &engine = GetEngine();
     if (!engine.check || !engine.start || !engine.stop) {
         job.result = -2;
         return;
@@ -280,6 +293,8 @@ template <Operation op> napi_value Queue(napi_env env, napi_callback_info info)
 napi_value Init(napi_env env, napi_value exports)
 {
     const napi_property_descriptor methods[] = {
+        {"registerOwnerFinder", nullptr, RegisterOwner, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"unregisterOwnerFinder", nullptr, UnregisterOwnerFinder, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"readPaste", nullptr, QueuePaste, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"check", nullptr, Queue<Operation::CHECK>, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"start", nullptr, Queue<Operation::START>, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -20,6 +20,7 @@ function firstReason(reason?: string): string {
     case 'html': return '收到的是网页，请使用订阅链接';
     case 'nested': return '不支持嵌套订阅';
     case 'dependency': return '节点依赖缺失或形成循环';
+    case 'hostKey': return '请提供经核实的服务器主机公钥';
     default: return '';
   }
 }
@@ -101,6 +102,32 @@ export function parseFailure(code: number, raw: NodeOmissions, filtering: boolea
   const counts = (skipped ? '跳过 ' + skipped + ' 个，' + categories(issues) : '') +
     (issues.filtered ? (skipped ? '，' : '') + '按规则筛除 ' + issues.filtered + ' 个' : '');
   return title + '\n' + counts + (first ? '\n首个问题 · ' + first : '');
+}
+
+export enum ProfileAccess {
+  Login,
+  Password,
+  WrongPassword
+}
+
+// Only a trusted protocol handler can request credentials. The localized
+// message is for display and may change without changing the action.
+export class ProfileAccessError extends Error {
+  readonly kind: ProfileAccess;
+
+  constructor(kind: ProfileAccess) {
+    super(kind === ProfileAccess.Login ? '订阅需要用户名和密码' :
+      kind === ProfileAccess.Password ? '请使用服务商提供的解锁密码' :
+        '解锁失败，请检查密码和应用密钥是否匹配');
+    this.kind = kind;
+  }
+}
+
+export function profileChallenge(error: Error, withLogin: boolean = false): string {
+  if (!(error instanceof ProfileAccessError)) {
+    return '';
+  }
+  return error.kind === ProfileAccess.Login ? 'auth' : withLogin ? 'both' : 'unlock';
 }
 
 // Never surface an unexpected system exception as an import result. Expected

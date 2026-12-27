@@ -17,9 +17,10 @@ collect(defs.Outbound);
 // Match supportedDetour() in native/go/subscription.go. No absolute device
 // paths, namespaces, detours, desktop TLS engines or in-app file references.
 const skip = new Set(['detour', 'netns', 'protect_path', 'certificate_path', 'client_key_path',
-  'client_certificate_path', 'config_path', 'engine', 'type']);
+  'client_certificate_path', 'config_path', 'private_key_path', 'engine', 'type']);
 const protocols = ['vless', 'vmess', 'trojan', 'shadowsocks', 'hysteria2', 'tuic', 'anytls',
   'hysteria', 'snell', 'socks', 'http'];
+const structured = ['ssh', 'shadowtls', 'juicity', 'mieru', 'trusttunnel'];
 const groups = {};
 const transports = defs.V2RayTransport.oneOf.map(resolve);
 const common = Object.keys(variants.socks[0]).slice(2, Object.keys(variants.socks[0]).indexOf('server'));
@@ -56,7 +57,7 @@ function flatten(properties, prefix, result, omit = skip) {
     result.push(f);
   }
 }
-for (const p of protocols) {
+for (const p of protocols.concat(structured)) {
   const fields = variants[p][0];
   const group = groups[p] = [];
   flatten(fields, '', group, new Set([...skip, ...repeated]));
@@ -95,6 +96,7 @@ const lines = [
   '}',
   '',
   'export const PROTOCOLS: string[] = ' + JSON.stringify(protocols).replace(/"/g, "'").replace(/,/g, ', ') + ';',
+  'export const STRUCTURED: string[] = ' + JSON.stringify(structured).replace(/"/g, "'").replace(/,/g, ', ') + ';',
   '',
   'export const SCHEMA: Record<string, ProtocolField[]> = {'
 ];
@@ -112,4 +114,4 @@ if (process.argv.includes('--check')) {
 } else {
   fs.writeFileSync(out, data);
 }
-console.log('PASS ' + protocols.length + ' protocols and ' + transports.length + ' transport types');
+console.log('PASS ' + (protocols.length + structured.length) + ' protocols and ' + transports.length + ' transport types');

@@ -1,3 +1,8 @@
+import { HdySpeedTest } from '../components/HdySpeedTest';
+import { pairRate } from '../components/NodeRate';
+import { NodeView } from '../profiles/NodeSession';
+import { SpeedPlan } from '../profiles/SpeedPlan';
+import { statusDelay, warningLabel } from '../profiles/NodeDiagnostics';
 import { uiMaterial } from '@kit.ArkUI';
 import { HdyNodeIcon } from '../components/HdyNodeIcon';
 import { nodeMaterial } from '../components/Material';
@@ -10,6 +15,11 @@ export struct HdyRuleGroup {
   @Prop config: AppSettings;
   @Prop profile: VpnProfile;
   @Prop filter: string;
+  @Prop view: NodeView | undefined = undefined;
+  @Prop warnings: string[] = [];
+  @State private speed: number = -2;
+  onInfo: (index: number) => void = (): void => {};
+  onTest: (op: string, index: number, plan?: SpeedPlan) => void = (): void => {};
   onCommit: (next: AppSettings) => void = (_next: AppSettings): void => {};
   @State private members: number[] = [];
   @State private ready: boolean = false;
@@ -75,24 +85,73 @@ export struct HdyRuleGroup {
     Row({ space: 12 }) {
       if (index >= 0) {
         HdyNodeIcon({ label: title, diameter: 26 })
+          .width(this.view ? 40 : 26).height(44)
+          .onClick((): void => {
+            if (this.view) {
+              this.onInfo(index);
+            } else {
+              this.pick(mode, title);
+            }
+          })
       } else {
         SymbolGlyph(mode === 'auto' ? $r('sys.symbol.bolt_fill') : $r('sys.symbol.slider_horizontal_2'))
           .fontSize('21vp').fontColor([$r('app.color.ui_accent')]).width(26)
       }
-      Text(title).fontSize(16).fontColor($r('app.color.ui_text')).layoutWeight(1).maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
+      Column({ space: 3 }) {
+        Text(title).fontSize(16).fontColor($r('app.color.ui_text')).maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        if (index >= 0 && this.warnings[index]) {
+          Text(warningLabel(this.warnings[index])).fontSize(12).fontColor($r('app.color.ui_error'))
+        }
+        if (index >= 0 && (this.view?.values.downloads[index] || this.view?.values.uploads[index])) {
+          Text(pairRate(this.view?.values.downloads[index], this.view?.values.uploads[index]))
+            .fontSize(12).fontColor($r('app.color.ui_secondary'))
+        }
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      if (this.view && index >= 0) {
+        Button(statusDelay(this.view.values.delays[index] || 0, true)).height(44).padding({ left: 6, right: 6 })
+          .fontSize(13).fontColor($r('app.color.ui_accent')).backgroundColor(Color.Transparent)
+          .enabled(!this.view.testing && !this.view.excluded?.includes(index))
+          .id('hdy-rule-ping-' + index).onClick((): void => this.onTest('test', index))
+      }
       if (this.mode === mode && (index < 0 || this.selected === title)) {
         SymbolGlyph($r('sys.symbol.checkmark')).fontSize('19vp').fontColor([$r('app.color.ui_accent')])
           .transition(TransitionEffect.OPACITY)
       }
     }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 14, right: 14, top: 7, bottom: 7 })
-    .accessibilityGroup(true).accessibilitySelected(this.mode === mode && (index < 0 || this.selected === title))
+    .gesture(LongPressGesture().onAction((): void => {
+      if (this.view && index >= 0 && !this.view.testing && !this.view.excluded?.includes(index)) {
+        this.speed = index;
+      }
+    }))
+    .accessibilityGroup(!this.view).accessibilitySelected(this.mode === mode && (index < 0 || this.selected === title))
     .id('hdy-rule-pick-' + (index < 0 ? mode : index.toString()))
     .backgroundColor(this.surface ? Color.Transparent : $r('app.color.ui_surface')).systemMaterial(this.surface)
     .borderRadius(16).onClick((): void => this.pick(mode, index >= 0 ? title : ''))
   }
 
+  private candidates(): number[] {
+    const omit = new Set<number>((this.view?.excluded ?? []).concat(this.view?.sleeping ?? [], this.view?.invalid ?? []));
+    return this.filtered().filter((i: number): boolean => !omit.has(i));
+  }
+
   build() {
+    Column() {
+      if (this.view && this.speed >= -1) {
+        HdySpeedTest({ index: this.speed, count: this.profile.nodes.length, delays: this.view.values.delays,
+          candidates: this.candidates(), busy: this.view.testing, allowClear: false,
+          onClose: (): void => { this.speed = -2; }, onRun: (plan: SpeedPlan): void => {
+            this.onTest('speed', this.speed, plan);
+            this.speed = -2;
+          } })
+      } else {
+        this.listing()
+      }
+    }.width('100%').height('100%')
+  }
+
+  @Builder
+  listing() {
     Column({ space: 12 }) {
       Text(parseProxyExpression(this.filter).text).fontSize(16).fontColor($r('app.color.ui_secondary'))
         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
@@ -102,6 +161,17 @@ export struct HdyRuleGroup {
         Text(this.errorText || (this.config.chainStatus === 'extra_security' ? '安全链已启用，使用主代理' :
           '没有匹配节点，使用主代理')).fontSize(15).fontColor($r('app.color.ui_secondary'))
       } else {
+        if (this.view) {
+          Button(this.view.testing ? '停止测速' : '带宽测速').height(44).width('100%')
+            .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
+            .id('hdy-rule-speed').onClick((): void => {
+              if (this.view?.testing) {
+                this.onTest('cancel', -1);
+              } else {
+                this.speed = -1;
+              }
+            })
+        }
         if (this.members.length > 8) {
           Search({ value: this.query, placeholder: '搜索匹配节点' }).height(46)
             .onChange((value: string): void => { this.query = value; this.limit = 64; })

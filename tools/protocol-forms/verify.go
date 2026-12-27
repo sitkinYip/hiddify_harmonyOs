@@ -38,6 +38,12 @@ func main() {
 		opts, err := config.ParseConfig(ctx, &config.ReadOptions{Content: item.Content}, false, nil, false)
 		ok := false
 		if opts != nil && err == nil {
+			for _, endpoint := range opts.Endpoints {
+				if endpoint.Type == item.Protocol && endpoint.Options != nil {
+					ok = true
+					break
+				}
+			}
 			for _, node := range opts.Outbounds {
 				server, valid := node.Options.(option.ServerOptionsWrapper)
 				if node.Type == item.Protocol && valid && server.TakeServerOptions().Server == "test.invalid" {

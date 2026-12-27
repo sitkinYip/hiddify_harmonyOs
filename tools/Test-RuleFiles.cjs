@@ -156,7 +156,7 @@ function fixture() {
   const settings = load(source('settings/SettingsStore'), kits);
   kits['./SettingsStore'] = settings;
   const api = load(source('settings/RuleFiles'), kits);
-  const deps = { ...settings, ...api, VpnState: { Idle: 0, Starting: 1, Reloading: 5, Unconfirmed: 7 },
+  const deps = { ...settings, ...api, ...load(source('settings/TunnelOptions'), kits), VpnState: { Idle: 0, Starting: 1, Reloading: 5, Unconfirmed: 7 },
     async saveSettings(_host, value) {
     state.events.push(['commit', value.ruleSets.map(s => s.file)]);
     fail('database');

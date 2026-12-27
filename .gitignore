@@ -8,6 +8,7 @@
 /entry/libs/
 /entry/.cxx/
 /build-profile.json5
+/entry/src/main/resources/base/element/hdy_build_revision.json
 *.cer
 *.csr
 .idea/

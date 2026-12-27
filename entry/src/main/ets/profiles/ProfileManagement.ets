@@ -93,6 +93,9 @@ export async function refreshBatch(items: VpnProfile[], refresh: (id: string) =>
       }
       status = savedRow(item.id, item.name, saved);
     } catch (reason) {
+      if (cancelled()) {
+        break;
+      }
       status = { id: item.id, name: item.name,
         result: profileFailure((reason as Error)?.message, '更新失败') + '，已保留原配置', failed: true };
     }

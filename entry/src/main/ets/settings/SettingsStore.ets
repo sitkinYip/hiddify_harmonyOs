@@ -19,6 +19,7 @@ export interface RouteRule {
   sourceIPCidrs?: string[];
   sourcePorts?: string[];
   protocols?: string[];
+  packageNames?: string[];
   ruleSets?: string[];
   proxyFilter?: string;
 }
@@ -117,11 +118,18 @@ export interface AppSettings {
   tlsPadding?: boolean;
   tlsPaddingSize?: string;
   theme: string;
+  memoryLimit?: boolean;
   notify: boolean;
+  noticeSpeed?: boolean;
+  noticeNames?: boolean;
   appMode: string;
   apps: string[];
   appLists?: AppLists;
   mtu: number;
+  strictRoute?: boolean;
+  tunExcludeRanges?: string[];
+  tunImplementation?: string;
+  certificateStore?: string;
   ipv6: boolean;
   ipv6Mode?: string;
   resolveDestination?: boolean;
@@ -277,7 +285,7 @@ export function defaultSettings(): AppSettings {
   return {
     serviceMode: 'tun', mixedPort: 12334, enableMixedPort: true, localProxyInVpn: false, localProxyAuth: false,
     allowConnectionFromLan: false, lanSharingPort: 12338, lanSharingAllowedIps: [], hideLocalProxyOnPick: false,
-    theme: 'system', notify: false, userAgent: '', haptics: false,
+    theme: 'system', notify: false, noticeSpeed: true, noticeNames: false, userAgent: '', haptics: false, memoryLimit: false,
     killSwitch: false, killSwitchAllowLan: true, killSwitchCustomRouting: false,
     killSwitchHold: true, killSwitchInQuickSettings: false,
     autoMode: 'lowest', balancerStrategy: '', intervalCustom: false,
@@ -287,6 +295,7 @@ export function defaultSettings(): AppSettings {
     tlsFragment: false, tlsFragmentPackets: 'tlshello', tlsFragmentSize: '10-30', tlsFragmentSleep: '2-8',
     tlsMixedSniCase: false, tlsPadding: false, tlsPaddingSize: '1-1500',
     appMode: 'all', apps: [], mtu: 1500, ipv6: false, ipv6Mode: 'ipv4_only', resolveDestination: true, bypassLan: true,
+    strictRoute: true, tunExcludeRanges: defaultTunnelRanges(), tunImplementation: 'gvisor', certificateStore: 'chrome',
     final: 'proxy', rules: [], dns: 'tcp://8.8.8.8', directDns: 'alidns', splitDns: true,
     regionalDns: true, dnsFallback: true,
     fakeDns: false, dnsStrategy: 'auto', directDnsStrategy: 'auto',
@@ -318,6 +327,9 @@ export function copyRule(rule: RouteRule): RouteRule {
   if (rule.ruleSets) {
     result.ruleSets = rule.ruleSets.slice();
   }
+  if (rule.packageNames !== undefined) {
+    result.packageNames = rule.packageNames.slice();
+  }
   if (rule.proxyFilter !== undefined) {
     result.proxyFilter = rule.proxyFilter;
   }
@@ -345,8 +357,12 @@ export function copySettings(config: AppSettings): AppSettings {
     chainNode: config.chainNode, tlsFragment: config.tlsFragment, tlsFragmentPackets: config.tlsFragmentPackets,
     tlsFragmentSize: config.tlsFragmentSize, tlsFragmentSleep: config.tlsFragmentSleep,
     tlsMixedSniCase: config.tlsMixedSniCase, tlsPadding: config.tlsPadding, tlsPaddingSize: config.tlsPaddingSize,
-    theme: config.theme, notify: config.notify, appMode: config.appMode, apps: config.apps?.slice() ?? [],
+    theme: config.theme, notify: config.notify, noticeSpeed: config.noticeSpeed !== false,
+    noticeNames: config.noticeNames === true, appMode: config.appMode, apps: config.apps?.slice() ?? [],
+    memoryLimit: config.memoryLimit ?? false,
     mtu: config.mtu, ipv6: config.ipv6, bypassLan: config.bypassLan, final: config.final,
+    strictRoute: config.strictRoute ?? true, tunExcludeRanges: config.tunExcludeRanges?.slice() ?? defaultTunnelRanges(),
+    tunImplementation: config.tunImplementation ?? 'gvisor', certificateStore: config.certificateStore ?? 'system',
     rules: (config.rules ?? []).map(copyRule), ruleSets: sets, dns: config.dns, directDns: config.directDns,
     fakeDns: config.fakeDns ?? false, dnsStrategy: normalizeDnsStrategy(config.dnsStrategy),
     directDnsStrategy: normalizeDnsStrategy(config.directDnsStrategy),
@@ -415,6 +431,10 @@ export function effectiveSettings(config: AppSettings): AppSettings {
   }
   if (active.appLists) {
     active.appLists = undefined;
+  }
+  if (active.killSwitch) {
+    active.strictRoute = true;
+    active.tunExcludeRanges = active.tunExcludeRanges?.filter((item: string): boolean => item.startsWith('!'));
   }
   if (active.killSwitch && !active.killSwitchCustomRouting) {
     active.cnDirect = false;
@@ -588,8 +608,7 @@ export function validateChainSelection(config: AppSettings, activeId: string, se
     if (!activeId || !selected) {
       return '请先选择主配置文件和节点';
     }
-    return config.chainStatus === 'extra_security' && selected === '#hdy-auto#' ?
-      '第三方落地代理需要手动选择主节点' : '';
+    return '';
   }
   if (config.chainGroup) {
     if (!activeId || config.chainProfileId === activeId) {
@@ -648,6 +667,26 @@ function cidr(text: string): boolean {
     (parts.length === 1 || (parts.length === 2 && decimal(parts[1], 0, v6 ? 128 : 32)));
 }
 
+export const TRUST_STORES: string[] = ['chrome', 'mozilla', 'system'];
+export const TRUST_LABELS: string[] = ['Chrome', 'Mozilla', '系统'];
+export const TUN_STACKS: string[] = ['sing15', 'mixed', 'system', 'gvisor'];
+
+export function defaultTunnelRanges(): string[] {
+  return ['!100.64.0.0/10', '!fd7a:115c:a1e0::/48'];
+}
+
+export function validTunnelRange(range: string): boolean {
+  return typeof range === 'string' && range.length <= 48 && cidr(range) && !range.endsWith('/0') &&
+    !(range.includes(':') && range.includes('.'));
+}
+
+export function tunnelRanges(config: AppSettings): string[] {
+  if (config.killSwitch || config.serviceMode === 'proxy') {
+    return [];
+  }
+  return (config.tunExcludeRanges ?? []).filter((entry: string): boolean => !entry.startsWith('!'));
+}
+
 function port(text: string): boolean {
   const parts = text.split(':');
   return decimal(parts[0], 1, 65535) &&
@@ -679,7 +718,7 @@ function uniqueStrings(items: string[], max: number): boolean {
     new Set<string>(items).size === items.length;
 }
 
-export function validateRule(rule: RouteRule): string {
+export function validateRule(rule: RouteRule, self: string = 'com.sitkinyip.hiddify'): string {
   if (!rule || typeof rule.id !== 'string' || !rule.id || typeof rule.name !== 'string' || !rule.name.trim() ||
     rule.name.length > 80 || typeof rule.enabled !== 'boolean') {
     return '请填写规则名称，最多 80 个字符';
@@ -688,7 +727,14 @@ export function validateRule(rule: RouteRule): string {
     !['all', 'tcp', 'udp'].includes(rule.network)) {
     return '请选择出站方式和网络';
   }
+  if (rule.packageNames !== undefined) {
+    const issue = validateApps('all', rule.packageNames, self);
+    if (issue) {
+      return issue;
+    }
+  }
   const lists: string[][] = [rule.domains, rule.domainSuffixes, rule.domainKeywords, rule.ipCidrs, rule.ports,
+    rule.packageNames ?? [],
     rule.domainRegexes ?? [], rule.sourceIPCidrs ?? [], rule.sourcePorts ?? [], rule.protocols ?? [], rule.ruleSets ?? []];
   if (rule.proxyFilter !== undefined && (typeof rule.proxyFilter !== 'string' ||
     byteCount(rule.proxyFilter) > 512 || /[\x00-\x1f]/.test(rule.proxyFilter))) {
@@ -696,6 +742,17 @@ export function validateRule(rule: RouteRule): string {
   }
   if (!lists.every((items: string[]): boolean => uniqueStrings(items, 256))) {
     return '每项最多填写 256 个不同的值';
+  }
+  if (rule.packageNames?.length) {
+    if (rule.outbound !== 'proxy' && rule.outbound !== 'block') {
+      return '按来源应用匹配仅支持代理或拦截';
+    }
+    if (rule.outbound === 'block' && rule.proxyFilter?.trim()) {
+      return '拦截来源应用时不能指定节点';
+    }
+    if (rule.protocols?.includes('dns')) {
+      return '来源应用条件不适用于 DNS，请移除 dns 协议';
+    }
   }
   if (rule.network === 'all' && lists.every((items: string[]): boolean => items.length === 0)) {
     return '请至少设置一个匹配条件';
@@ -911,9 +968,38 @@ export function validateListeners(config: AppSettings): string {
   return '';
 }
 
+// The VPN allowlist is applied before a packet can reach a routing rule.
+// Use only the effective list, never a remembered list for the other mode.
+export function entersVpn(mode: string, apps: string[], bundleName: string): boolean {
+  return mode === 'all' || (mode === 'include' && apps.includes(bundleName)) ||
+    (mode === 'exclude' && !apps.includes(bundleName));
+}
+
+export function sourcePolicyIssue(config: AppSettings): string {
+  if (config.appMode === 'all') {
+    return '';
+  }
+  for (const rule of config.rules) {
+    if (rule.enabled && rule.packageNames?.some((name: string): boolean =>
+      !entersVpn(config.appMode, config.apps, name))) {
+      return '「' + rule.name + '」的来源应用未全部经过 VPN。请在分应用路由中纳入这些应用，或先停用该规则。';
+    }
+  }
+  return '';
+}
+
 export function validateSettings(config: AppSettings, self: string): string {
-  if (!config || !['system', 'light', 'dark'].includes(config.theme) ||
+  return validateStoredSettings(config, self) || sourcePolicyIssue(config);
+}
+
+// A legacy conflict must not lock the user out of the settings needed to
+// correct it. Never silently remove conditions or rewrite the stored list.
+function validateStoredSettings(config: AppSettings, self: string): string {
+  if (!config || !['system', 'light', 'dark', 'black'].includes(config.theme) ||
+    (config.memoryLimit !== undefined && typeof config.memoryLimit !== 'boolean') ||
     (config.haptics !== undefined && typeof config.haptics !== 'boolean') ||
+    (config.noticeSpeed !== undefined && typeof config.noticeSpeed !== 'boolean') ||
+    (config.noticeNames !== undefined && typeof config.noticeNames !== 'boolean') ||
     typeof config.notify !== 'boolean' || typeof config.ipv6 !== 'boolean' || typeof config.bypassLan !== 'boolean' ||
     !OUTBOUNDS.includes(config.final)) {
     return '设置格式不正确';
@@ -926,6 +1012,22 @@ export function validateSettings(config: AppSettings, self: string): string {
   const extras = validateListeners(config) || validateRouting(config) || validateExtras(config);
   if (extras) {
     return extras;
+  }
+  if ((config.strictRoute !== undefined && typeof config.strictRoute !== 'boolean') ||
+    (config.tunImplementation !== undefined && !TUN_STACKS.includes(config.tunImplementation)) ||
+    (config.certificateStore !== undefined && !TRUST_STORES.includes(config.certificateStore))) {
+    return '请检查网络栈、严格路由和证书库设置';
+  }
+  if (config.tunExcludeRanges !== undefined) {
+    const ranges = config.tunExcludeRanges;
+    if (!Array.isArray(ranges) || ranges.length > 256 || ranges.some((entry: string): boolean =>
+      typeof entry !== 'string' || !validTunnelRange(entry.replace(/^!/, '')))) {
+      return '排除网段请填写 IP 或 CIDR，不能使用 /0，最多 256 项';
+    }
+    const names = new Set(ranges.map((entry: string): string => entry.replace(/^!/, '').toLowerCase()));
+    if (names.size !== ranges.length) {
+      return '排除网段重复';
+    }
   }
   if (!bounded(config.mtu, 1280, 1500)) {
     return 'MTU 应为 1280 至 1500 字节';
@@ -957,12 +1059,18 @@ export function validateSettings(config: AppSettings, self: string): string {
   const ids = new Set<string>();
   const available = (config.ruleSets ?? []).map((s: RuleSet): string => s.file).concat(BUILTIN_FILES);
   for (const rule of config.rules) {
-    const issue = validateRule(rule);
+    const issue = validateRule(rule, self);
     if (issue) {
       return issue;
     }
     if (ids.has(rule.id)) {
       return '规则标识重复';
+    }
+    if (rule.enabled && rule.packageNames?.length && config.serviceMode === 'proxy') {
+      return '按来源应用匹配需要 VPN 模式，请先停用相关规则';
+    }
+    if (rule.enabled && rule.packageNames?.length && rule.proxyFilter?.trim() && config.chainStatus === 'extra_security') {
+      return '安全链不支持为来源应用指定节点，请先清除节点筛选';
     }
     ids.add(rule.id);
     if (rule.ruleSets?.some((file: string): boolean => !available.includes(file))) {
@@ -1110,19 +1218,26 @@ async function database(context: common.Context): Promise<relationalStore.RdbSto
   return opening;
 }
 
-export async function loadSettings(context: common.Context): Promise<AppSettings> {
+export async function loadSettings(context: common.Context, onEmpty?: () => void): Promise<AppSettings> {
   const db = await database(context);
   try {
     const rows = await db.queryByStep('SELECT payload FROM settings WHERE id=1');
     try {
       if (!rows.goToNextRow()) {
+        onEmpty?.();
         return defaultSettings();
       }
       const config = JSON.parse(rows.getString(0)) as AppSettings;
-      if (validateSettings(config, context.applicationInfo.name)) {
+      if (validateStoredSettings(config, context.applicationInfo.name)) {
         throw new Error('Invalid settings');
       }
       config.haptics = config.haptics ?? false;
+      config.memoryLimit = config.memoryLimit ?? false;
+      config.strictRoute = config.strictRoute ?? true;
+      config.tunExcludeRanges = config.tunExcludeRanges ?? defaultTunnelRanges();
+      config.tunImplementation = config.tunImplementation ?? 'gvisor';
+      // Before store selection, transport TLS used the platform root pool.
+      config.certificateStore = config.certificateStore ?? 'system';
       config.killSwitch = config.killSwitch ?? false;
       config.killSwitchAllowLan = config.killSwitchAllowLan ?? true;
       config.killSwitchCustomRouting = config.killSwitchCustomRouting ?? false;

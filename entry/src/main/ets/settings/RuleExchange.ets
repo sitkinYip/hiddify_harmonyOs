@@ -78,6 +78,9 @@ function encodeItem(config: AppSettings, item: RouteItem, index: number): Record
   row['3'] = item.key.startsWith('builtin:') ? item.key : rule.name;
   row['4'] = RULE_ACTIONS.indexOf(rule.outbound);
   row['5'] = (rule.ruleSets ?? []).map(file => reference(config, file));
+  if (rule.packageNames?.length) {
+    row['6'] = rule.packageNames.slice();
+  }
   row['9'] = NETWORK.indexOf(rule.network);
   row['10'] = rule.ports;
   row['11'] = rule.sourcePorts ?? [];
@@ -216,16 +219,25 @@ function decodeItem(raw: Record<string, Object>, config: AppSettings, needed: Se
     typeof enabled !== 'boolean') {
     throw new Error(INVALID);
   }
+  const packages = strings(row, 6);
+  if (strings(row, 7).length || strings(row, 8).length) {
+    throw new Error('不支持按进程名称或路径匹配');
+  }
   if (isBuiltinName(label)) {
+    if (packages.length) {
+      throw new Error('内置规则不支持来源应用条件');
+    }
     return { key: label === 'builtin:appleDirect' ? 'builtin:systemDirect' : label,
       name: label, enabled: label !== 'builtin:appleDirect' && enabled };
   }
-  if (strings(row, 6).length || strings(row, 7).length || strings(row, 8).length) {
-    throw new Error('包含进程或包名条件，请改用分应用路由');
-  }
   const rule = newRule();
   rule.name = label;
-  rule.enabled = enabled;
+  // A portable package name is not authorization to use a local UID.
+  // Keep the complete condition for explicit review in the editor.
+  rule.enabled = enabled && packages.length === 0;
+  if (packages.length) {
+    rule.packageNames = packages;
+  }
   rule.outbound = enumName(row['4'] ?? 0, RULE_ACTIONS);
   rule.network = enumName(row['9'] ?? 0, NETWORK);
   const region = config.routeRegion ?? 'cn';
@@ -263,12 +275,12 @@ function decodeItem(raw: Record<string, Object>, config: AppSettings, needed: Se
   if (typeof filter !== 'string') {
     throw new Error(INVALID);
   }
-  rule.proxyFilter = rule.outbound === 'proxy' ? filter.trim() : '';
+  rule.proxyFilter = rule.outbound === 'proxy' || packages.length ? filter.trim() : '';
   const problem = validateRule(rule);
   if (problem) {
     throw new Error(problem);
   }
-  return { key: 'rule:' + rule.id, name: label, enabled: enabled, rule: rule };
+  return { key: 'rule:' + rule.id, name: label, enabled: rule.enabled, rule: rule };
 }
 
 // Prepare a preview without making network requests or changing settings.
@@ -316,7 +328,7 @@ function standalone(rule: RouteRule, sets: RuleSet[], order: string[]): RuleSet 
   if (rule.ruleSets?.length !== 1 || rule.network !== 'all' || rule.proxyFilter || rule.outbound === 'direct_with_fragment' ||
     rule.domains.length || rule.domainSuffixes.length || rule.domainKeywords.length || rule.ipCidrs.length ||
     rule.ports.length || rule.sourcePorts?.length || rule.sourceIPCidrs?.length || rule.domainRegexes?.length ||
-    rule.protocols?.length) {
+    rule.protocols?.length || rule.packageNames?.length) {
     return undefined;
   }
   return sets.find(set => set.file === rule.ruleSets?.[0] && !order.includes('set:' + set.file));
@@ -344,6 +356,9 @@ export function applyRoutes(config: AppSettings, plan: ImportPlan, staged: RuleS
       continue;
     }
     const rule = copyRule(item.rule);
+    if (rule.packageNames?.length) {
+      rule.enabled = false;
+    }
     rule.ruleSets = rule.ruleSets?.map((file: string): string => staged.find(s => s.url === file)?.file ?? file);
     const set = append ? undefined : standalone(rule, next.ruleSets, order);
     if (set) {

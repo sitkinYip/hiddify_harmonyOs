@@ -310,8 +310,9 @@ async function pageLifecycle() {
     'const desktopSession = { unbind() {} }; const HdyCoreState = { Ready: 1 }; export class Page {\n' + methods.join('\n') + '\n}')({}, t.clock);
   const page = Object.assign(new Page(), {
     active: true, visible: true, coreStatus: 0, config: t.config, ruleSchedule: t.scheduler,
+    checkVersion() {}, motionPreference: { display() {}, stop() {} },
     handleSystemAction() {}, incoming() {}, scheduleUpdates() {}, inputContext: () => t.context,
-    controller: { detach() {} }, clearDraft() {}
+    controller: { detach() {}, incidents: { onRecord() {} } }, clearDraft() {}
   });
   page.pageVisibility();
   assert.equal(t.clock.timers.size, 0, 'do not start foreground checks before core readiness');
@@ -327,6 +328,7 @@ async function pageLifecycle() {
   await t.clock.advance(2500);
   assert.deepEqual(t.completed, ['cn', 'ads']);
   page.aboutToDisappear();
+  assert.equal(page.controller.incidents.onRecord, undefined, 'a detached page cannot receive VPN incidents');
   assert.equal(t.clock.timers.size, 0);
   assert.deepEqual(t.current, t.expected);
   console.log('PASS page visibility and teardown hooks keep the foreground timer separate from persisted work');

@@ -14,6 +14,20 @@ foreach ($name in 'route','network','log','fetch') {
 }
 $mapping["$Core\hiddify-sing-box\common\monitoring\ohos_keeptop.go"] =
     (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\keeptop_monitoring.go").Path
+# Only the system stack's private TCP forwarders need a route back into
+# the protected process's VPN. The mixed stack shares these two listeners.
+$tun = Join-Path $Core 'hiddify-sing-box\replace\sing-tun'
+$system = Join-Path $tun 'stack_system.go'
+$systemSource = [IO.File]::ReadAllText($system)
+$anchor = 's.listenConfig = listener //H'
+if ($systemSource.IndexOf($anchor) -lt 0 -or $systemSource.IndexOf($anchor) -ne $systemSource.LastIndexOf($anchor)) {
+    throw 'Review system TCP forwarder against the pinned source.'
+}
+$generated = Join-Path $OutDir 'hdy-stack-system.go'
+$insert = "bindHarmonyListener(&listener, s.tun)`n`t$anchor"
+[IO.File]::WriteAllText($generated, $systemSource.Replace($anchor, $insert), [Text.UTF8Encoding]::new($false))
+$mapping[$system] = $generated
+$mapping["$tun\ohos_listener.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\listener_tun.go").Path
 # HarmonyOS supports client endpoints only. Use sing-box's client UDP
 # transport over the same dialer as other protocols, including detours.
 # Exercise that exact path in the Windows integration build as well.

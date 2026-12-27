@@ -7,15 +7,77 @@ import { MAX_INTERVAL_HOURS } from './ProfileSchedule';
 import { keepHeader } from './KeepTop';
 import core from 'libhiddify.so';
 import { ProfileHints, parseProfileHints } from './ProfileOverrides';
+import { ProfileAccess, ProfileAccessError } from './ProfileReport';
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const CLIENT = 'HiddifyNext/6.2.1 (HarmonyOS) like ClashMeta v2ray sing-box';
+
+// A single writer issues one download at a time. Cancelling races both the
+// platform request and core fallback, then checks the same token before SQL.
+export class SubscriptionJob {
+  cancelled: boolean = false;
+  private interrupt?: () => void;
+  private attempts: number = 0;
+  private report: (value: string, active: boolean) => void;
+
+  constructor(report: (value: string, active: boolean) => void) {
+    this.report = report;
+  }
+
+  cancel(): void {
+    this.cancelled = true;
+    this.interrupt?.();
+    this.report('正在取消', false);
+  }
+
+  check(): void {
+    if (this.cancelled) {
+      throw new Error('已取消下载');
+    }
+  }
+
+  start(): void {
+    this.check();
+    this.attempts = 0;
+    this.report('正在下载', true);
+  }
+
+  retry(why: string): void {
+    this.check();
+    this.attempts++;
+    this.report(why + '，第 ' + this.attempts + ' 次重试', true);
+  }
+
+  finish(): void {
+    this.check();
+    this.report('', false);
+  }
+
+  async wait<T>(task: Promise<T>, nativeId: string = ''): Promise<T> {
+    const stopped = new Promise<T>((_resolve, reject): void => {
+      this.interrupt = (): void => {
+        reject(new Error('已取消下载'));
+        if (nativeId) {
+          stopFallback(nativeId);
+        }
+      };
+    });
+    try {
+      const result = await Promise.race<T>([task, stopped]);
+      this.check();
+      return result;
+    } finally {
+      this.interrupt = undefined;
+    }
+  }
+}
 
 export interface Usage {
   upload: number;
   download: number;
   total: number;
   expire: number;
+  unlimited?: boolean;
 }
 
 export interface Subscription {
@@ -32,21 +94,33 @@ export interface Subscription {
 
 export function readUsage(value: string): Usage {
   const usage: Usage = { upload: 0, download: 0, total: 0, expire: 0 };
+  let sent = false;
+  let received = false;
+  let zero = false;
   for (const piece of value.split(';')) {
     const parts = piece.trim().split('=');
     if (parts.length !== 2) {
       continue;
     }
-    const n = Number(parts[1]);
+    const text = parts[1].trim();
+    if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) {
+      continue;
+    }
+    const n = Math.trunc(Number(text));
     if (!Number.isSafeInteger(n) || n < 0) {
       continue;
     }
     switch (parts[0].trim().toLowerCase()) {
-      case 'upload': usage.upload = n; break;
-      case 'download': usage.download = n; break;
-      case 'total': usage.total = n; break;
+      case 'upload': usage.upload = n; sent = true; break;
+      case 'download': usage.download = n; received = true; break;
+      case 'total': usage.total = n; zero = n === 0; break;
       case 'expire': usage.expire = n >= 1000000000 && n <= 92233720368 ? n : 0; break;
     }
+  }
+  // Legacy rows without a header have four zero counters. Preserve that
+  // distinction without inventing a huge limit or changing the table.
+  if (!usage.total && (zero || (sent && received))) {
+    usage.unlimited = true;
   }
   return usage;
 }
@@ -211,14 +285,26 @@ interface Download {
   proxyCandidate?: boolean;
 }
 
-async function alternate(source: string, headers: Record<string, string>): Promise<NativeDownload | undefined> {
+async function stopFallback(id: string): Promise<void> {
+  try {
+    const cancellation: Promise<string> = core.command(JSON.stringify({ op: 'profileFetchCancel', id: id }));
+    await cancellation;
+  } catch {
+    // The token still bars any late result from reaching the database.
+  }
+}
+
+async function alternate(source: string, headers: Record<string, string>, job?: SubscriptionJob): Promise<NativeDownload | undefined> {
+  job?.check();
   try {
     const content = JSON.stringify({ source: source, agent: headers['User-Agent'],
       auth: headers['Authorization'] ?? '', hwid: headers['x-hwid'] ?? '' });
-    const task: Promise<string> = core.command(JSON.stringify({ op: 'profileFetch', content: content }));
-    const answer = JSON.parse(await task) as FetchReply;
+    const id = job ? util.generateRandomUUID() : '';
+    const task: Promise<string> = core.command(JSON.stringify({ op: 'profileFetch', id: id, content: content }));
+    const answer = JSON.parse(job ? await job.wait(task, id) : await task) as FetchReply;
     return answer.code === 0 ? answer.fetch : undefined;
   } catch {
+    job?.check();
     return undefined;
   }
 }
@@ -238,10 +324,7 @@ function failure(problem: number): string {
   }
 }
 
-function statusFailure(status: number, headers: Object): string {
-  if (status === 401 && /\bbasic\b/i.test(header(headers, 'www-authenticate'))) {
-    return '订阅需要用户名和密码';
-  }
+function statusFailure(status: number): string {
   const message = '订阅服务器返回 HTTP ' + status;
   if (status === 404 || status === 410) {
     return message + '，请检查订阅地址';
@@ -260,19 +343,30 @@ function connectionFailure(code: number): Download {
   return { result: '', header: header, problem: failure(code), proxyCandidate: [1, 3, 4, 6, 7, 8].includes(code) };
 }
 
+function requestsBasicLogin(headers: Object): boolean {
+  // Multiple challenges can share one field. A quoted realm may itself
+  // contain commas or the word "Basic" without requesting a password.
+  const challenges = header(headers, 'www-authenticate').replace(/"(?:\\.|[^"\\])*"/g, '""');
+  return /(?:^|,)\s*basic(?:\s|,|$)/i.test(challenges);
+}
+
 function httpFailure(status: number, headers: Object): Download {
+  if (status === 401 && requestsBasicLogin(headers)) {
+    throw new ProfileAccessError(ProfileAccess.Login);
+  }
   // A login page or a provider's own refusal must not replace a subscription.
-  const header: Record<string, string> = {};
-  return { result: '', header: header, problem: statusFailure(status, headers),
+  const empty: Record<string, string> = {};
+  return { result: '', header: empty, problem: statusFailure(status),
     proxyCandidate: status >= 400 && status < 500 && ![401, 403, 404, 410, 429].includes(status) };
 }
 
 async function download(source: string, options: http.HttpRequestOptions, headers: Record<string, string>,
-  encrypted: boolean): Promise<Download> {
+  encrypted: boolean, job?: SubscriptionJob): Promise<Download> {
+  job?.start();
   if (encrypted) {
     // The URL is opened only inside the Go fetcher. Never fall back to
     // NetworkKit or redirects when the provider has hidden the destination.
-    const response = await alternate(source, headers);
+    const response = await alternate(source, headers, job);
     if (!response || response.problem) {
       return connectionFailure(response?.problem ?? 8);
     }
@@ -282,11 +376,15 @@ async function download(source: string, options: http.HttpRequestOptions, header
     return { result: response.body, header: response.header };
   }
   let transport = 0;
+  let httpStatus = 0;
   for (let attempt = 0; attempt < 2; ++attempt) {
     if (attempt > 0) {
-      await new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 1000); });
+      job?.retry(transport ? failure(transport) : 'HTTP ' + httpStatus);
+      const delay = new Promise<void>((resolve: () => void): void => { setTimeout(resolve, 1000); });
+      await (job ? job.wait(delay) : delay);
+      job?.check();
       if (transport) {
-        const retry = await alternate(source, headers);
+        const retry = await alternate(source, headers, job);
         if (retry) {
           if (retry.problem !== 0) {
             return connectionFailure(retry.problem);
@@ -303,8 +401,10 @@ async function download(source: string, options: http.HttpRequestOptions, header
     let response: http.HttpResponse;
     try {
       request = http.createHttp();
-      response = await request.request(source, options);
+      const task = request.request(source, options);
+      response = job ? await job.wait(task) : await task;
     } catch (err) {
+      job?.check();
       const code = (err as BusinessError)?.code;
       if (!request) {
         throw new Error('无法发起下载，请稍后重试');
@@ -322,7 +422,7 @@ async function download(source: string, options: http.HttpRequestOptions, header
         throw new Error('请使用订阅的最终地址');
       }
       if (code === 2300094) {
-        throw new Error('订阅需要用户名和密码');
+        throw new ProfileAccessError(ProfileAccess.Login);
       }
       switch (code) {
         case 2300005:
@@ -342,6 +442,7 @@ async function download(source: string, options: http.HttpRequestOptions, header
         downloadNotice: attempt > 0 ? '重试成功' : undefined };
     }
     if (attempt === 0 && (status === 429 || (status >= 500 && status <= 599))) {
+      httpStatus = status;
       continue;
     }
     return httpFailure(status, response.header);
@@ -351,7 +452,8 @@ async function download(source: string, options: http.HttpRequestOptions, header
 
 export async function readSubscription(input: string, userAgent: string = '',
   authorization: string = '', context?: common.Context, allowProxy: boolean = false,
-  encrypted: boolean = false): Promise<Subscription> {
+  encrypted: boolean = false, job?: SubscriptionJob): Promise<Subscription> {
+  job?.check();
   const text = unwrapImport(input);
   if (!text || text.includes('\0')) {
     throw new Error('请填写订阅链接或节点配置');
@@ -395,7 +497,8 @@ export async function readSubscription(input: string, userAgent: string = '',
     expectDataType: http.HttpDataType.STRING
   };
   const possible = allowProxy && !authorization && mayBeHttpProxy(text);
-  const response = await download(source, options, headers, encrypted);
+  const response = await download(source, options, headers, encrypted, job);
+  job?.check();
   if (possible && (response.proxyCandidate || (!response.problem && typeof response.result === 'string' &&
     !response.result.trim()))) {
     return { source: '', title: fragment, content: text, usage: readUsage(''),

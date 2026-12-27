@@ -1,21 +1,26 @@
-import { AppSettings, autoModeLabel, RouteRule, QUICK_ITEMS, copySettings, resetNetworkSettings, newRule, validateSettings,
+import { HdyFilterNet } from '../components/HdyFilterNet';
+import { AppSettings, autoModeLabel, RouteRule, QUICK_ITEMS, copySettings, resetNetworkSettings, newRule, validateSettings, entersVpn,
   defaultIdentity, SubscriptionIdentity, copyRule, showKillSwitchQuick, routingKeys, removeStaleChoices } from './SettingsStore';
 import { editableRule, FILE_LABELS, routeItems, RouteItem, RULE_ACTIONS, RULE_ACTION_NAMES, setRouteEnabled, parseProxyExpression,
   routeFilters, resetRoutes } from './RouteModel';
 import { isBuiltinName } from './RuleExchange';
 import { HdyRuleGroup } from './RuleGroupsEditor';
+import { githubMirror } from '../profiles/PublicGithub';
 import { HdyRouteTransfer } from './RouteTransfer';
 import { HdyKillSwitch, KILL_ROSE } from './KillSwitchEditor';
 import { HdyRuleSetsEditor } from './RuleSetsEditor';
 import { HdyRuleLibraryEditor } from './RuleLibraryEditor';
 import { HdyDnsEditor } from './DnsEditor';
 import { HdyConfigKey } from './HdyConfigKey';
-import { routeFamily, ROUTE_FAMILIES } from './SettingsStore';
+import { routeFamily, ROUTE_FAMILIES, TRUST_LABELS, TRUST_STORES } from './SettingsStore';
 import { APP_MODES, APP_NAMES, EGRESS, EGRESS_NAMES, HdyChoice, HdySetting, RESOLVERS, RESOLVER_NAMES } from './SettingsWidgets';
 import { HdyRuleEditor } from './RuleEditor';
+import { loadOwnerBindings, OwnerBinding, ownerBindingsExpiry, ownerBundle } from './OwnerBindings';
 import { HdyTuning } from './SettingsEditors';
 import { HdyAppsEditor } from './AppsEditor';
-import { HdyChainEditor } from './ChainEditor';
+import { ChainSelection, HdyChainEditor, HdyChainPicker } from './ChainEditor';
+import { syncSettingsPath } from './SettingsNavigation';
+import { resetPreferences } from './UserPreferences';
 import { HdyChainQuick } from './ChainQuick';
 import { HdySettingsTransfer } from './SettingsTransfer';
 import { HdyLanSharing, HdyServiceMode, HdyProxyEditor, HdyProxyDetails } from './ProxyEditor';
@@ -24,38 +29,36 @@ import { VpnProfile } from '../profiles/ProfileStore';
 import { BUILTIN_FILES, regionLabel, ROUTE_NAMES, ROUTE_REGIONS, setRegionalDns } from './SettingsStore';
 import { uiMaterial } from '@kit.ArkUI';
 import { nodeMaterial } from '../components/Material';
+import { localizedMode, useEnglish } from './Experience';
+import { HdyAbout } from './HdyAbout';
+import { HdyFeedback } from './HdyFeedback';
+import { HdyCardEditor } from '../switchform/HdyCardEditor';
 
 const QUICK_NAMES: string[] = ['服务模式', '局域网共享', '落地代理', '前置代理',
   'IPv6 路由', '分应用路由', '绕过局域网', '默认出站', '远程 DNS', '路由规则'];
-const THEME_MODES: string[] = ['system', 'light', 'dark'];
-const THEME_NAMES: string[] = ['跟随系统', '浅色模式', '深色模式'];
-
-export function parentSection(section: string, quick: boolean = false): string {
-  if (section === 'proxyLocal' || section === 'proxyLan') {
-    return quick ? '' : 'inbound';
-  }
-  if (section === 'chainProfile' || section === 'chainNode') {
-    return 'chain';
-  }
-  if (['rule', 'sets', 'library', 'group', 'exchange'].includes(section) || (!quick && section === 'apps')) {
-    return 'routing';
-  }
-  if (section === 'test') {
-    return 'advanced';
-  }
-  return '';
-}
+const THEME_MODES: string[] = ['system', 'light', 'dark', 'black'];
+const THEME_NAMES: string[] = ['跟随系统', '浅色', '深色', '纯黑'];
 
 @Component
 export struct SettingsPage {
+  @Prop cardView: string = '';
+  @Prop editingCard: string = '';
+  @StorageLink('hdyLanguage') private language: string = 'system';
   @Prop config: AppSettings;
   @Prop profiles: VpnProfile[] = [];
   @Prop quick: boolean = false;
   @Prop routeLink: string = '';
   @Prop connected: boolean = false;
+  @Prop idle: boolean = false;
   @Prop showOldStores: boolean = false;
   onRemoveOldStores?: () => void;
-  @Link section: string;
+  @Link @Watch('sectionChanged') section: string;
+  @Prop insetBottom: number = 0;
+  @Prop motion: boolean = true;
+  @BuilderParam rootFooter?: () => void;
+  private paths: NavPathStack = new NavPathStack();
+  private navigationEpoch: number = 0;
+  @State private chainSelection: ChainSelection = { profileId: '', endpoint: '', group: false };
   onSave: (data: AppSettings, identity?: SubscriptionIdentity) => Promise<boolean> =
     async (_data: AppSettings): Promise<boolean> => false;
   onProfiles?: () => void;
@@ -64,6 +67,11 @@ export struct SettingsPage {
   onLogs?: () => void;
   onClose?: () => void;
   @State private editing: RouteRule = newRule();
+  @State private enablingSource: boolean = false;
+  @State private currentSources: string[] = [];
+  @State private checkedSources: boolean = false;
+  private sourceEpoch: number = 0;
+  private sourceTimer: number = -1;
   @State private orderPreview: RouteItem[] = [];
   @State private groupFilter: string = '';
   private duplicateKey: string = '';
@@ -71,27 +79,55 @@ export struct SettingsPage {
   private quickMethod: string = '';
   @State private errorText: string = '';
   @State private pending: boolean = false;
+  @StorageLink('hdyGithubMirror') private mirror: string = '';
+  @State private mirrorDraft: string = '';
+  @State private showMirror: boolean = false;
   private selfBundle: string = '';
   private readonly regionSurface: uiMaterial.Material | undefined = nodeMaterial();
 
   aboutToAppear(): void {
     this.selfBundle = this.getUIContext().getHostContext()?.applicationInfo.name ?? 'com.sitkinyip.hiddify';
+    syncSettingsPath(this.paths, this.section, this.quick, false);
   }
 
-  private navigate(next: string): void {
-    if (next === '') {
+  aboutToDisappear(): void {
+    this.navigationEpoch++;
+    this.stopSourceCheck();
+  }
+
+  private sectionChanged(): void {
+    this.navigationEpoch++;
+    syncSettingsPath(this.paths, this.section, this.quick, this.motion);
+    this.showMirror = false;
+    this.mirrorDraft = '';
+    if (!this.section) {
       this.quickDirection = '';
       this.quickMethod = '';
     }
-    this.routeLink = '';
     this.errorText = '';
-    this.getUIContext().animateTo({ duration: 205, curve: Curve.EaseOut }, (): void => {
-      this.section = next;
-    });
   }
 
-  private back(): void {
-    this.navigate(parentSection(this.section, this.quick));
+  private navigate(next: string): void {
+    this.routeLink = '';
+    this.section = next;
+  }
+
+  // Ignore a late import result if the user already left this instance.
+  private finishImport(page: string): () => void {
+    const origin = this.navigationEpoch;
+    return (): void => {
+      if (this.navigationEpoch === origin) {
+        this.back(page);
+      }
+    };
+  }
+
+  private back(page: string): void {
+    if (page !== this.section) {
+      return;
+    }
+    const pages = this.paths.getAllPathName();
+    this.navigate(pages[pages.length - 2] ?? '');
   }
 
   private openQuickChain(direction: string, method: string = ''): void {
@@ -100,7 +136,8 @@ export struct SettingsPage {
     this.navigate('chain');
   }
 
-  private publish(next: AppSettings, close: boolean = false, identity?: SubscriptionIdentity): void {
+  private publish(next: AppSettings, close: boolean = false, identity?: SubscriptionIdentity,
+    onSaved?: () => void): void {
     if (this.pending) {
       return;
     }
@@ -108,18 +145,25 @@ export struct SettingsPage {
     if (this.errorText) {
       return;
     }
-    this.persist(next, close, identity);
+    this.persist(next, close, identity, onSaved);
   }
 
-  private async persist(next: AppSettings, close: boolean, identity?: SubscriptionIdentity): Promise<void> {
-    const origin = this.section;
+  private async persist(next: AppSettings, close: boolean, identity?: SubscriptionIdentity,
+    onSaved?: () => void): Promise<void> {
+    const origin = this.navigationEpoch;
     this.pending = true;
     try {
-      if (await this.onSave(next, identity) && close && this.section === origin) {
-        this.back();
+      if (!await this.onSave(next, identity)) {
+        return;
+      }
+      onSaved?.();
+      if (close && this.navigationEpoch === origin) {
+        this.back(this.section);
       }
     } catch {
-      this.errorText = '设置未保存，请重试';
+      if (this.navigationEpoch === origin) {
+        this.errorText = '设置未保存，请重试';
+      }
     } finally {
       if (this.orderPreview.length > 0) {
         this.orderPreview = [];
@@ -132,6 +176,8 @@ export struct SettingsPage {
     const next = copySettings(this.config);
     if (key === 'theme') {
       next.theme = entry;
+    } else if (key === 'trust') {
+      next.certificateStore = entry;
     } else if (key === 'dns') {
       next.dns = entry;
     } else {
@@ -155,6 +201,12 @@ export struct SettingsPage {
       next.blockQuic = enabled;
     } else if (key === 'notify') {
       next.notify = enabled;
+    } else if (key === 'noticeSpeed') {
+      next.noticeSpeed = enabled;
+    } else if (key === 'noticeNames') {
+      next.noticeNames = enabled;
+    } else if (key === 'memory') {
+      next.memoryLimit = enabled;
     } else if (key === 'haptics') {
       next.haptics = enabled;
     } else if (key === 'resolve') {
@@ -177,16 +229,18 @@ export struct SettingsPage {
   private reset(): void {
     this.getUIContext().showAlertDialog({
       title: '恢复默认设置？',
-      message: '将清除自定义路由规则、应用列表和订阅设备标识，保留配置文件和断网保护设置。',
+      message: '将重置网络、界面、测速和更新偏好，清除自定义规则、分应用名单和订阅设备标识。保留配置文件和断网保护设置。',
       primaryButton: { value: '取消', action: (): void => {} },
       secondaryButton: {
         value: '恢复默认', fontColor: $r('app.color.ui_error'),
-        action: (): void => this.publish(resetNetworkSettings(this.config), this.section === 'advanced', defaultIdentity())
+        action: (): void => this.publish(resetNetworkSettings(this.config), this.section === 'advanced',
+          defaultIdentity(), resetPreferences)
       }
     });
   }
 
   private edit(rule: RouteRule, duplicate: string = ''): void {
+    this.enablingSource = false;
     this.editing = copyRule(rule);
     this.duplicateKey = duplicate;
     if (duplicate) {
@@ -257,42 +311,49 @@ export struct SettingsPage {
     });
   }
 
-  private titleText(): string {
-    switch (this.section) {
-      case 'general': return '通用';
-      case 'importSettings': return '导入设置';
-      case 'exportSettings': return '导出设置';
-      case 'subscription': return '订阅';
-      case 'chain': return '链式代理';
-      case 'kill': return '断网保护';
-      case 'chainProfile': return '选择配置文件';
-      case 'chainNode': return '选择节点';
-      case 'tls': return 'TLS 技巧';
-      case 'advanced': return '高级';
-      case 'auto': return '自动选择';
-      case 'test': return '连接测试';
-      case 'routing': return '路由';
-      case 'group': return '规则节点组';
-      case 'exchange': return '导入与导出';
-      case 'apps': return '分应用路由';
+  private text(zh: string, en: string): string {
+    return useEnglish(this.language) ? en : zh;
+  }
+
+  private titleText(page: string): string {
+    switch (page) {
+      case 'general': return this.text('通用', 'General');
+      case 'feedback': return this.text('反馈问题', 'Report a problem');
+      case 'cards': return this.text('桌面卡片', 'Home screen cards');
+      case 'importSettings': return this.text('导入设置', 'Import settings');
+      case 'exportSettings': return this.text('导出设置', 'Export settings');
+      case 'subscription': return this.text('订阅', 'Subscriptions');
+      case 'chain': return this.text('链式代理', 'Proxy chain');
+      case 'kill': return this.text('断网保护', 'Kill switch');
+      case 'chainProfile': return this.text('选择配置文件', 'Choose profile');
+      case 'chainNode': return this.text('选择节点', 'Choose proxy');
+      case 'tls': return this.text('TLS 技巧', 'TLS tricks');
+      case 'advanced': return this.text('高级', 'Advanced');
+      case 'auto': return this.text('自动选择', 'Auto selection');
+      case 'filterNet': return 'FilterNet';
+      case 'test': return this.text('连接测试', 'Connection test');
+      case 'routing': return this.text('路由', 'Routing');
+      case 'group': return this.text('规则节点组', 'Rule groups');
+      case 'exchange': return this.text('导入与导出', 'Import and export');
+      case 'apps': return this.text('分应用路由', 'Per-app routing');
       case 'rule': return this.config.rules.some((rule: RouteRule): boolean =>
         rule.id === this.editing.id) ? '编辑规则' : '添加规则';
       case 'dns': return 'DNS';
-      case 'sets': return '自定义规则集';
-      case 'library': return '内置规则库';
-      case 'inbound': return '入站';
+      case 'sets': return this.text('自定义规则集', 'Custom rule sets');
+      case 'library': return this.text('内置规则库', 'Built-in rules');
+      case 'inbound': return this.text('入站', 'Inbound');
       case 'proxyLocal':
-      case 'proxyLan': return '代理连接信息';
-      case 'customize': return '自定义';
-      case 'about': return '关于';
-      default: return '设置';
+      case 'proxyLan': return this.text('代理连接信息', 'Proxy details');
+      case 'customize': return this.text('自定义', 'Customize');
+      case 'about': return this.text('关于', 'About');
+      default: return this.text('设置', 'Settings');
     }
   }
 
   @Builder
-  headerBar() {
+  headerBar(page: string) {
     Row({ space: 8 }) {
-      if (this.section.length > 0) {
+      if (page.length > 0) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.arrow_left'))
             .fontSize('21vp').fontColor([$r('app.color.ui_text')])
@@ -300,17 +361,17 @@ export struct SettingsPage {
         .width(44)
         .height(44)
         .backgroundColor(Color.Transparent)
-        .accessibilityText('返回')
+        .accessibilityText(this.text('返回', 'Back'))
         .id('hdy-setting-back')
-        .onClick((): void => this.back())
+        .onClick((): void => this.back(page))
       }
-      Text(this.quick && this.section === '' ? '快速设置' : this.titleText())
+      Text(this.quick && page === '' ? this.text('快速设置', 'Quick settings') : this.titleText(page))
         .maxLines(1)
-        .minFontSize(16).maxFontSize(this.quick && this.section.length === 0 ? 25 : 22)
+        .minFontSize(16).maxFontSize(this.quick && page.length === 0 ? 25 : 22)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.ui_text'))
         .layoutWeight(1)
-      if (this.section === 'routing') {
+      if (page === 'routing') {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.plus')).fontSize('23vp').fontColor([$r('app.color.ui_accent')])
         }
@@ -329,14 +390,14 @@ export struct SettingsPage {
           { value: '导入与导出', action: (): void => this.navigate('exchange') },
           { value: '恢复默认规则', action: (): void => this.resetRules() }
         ])
-      } else if (this.section === '' && this.quick) {
-        Button('自定义')
+      } else if (page === '' && this.quick && !this.cardView) {
+        Button(this.text('自定义', 'Customize'))
           .fontSize(14)
           .height(44).padding({ left: 12, right: 12 })
           .fontColor($r('app.color.ui_accent'))
           .backgroundColor(Color.Transparent)
           .onClick((): void => this.navigate('customize'))
-      } else if (this.section === '') {
+      } else if (page === '' && !this.quick) {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.more')).fontSize('24vp').fontColor([$r('app.color.ui_text')])
         }
@@ -346,8 +407,8 @@ export struct SettingsPage {
         .accessibilityText('更多操作')
         .id('hdy-settings-more')
         .bindMenu([
-          { value: '导入设置', action: (): void => this.navigate('importSettings') },
-          { value: '导出设置', action: (): void => this.navigate('exportSettings') },
+          { value: this.text('导入设置', 'Import settings'), action: (): void => this.navigate('importSettings') },
+          { value: this.text('导出设置', 'Export settings'), action: (): void => this.navigate('exportSettings') },
           { value: '恢复默认设置', action: (): void => this.reset() }
         ])
       }
@@ -365,12 +426,12 @@ export struct SettingsPage {
     }
     .width('100%')
     .constraintSize({ minHeight: this.quick ? 44 : 64 })
-    .padding({ left: this.section.length === 0 ? 0 : 2 })
+    .padding({ left: page.length === 0 ? 0 : 2 })
   }
 
   @Builder
-  caption(text: string) {
-    Text(text)
+  caption(zh: string, en: string) {
+    Text(this.text(zh, en))
       .fontColor($r('app.color.ui_accent'))
       .fontSize(14)
       .fontWeight(FontWeight.Medium)
@@ -380,55 +441,55 @@ export struct SettingsPage {
 
   @Builder
   rootRows() {
-    HdySetting({ label: '通用', icon: $r('sys.symbol.rectangle_on_rectangle'),
+    HdySetting({ label: this.text('通用', 'General'), icon: $r('sys.symbol.rectangle_on_rectangle'),
       onOpen: (): void => this.navigate('general') })
       .id('hdy-setting-general')
-    HdySetting({ label: '订阅', icon: $r('sys.symbol.doc_text'),
+    HdySetting({ label: this.text('订阅', 'Subscriptions'), icon: $r('sys.symbol.doc_text'),
       onOpen: (): void => this.navigate('subscription') })
       .id('hdy-setting-subscription')
-    HdySetting({ label: '链式代理', icon: $r('sys.symbol.link'),
-      summary: this.config.chainStatus === 'unblocker' ? '前置代理' :
-        (this.config.chainStatus === 'extra_security' ? '落地代理' : ''),
+    HdySetting({ label: this.text('链式代理', 'Proxy chain'), icon: $r('sys.symbol.link'),
+      summary: this.config.chainStatus === 'unblocker' ? this.text('前置代理', 'Entry proxy') :
+        (this.config.chainStatus === 'extra_security' ? this.text('落地代理', 'Exit proxy') : ''),
       onOpen: (): void => this.navigate('chain') })
       .id('hdy-setting-chain')
-    HdySetting({ label: '断网保护', icon: $r('sys.symbol.lock_shield'),
+    HdySetting({ label: this.text('断网保护', 'Kill switch'), icon: $r('sys.symbol.lock_shield'),
       iconTint: this.config.killSwitch ? KILL_ROSE : '',
-      summary: this.config.killSwitch ? '已开启 · 代理中断时暂停联网' : '已关闭',
+      summary: this.config.killSwitch ? this.text('已开启 · 代理中断时暂停联网', 'On · Block traffic on disconnect') : this.text('已关闭', 'Off'),
       onOpen: (): void => this.navigate('kill') })
       .id('hdy-setting-kill')
-    HdySetting({ label: '自动选择', icon: $r('sys.symbol.wand_and_stars'),
-      summary: autoModeLabel(this.config),
+    HdySetting({ label: this.text('自动选择', 'Auto selection'), icon: $r('sys.symbol.wand_and_stars'),
+      summary: localizedMode(autoModeLabel(this.config), this.language),
       onOpen: (): void => this.navigate('auto') })
       .id('hdy-setting-auto')
-    HdySetting({ label: '路由', icon: $r('sys.symbol.network_acceleration'),
+    HdySetting({ label: this.text('路由', 'Routing'), icon: $r('sys.symbol.network_acceleration'),
       onOpen: (): void => this.navigate('routing') })
       .id('hdy-setting-routing')
     HdySetting({ label: 'DNS', icon: $r('sys.symbol.externaldrive'),
       onOpen: (): void => this.navigate('dns') })
       .id('hdy-setting-dns')
-    HdySetting({ label: '入站', icon: $r('sys.symbol.arrow_left_arrow_right'),
+    HdySetting({ label: this.text('入站', 'Inbound'), icon: $r('sys.symbol.arrow_left_arrow_right'),
       onOpen: (): void => this.navigate('inbound') })
       .id('hdy-setting-inbound')
-    HdySetting({ label: 'TLS 技巧', icon: $r('sys.symbol.lock'),
+    HdySetting({ label: this.text('TLS 技巧', 'TLS tricks'), icon: $r('sys.symbol.lock'),
       onOpen: (): void => this.navigate('tls') })
       .id('hdy-setting-tls')
-    HdySetting({ label: '高级', icon: $r('sys.symbol.slider_horizontal_2'),
+    HdySetting({ label: this.text('高级', 'Advanced'), icon: $r('sys.symbol.slider_horizontal_2'),
       onOpen: (): void => this.navigate('advanced') })
       .id('hdy-setting-advanced')
     Divider().color($r('app.color.ui_divider')).margin({ top: 8, bottom: 8 })
     if (this.onLogs) {
-      HdySetting({ label: '日志', icon: $r('sys.symbol.doc_text_badge_clock'),
+      HdySetting({ label: this.text('日志', 'Logs'), icon: $r('sys.symbol.doc_text_badge_clock'),
         onOpen: (): void => { this.onLogs?.(); } })
         .id('hdy-setting-logs')
     }
-    HdySetting({ label: '关于', icon: $r('sys.symbol.info_circle'),
+    HdySetting({ label: this.text('关于', 'About'), icon: $r('sys.symbol.info_circle'),
       onOpen: (): void => this.navigate('about') })
       .id('hdy-setting-about')
   }
 
   @Builder
   appRoute() {
-    HdySetting({ label: '分应用路由', icon: $r('sys.symbol.square_grid_2x2'),
+    HdySetting({ label: this.text('分应用路由', 'Per-app routing'), icon: $r('sys.symbol.square_grid_2x2'),
       summary: this.config.appMode === 'all' ? '全部应用' :
         APP_NAMES[APP_MODES.indexOf(this.config.appMode)] + ' · ' + this.config.apps.length + ' 个应用',
       onOpen: (): void => this.navigate('apps') })
@@ -437,7 +498,7 @@ export struct SettingsPage {
 
   @Builder
   lanRoute() {
-    HdySetting({ label: '绕过局域网', icon: $r('sys.symbol.wifi'),
+    HdySetting({ label: this.text('绕过局域网', 'Bypass LAN'), icon: $r('sys.symbol.wifi'),
       switchRow: true, checked: this.config.bypassLan,
       onSwitch: (next: boolean): void => this.changeSwitch('lan', next) })
       .id('hdy-setting-lan')
@@ -467,7 +528,7 @@ export struct SettingsPage {
 
   @Builder
   v6() {
-    this.caption('IPv6 路由')
+    this.caption('IPv6 路由', 'IPv6 routing')
     HdyChoice({ options: ROUTE_FAMILIES, labels: ['仅 IPv4', '优先 IPv4', '优先 IPv6'],
       choice: routeFamily(this.config), onPick: (mode: string): void => this.changeFamily(mode) })
       .id('hdy-setting-ipv6')
@@ -475,14 +536,14 @@ export struct SettingsPage {
 
   @Builder
   dnsChoice() {
-    this.caption('远程 DNS')
+    this.caption('远程 DNS', 'Remote DNS')
     HdyChoice({ options: RESOLVERS, labels: RESOLVER_NAMES, choice: this.config.dns,
       onPick: (key: string): void => this.choose('dns', key) })
   }
 
   @Builder
   outboundChoice() {
-    this.caption('默认出站')
+    this.caption('默认出站', 'Default outbound')
     HdyChoice({ options: EGRESS, labels: EGRESS_NAMES, choice: this.config.final,
       onPick: (key: string): void => this.choose('final', key) })
     Text(this.config.final === 'proxy' ? '不匹配任何规则的流量经过代理' :
@@ -513,6 +574,14 @@ export struct SettingsPage {
   }
 
   private toggleRule(key: string, enabled: boolean): void {
+    const rule = this.config.rules.find((item: RouteRule): boolean => 'rule:' + item.id === key);
+    if (enabled && rule?.packageNames?.length) {
+      // Re-enable through the editor so imports and duplicates always receive
+      // a fresh local review before starting to use the snapshot.
+      this.edit(rule);
+      this.enablingSource = true;
+      return;
+    }
     const next = copySettings(this.config);
     setRouteEnabled(next, key, enabled);
     this.publish(next);
@@ -561,6 +630,58 @@ export struct SettingsPage {
     }
   }
 
+  private stopSourceCheck(): void {
+    this.sourceEpoch++;
+    clearTimeout(this.sourceTimer);
+  }
+
+  private async checkSources(): Promise<void> {
+    this.stopSourceCheck();
+    this.checkedSources = false;
+    this.currentSources = [];
+    const needed = new Set<string>();
+    for (const rule of this.config.rules) {
+      if (rule.enabled && rule.packageNames) {
+        rule.packageNames.forEach((name: string): void => { needed.add(name); });
+      }
+    }
+    if (!needed.size) {
+      return;
+    }
+    const epoch = this.sourceEpoch;
+    const filesDir = this.getUIContext().getHostContext()?.filesDir ?? '';
+    const bindings = await loadOwnerBindings(filesDir);
+    if (this.sourceEpoch !== epoch) {
+      return;
+    }
+    const remaining = ownerBindingsExpiry(bindings) - Date.now();
+    if (remaining > 0) {
+      this.currentSources = bindings.filter((item: OwnerBinding): boolean =>
+        needed.has(item.bundleName) && ownerBundle(bindings, item.uid) === item.bundleName)
+        .map((item: OwnerBinding): string => item.bundleName);
+      this.sourceTimer = setTimeout((): void => {
+        if (this.sourceEpoch === epoch) {
+          this.currentSources = [];
+        }
+      }, remaining);
+    }
+    this.checkedSources = true;
+  }
+
+  private sourceWarning(item: RouteItem): string {
+    const names = item.rule?.packageNames;
+    if (!item.enabled || !names?.length) {
+      return '';
+    }
+    if (names.some((name: string): boolean => !entersVpn(this.config.appMode, this.config.apps, name))) {
+      return '部分来源应用未纳入 VPN，请调整分应用路由或停用此规则';
+    }
+    if (this.checkedSources && names.some((name: string): boolean => !this.currentSources.includes(name))) {
+      return '来源应用失效或清单超过 24 小时，请在电脑上同步来源应用';
+    }
+    return '';
+  }
+
   private summaryText(item: RouteItem): string {
     if (item.set) {
       return '规则集 · ' + RULE_ACTION_NAMES[RULE_ACTIONS.indexOf(item.set.outbound)];
@@ -576,6 +697,9 @@ export struct SettingsPage {
     }
     const rule = item.rule;
     const parts = [RULE_ACTION_NAMES[RULE_ACTIONS.indexOf(rule.outbound)]];
+    if (rule.packageNames?.length) {
+      parts.push('来源应用 ' + rule.packageNames.length + ' 个');
+    }
     if (rule.proxyFilter) {
       parts.push(parseProxyExpression(rule.proxyFilter).text);
     }
@@ -611,6 +735,9 @@ export struct SettingsPage {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .fontColor($r('app.color.ui_secondary'))
+        if (this.sourceWarning(rule)) {
+          Text(this.sourceWarning(rule)).fontSize(13).lineHeight(18).fontColor($r('app.color.ui_error'))
+        }
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -692,6 +819,43 @@ export struct SettingsPage {
   }
 
   @Builder
+  githubSource() {
+    HdySetting({ label: this.text('GitHub 备用源', 'GitHub mirror'), icon: $r('sys.symbol.externaldrive'),
+      summary: this.mirror ? this.mirror.slice(8).split('/')[0] : '未设置',
+      onOpen: (): void => {
+        this.mirrorDraft = this.mirror;
+        this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, (): void => {
+          this.showMirror = !this.showMirror;
+        });
+      } }).id('hdy-github-source')
+    if (this.showMirror) {
+      Column({ space: 8 }) {
+        Text('仅在公开目录、推荐名单或版本检查失败时使用。请选择可信的服务，留空可清除。')
+          .fontSize(14).fontColor($r('app.color.ui_secondary')).width('100%')
+        TextInput({ text: this.mirrorDraft, placeholder: 'https://…' })
+          .id('hdy-github-url').maxLength(512).height(46).type(InputType.URL)
+          .onChange((value: string): void => { this.mirrorDraft = value; })
+        if (this.mirrorDraft.trim() && !githubMirror(this.mirrorDraft)) {
+          Text('请输入不带账号和参数的 HTTPS 公网域名或路径')
+            .fontSize(14).fontColor($r('app.color.ui_secondary')).width('100%')
+        }
+        Row({ space: 12 }) {
+          Blank()
+          Button('取消').fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
+            .height(44).onClick((): void => { this.showMirror = false; this.mirrorDraft = ''; })
+          Button('保存').height(44).backgroundColor($r('app.color.ui_accent')).id('hdy-github-save')
+            .enabled(!this.mirrorDraft.trim() || !!githubMirror(this.mirrorDraft))
+            .onClick((): void => {
+              this.mirror = githubMirror(this.mirrorDraft);
+              this.mirrorDraft = '';
+              this.showMirror = false;
+            })
+        }.width('100%')
+      }.width('100%').padding(8)
+    }
+  }
+
+  @Builder
   routingRows() {
     List() {
       ListItem() {
@@ -707,15 +871,16 @@ export struct SettingsPage {
             switchRow: true, checked: this.config.blockQuic ?? false,
             onSwitch: (active: boolean): void => this.changeSwitch('quic', active) }).id('hdy-setting-quic')
           this.regionPicker()
-          HdySetting({ label: '内置规则库', icon: $r('sys.symbol.arrow_clockwise'),
+          this.githubSource()
+          HdySetting({ label: this.text('内置规则库', 'Built-in rules'), icon: $r('sys.symbol.arrow_clockwise'),
             summary: !this.config.ruleUpdateHours ? '手动更新' :
               (this.config.ruleUpdateHours === 24 ? '每天更新' : '每 ' + this.config.ruleUpdateHours / 24 + ' 天更新'),
             onOpen: (): void => this.navigate('library') }).id('hdy-setting-library')
-          HdySetting({ label: '自定义规则集', icon: $r('sys.symbol.doc_text'),
+          HdySetting({ label: this.text('自定义规则集', 'Custom rule sets'), icon: $r('sys.symbol.doc_text'),
             summary: this.config.ruleSets?.length ? this.config.ruleSets.length + ' 个自定义规则集' : '导入 JSON 或 SRS',
             onOpen: (): void => this.navigate('sets') }).id('hdy-setting-sets')
           Divider().color($r('app.color.ui_divider')).margin({ top: 10 })
-          this.caption('路由规则')
+          this.caption('路由规则', 'Routing rules')
           if (this.config.rules.length === 0) {
             Button('添加规则')
               .fontColor($r('app.color.ui_accent'))
@@ -739,13 +904,14 @@ export struct SettingsPage {
         ListItem() {
           this.ruleRow(rule)
         }
-      }, (rule: RouteItem): string => rule.key + (rule.enabled ? '1' : '0') + rule.name + this.summaryText(rule))
+      }, (rule: RouteItem): string => rule.key + (rule.enabled ? '1' : '0') + rule.name +
+        this.summaryText(rule) + this.sourceWarning(rule))
       .onMove((from: number, to: number): void => this.move(from, to))
       ListItem() {
         Column() {
           Divider().color($r('app.color.ui_divider')).margin({ top: 10 })
           if (this.profiles.length > 0 && routeFilters(this.config).length) {
-            this.caption('规则节点组')
+            this.caption('规则节点组', 'Rule groups')
             ForEach(routeFilters(this.config), (filter: string, index: number) => {
               HdySetting({ label: parseProxyExpression(filter).text, icon: $r('sys.symbol.network_acceleration'),
                 summary: this.groupSummary(filter),
@@ -767,51 +933,55 @@ export struct SettingsPage {
     .scrollBar(BarState.Off)
   }
 
+  private showQuick(key: string): boolean {
+    return this.cardView ? this.cardView === key : this.config.quickItems.includes(key);
+  }
+
   @Builder
   quickRows() {
-    if (this.config.quickItems.includes('mode')) {
+    if (this.showQuick('mode')) {
       HdyServiceMode({ config: this.config, connected: this.connected, onCommit: (next: AppSettings): void => this.publish(next),
         onOpen: (): void => this.navigate('proxyLocal') })
     }
-    if (this.config.quickItems.includes('share')) {
+    if (this.showQuick('share')) {
       HdyLanSharing({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next),
         onOpen: (): void => this.navigate('proxyLan') })
     }
-    if (this.config.quickItems.includes('extra')) {
+    if (this.showQuick('extra')) {
       HdyChainQuick({ config: this.config, profiles: this.profiles, chainSide: 'extra_security',
         onOpen: (): void => this.openQuickChain('extra_security'),
         onMethod: (method: string): void => this.openQuickChain('extra_security', method),
         onCommit: (next: AppSettings): void => this.publish(next) })
     }
-    if (this.config.quickItems.includes('unblocker')) {
+    if (this.showQuick('unblocker')) {
       HdyChainQuick({ config: this.config, profiles: this.profiles, chainSide: 'unblocker',
         onOpen: (): void => this.openQuickChain('unblocker'),
         onMethod: (method: string): void => this.openQuickChain('unblocker', method),
         onCommit: (next: AppSettings): void => this.publish(next) })
     }
-    if (this.config.quickItems.includes('ipv6')) {
+    if (this.showQuick('ipv6')) {
       this.v6()
     }
-    if (this.config.quickItems.includes('apps')) {
+    if (this.showQuick('apps')) {
       this.appRoute()
     }
-    if (this.config.quickItems.includes('lan')) {
+    if (this.showQuick('lan')) {
       this.lanRoute()
     }
-    if (this.config.quickItems.includes('final')) {
+    if (this.showQuick('final')) {
       this.outboundChoice()
     }
-    if (this.config.quickItems.includes('dns')) {
+    if (this.showQuick('dns')) {
       this.dnsChoice()
     }
-    if (this.config.quickItems.includes('rules')) {
-      HdySetting({ label: '路由规则', icon: $r('sys.symbol.list_bullet'),
+    if (this.showQuick('rules')) {
+      HdySetting({ label: this.text('路由规则', 'Routing rules'), icon: $r('sys.symbol.list_bullet'),
         summary: this.config.rules.length ? this.config.rules.length + ' 条' : '',
         onOpen: (): void => this.navigate('routing') })
         .id('hdy-quick-routing')
     }
-    if (showKillSwitchQuick(this.config)) {
-      if (this.config.quickItems.length > 0) {
+    if (this.cardView === 'kill' || (!this.cardView && showKillSwitchQuick(this.config))) {
+      if (!this.cardView && this.config.quickItems.length > 0) {
         Divider().color($r('app.color.ui_divider')).margin({ top: 8, bottom: 8 })
       }
       HdyKillSwitch({ config: this.config, quick: true, onCommit: (next: AppSettings): void => this.publish(next) })
@@ -820,83 +990,111 @@ export struct SettingsPage {
 
   @Builder
   generalRows() {
-    this.caption('主题模式')
-    HdyChoice({ options: THEME_MODES, labels: THEME_NAMES, choice: this.config.theme,
+    this.caption('语言', 'Language')
+    HdyChoice({ options: ['system', 'zh', 'en'], labels: [this.text('跟随系统', 'System'), '简体中文', 'English'],
+      choice: this.language, onPick: (key: string): void => { this.language = key; } })
+    this.caption('主题模式', 'Appearance')
+    HdyChoice({ options: THEME_MODES, labels: useEnglish(this.language) ? ['System', 'Light', 'Dark', 'Black'] : THEME_NAMES,
+      choice: this.config.theme,
       onPick: (key: string): void => this.choose('theme', key) })
-    HdySetting({ label: 'VPN 状态通知', icon: $r('sys.symbol.bell'),
+    HdySetting({ label: this.text('桌面卡片', 'Home screen cards'), icon: $r('sys.symbol.square_grid_2x2'),
+      onOpen: (): void => this.navigate('cards') }).id('hdy-setting-cards')
+    HdySetting({ label: this.text('VPN 状态通知', 'VPN status notification'), icon: $r('sys.symbol.bell'),
       switchRow: true, checked: this.config.notify,
       onSwitch: (next: boolean): void => this.changeSwitch('notify', next) })
       .margin({ top: 10 })
       .id('hdy-setting-notify')
-    HdySetting({ label: '触感反馈', icon: $r('sys.symbol.hand_tap'),
+    if (this.config.notify) {
+      HdySetting({ label: this.text('显示实时速率', 'Show live speed'), icon: $r('sys.symbol.gauge_with_dots_needle_33percent'),
+        switchRow: true, checked: this.config.noticeSpeed !== false,
+        onSwitch: (value: boolean): void => this.changeSwitch('noticeSpeed', value) })
+        .id('hdy-notice-rate').transition(TransitionEffect.OPACITY)
+      HdySetting({ label: this.text('显示配置和节点名', 'Show profile and proxy'),
+        icon: $r('sys.symbol.doc_text'), switchRow: true, checked: this.config.noticeNames === true,
+        summary: this.text('名称可能出现在锁屏通知中', 'Names may appear on the lock screen'),
+        onSwitch: (value: boolean): void => this.changeSwitch('noticeNames', value) })
+        .id('hdy-notice-names').transition(TransitionEffect.OPACITY)
+    }
+    HdySetting({ label: this.text('触感反馈', 'Haptic feedback'), icon: $r('sys.symbol.hand_tap'),
       switchRow: true, checked: this.config.haptics ?? false,
       onSwitch: (next: boolean): void => this.changeSwitch('haptics', next) })
       .id('hdy-setting-haptics')
+    HdySetting({ label: this.text('核心内存限制', 'Limit core memory'), icon: $r('sys.symbol.externaldrive'),
+      summary: this.connected ? this.text('修改会重启核心，连接可能短暂中断', 'Changing this restarts the core and may interrupt traffic.') : '',
+      switchRow: true, checked: this.config.memoryLimit ?? false,
+      onSwitch: (next: boolean): void => this.changeSwitch('memory', next) })
+      .id('hdy-setting-memory')
+    HdySetting({ label: this.text('后台运行', 'Background operation'), icon: $r('sys.symbol.bolt'),
+      onOpen: (): void => {
+        this.getUIContext().showAlertDialog({
+          title: this.text('后台运行', 'Background operation'),
+          message: this.text('回到桌面或锁屏可保留 VPN。请勿在最近任务中划掉 Hiddify，划掉会主动断开连接。若系统限制后台活动，请在系统设置的应用启动管理中允许 Hiddify 在后台运行。',
+            'Go home or lock your phone to keep the VPN active. Swiping Hiddify away disconnects it. If the system restricts it, allow background activity for Hiddify under App launch in Settings.'),
+          confirm: { value: this.text('知道了', 'OK'), action: (): void => {} }
+        });
+      } }).id('hdy-setting-background')
+    this.caption('代理与 DNS 证书库', 'Proxy and DNS certificate store')
+    HdyChoice({ options: TRUST_STORES, labels: useEnglish(this.language) ? ['Chrome', 'Mozilla', 'System'] : TRUST_LABELS,
+      choice: this.config.certificateStore ?? 'system',
+      onPick: (key: string): void => this.choose('trust', key) })
+      .id('hdy-certificate-store')
     HdyConfigKey()
     if (!this.quick && this.showOldStores) {
-      HdySetting({ label: '删除旧加密库', icon: $r('sys.symbol.trash'), iconTint: KILL_ROSE,
+      HdySetting({ label: this.text('删除旧加密库', 'Delete legacy databases'), icon: $r('sys.symbol.trash'), iconTint: KILL_ROSE,
         onOpen: (): void => { this.onRemoveOldStores?.(); } })
         .id('hdy-setting-remove-old')
     }
   }
 
   @Builder
-  tuningRows() {
-    if (this.section === 'subscription' && this.onProfiles) {
-      HdySetting({ label: '管理配置文件', icon: $r('sys.symbol.doc_text'),
+  tuningRows(page: string) {
+    if (page === 'subscription' && this.onProfiles) {
+      HdySetting({ label: this.text('管理配置文件', 'Manage profiles'), icon: $r('sys.symbol.doc_text'),
         onOpen: (): void => { this.onProfiles?.(); } })
         .id('hdy-setting-profiles')
-    } else if (this.section === 'inbound') {
+    } else if (page === 'inbound') {
       HdyServiceMode({ config: this.config, connected: this.connected, onCommit: (next: AppSettings): void => this.publish(next),
         onOpen: (): void => this.navigate('proxyLocal') })
       HdyProxyEditor({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next),
         onOpen: (lan: boolean): void => this.navigate(lan ? 'proxyLan' : 'proxyLocal') })
       this.v6()
-    } else if (this.section === 'advanced') {
-      HdySetting({ label: '连接测试', icon: $r('sys.symbol.bolt'),
+    } else if (page === 'advanced') {
+      HdySetting({ label: this.text('连接测试', 'Connection test'), icon: $r('sys.symbol.bolt'),
         onOpen: (): void => this.navigate('test') })
         .id('hdy-setting-test')
+      HdySetting({ label: this.text('FilterNet 网络报告', 'FilterNet report'), icon: $r('sys.symbol.doc_text'),
+        onOpen: (): void => this.navigate('filterNet') })
+        .id('hdy-setting-filternet')
     }
-    if (this.section !== 'inbound' || this.config.serviceMode !== 'proxy') {
+    if (page !== 'inbound' || this.config.serviceMode !== 'proxy') {
       HdyTuning({
-        config: this.config, selfBundle: this.selfBundle, inbound: this.section === 'inbound',
-        subscription: this.section === 'subscription', advanced: this.section === 'advanced',
+        config: this.config, selfBundle: this.selfBundle, inbound: page === 'inbound',
+        subscription: page === 'subscription', advanced: page === 'advanced',
         onCommit: (next: AppSettings, identity?: SubscriptionIdentity): void => this.publish(next, true, identity)
       })
         .margin({ top: 10 })
     }
-    if (this.section === 'advanced') {
+    if (page === 'advanced') {
       Divider().color($r('app.color.ui_divider')).margin({ top: 24, bottom: 8 })
-      HdySetting({ label: '恢复默认设置', icon: $r('sys.symbol.arrow_counterclockwise'),
+      HdySetting({ label: this.text('恢复默认设置', 'Reset settings'), icon: $r('sys.symbol.arrow_counterclockwise'),
         onOpen: (): void => this.reset() })
         .id('hdy-setting-reset')
     }
   }
 
   @Builder
-  aboutRows() {
-    Column({ space: 10 }) {
-      Image($r('app.media.hdy_logo')).width(68).height(68)
-      Text('Hiddify').fontSize(22).fontWeight(FontWeight.Medium).fontColor($r('app.color.ui_text'))
-      Text('HarmonyOS · Hiddify Core v6.2.1').fontSize(14).fontColor($r('app.color.ui_secondary'))
-    }
-    .width('100%')
-    .padding({ top: 24, bottom: 24 })
-  }
-
-  @Builder
-  optionsBody() {
+  optionsBody(page: string) {
     Scroll() {
       Column() {
-        if (this.section === 'general') {
+        if (page === 'general') {
           this.generalRows()
-        } else if (this.section === 'importSettings' || this.section === 'exportSettings') {
-          HdySettingsTransfer({ config: this.config, importing: this.section === 'importSettings',
+        } else if (page === 'importSettings' || page === 'exportSettings') {
+          HdySettingsTransfer({ config: this.config, importing: page === 'importSettings',
             selfBundle: this.selfBundle, connected: this.connected, onSave: this.onSave,
-            onDone: (): void => this.back() })
-        } else if (this.section === 'kill') {
+            onDone: this.finishImport(page) })
+        } else if (page === 'kill') {
           HdyKillSwitch({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next) })
-        } else if (this.section === 'customize') {
+        } else if (page === 'customize') {
           ForEach(QUICK_ITEMS, (item: string, index: number) => {
             HdySetting({ label: QUICK_NAMES[index], icon: $r('sys.symbol.slider_horizontal_2'),
               switchRow: true, checked: this.config.quickItems.includes(item),
@@ -911,23 +1109,28 @@ export struct SettingsPage {
             onSwitch: (next: boolean): void => this.customize('kill', next) })
             .enabled(this.config.quickItems.length > 0)
             .id('hdy-customize-kill')
-        } else if (this.section === 'dns') {
+        } else if (page === 'dns') {
           HdyDnsEditor({ config: this.config, onCommit: (next: AppSettings): void => this.publish(next, true) })
-        } else if (this.section === 'proxyLocal' || this.section === 'proxyLan') {
-          HdyProxyDetails({ config: this.config, lan: this.section === 'proxyLan', connected: this.connected,
+        } else if (page === 'proxyLocal' || page === 'proxyLan') {
+          HdyProxyDetails({ config: this.config, lan: page === 'proxyLan', connected: this.connected,
             onCommit: (next: AppSettings): void => this.publish(next) })
-        } else if (this.section === 'sets') {
+        } else if (page === 'sets') {
           HdyRuleSetsEditor({ config: this.config, onSave: this.onSave })
-        } else if (this.section === 'library') {
+        } else if (page === 'library') {
           HdyRuleLibraryEditor({ config: this.config, onSave: this.onSave, onRulesUpdated: this.onRulesUpdated })
-        } else if (this.section === 'tls') {
+        } else if (page === 'tls') {
           HdyTlsEditor({ config: this.config, selfBundle: this.selfBundle,
             onCommit: (next: AppSettings): void => this.publish(next, true) })
-        } else if (this.section === 'test' || this.section === 'inbound' ||
-          this.section === 'subscription' || this.section === 'advanced') {
-          this.tuningRows()
-        } else if (this.section === 'about') {
-          this.aboutRows()
+        } else if (page === 'test' || page === 'inbound' ||
+          page === 'subscription' || page === 'advanced') {
+          this.tuningRows(page)
+        } else if (page === 'about') {
+          HdyAbout({ isCurrent: (): boolean => this.section === 'about',
+            onReport: (): void => this.navigate('feedback') })
+        } else if (page === 'feedback') {
+          HdyFeedback({ onLogs: this.onLogs })
+        } else if (page === 'cards') {
+          HdyCardEditor({ initial: this.editingCard })
         } else if (this.quick) {
           this.quickRows()
         } else {
@@ -944,10 +1147,11 @@ export struct SettingsPage {
     .align(Alignment.Top)
   }
 
-  build() {
+  @Builder
+  screen(page: string) {
     Column() {
-      this.headerBar()
-      if (this.connected && ['routing', 'dns', 'tls', 'inbound', 'chain', 'apps', 'test'].includes(this.section)) {
+      this.headerBar(page)
+      if (this.connected && ['routing', 'dns', 'tls', 'inbound', 'chain', 'apps', 'test'].includes(page)) {
         Text('修改将应用到当前连接，可能短暂断流')
           .fontSize(14)
           .fontColor($r('app.color.ui_secondary'))
@@ -957,38 +1161,46 @@ export struct SettingsPage {
       if (this.errorText.length > 0) {
         Text(this.errorText).fontSize(14).fontColor($r('app.color.ui_error')).margin({ bottom: 8 })
       }
-      if (this.section === 'routing') {
+      if (page === 'filterNet') {
+        HdyFilterNet({ idle: this.idle, region: this.config.routeRegion ?? 'cn' }).layoutWeight(1)
+      } else if (page === 'routing') {
         this.routingRows()
-      } else if (this.section === 'auto') {
+      } else if (page === 'auto') {
         HdyAutoEditor({ config: this.config, selfBundle: this.selfBundle, connected: this.connected,
           hasProfile: this.profiles.length > 0,
           onNodes: this.onNodes, onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)
-      } else if (this.section === 'chain' || this.section === 'chainProfile' || this.section === 'chainNode') {
-        HdyChainEditor({ config: this.config, profiles: this.profiles, page: this.section,
+      } else if (page === 'chainProfile' || page === 'chainNode') {
+        HdyChainPicker({ profiles: this.profiles, page: page, selection: $chainSelection,
+          onOpen: (next: string): void => this.navigate(next) }).layoutWeight(1)
+      } else if (page === 'chain') {
+        HdyChainEditor({ config: this.config, profiles: this.profiles, selection: $chainSelection,
           initialDirection: this.quickDirection, initialMethod: this.quickMethod,
-          onOpen: (page: string): void => this.navigate(page), onProfiles: this.onProfiles, onNodes: this.onNodes,
+          onOpen: (next: string): void => this.navigate(next), onProfiles: this.onProfiles, onNodes: this.onNodes,
           onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)
-      } else if (this.section === 'rule') {
+      } else if (page === 'rule') {
         HdyRuleEditor({ initial: this.editing, sets: this.config.ruleSets ?? [],
+          vpnMode: this.config.serviceMode !== 'proxy', enablingSource: this.enablingSource,
+          appMode: this.config.appMode, apps: this.config.apps,
+          serverless: this.profiles[0]?.serverless ?? false,
           nodes: this.profiles[0]?.nodes ?? [], chained: this.config.chainStatus === 'extra_security',
           onCommit: (rule: RouteRule): void => this.commitRule(rule) })
           .layoutWeight(1)
-      } else if (this.section === 'group' && this.profiles.length > 0) {
+      } else if (page === 'group' && this.profiles.length > 0) {
         HdyRuleGroup({ config: this.config, profile: this.profiles[0], filter: this.groupFilter,
           onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)
-      } else if (this.section === 'exchange') {
+      } else if (page === 'exchange') {
         HdyRouteTransfer({ config: this.config, selfBundle: this.selfBundle, onSave: this.onSave, link: this.routeLink,
-          onDone: (): void => this.back() })
+          onDone: this.finishImport(page) })
           .layoutWeight(1)
-      } else if (this.section === 'apps') {
+      } else if (page === 'apps') {
         HdyAppsEditor({ config: this.config, selfBundle: this.selfBundle,
           onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)
       } else {
-        this.optionsBody()
+        this.optionsBody(page)
       }
     }
     .width('100%')
@@ -996,5 +1208,54 @@ export struct SettingsPage {
     .enabled(!this.pending)
     .constraintSize({ maxWidth: 720 })
     .padding({ left: this.quick ? 0 : 20, right: this.quick ? 0 : 20, bottom: this.quick ? 0 : 8 })
+  }
+
+  @Builder
+  destination(page: string) {
+    NavDestination() {
+      this.screen(page)
+    }
+    .hideTitleBar(true)
+    .padding({ bottom: this.insetBottom })
+    .backgroundColor(this.config.theme === 'black' ? Color.Black : $r('app.color.ui_background'))
+    .systemTransition(NavigationSystemTransitionType.SLIDE_RIGHT)
+    .onBackPressed((): boolean => {
+      if (!this.pending) {
+        this.back(page);
+      }
+      return true;
+    })
+    .onShown((): void => {
+      if (page === 'routing') {
+        this.checkSources();
+      }
+    })
+    .onHidden((): void => {
+      if (page === 'routing') {
+        this.stopSourceCheck();
+      }
+    })
+  }
+
+  build() {
+    Navigation(this.paths) {
+      Column() {
+        // The tab bar belongs to the root. Removing it outside Navigation
+        // would resize the outgoing Scroll and clamp its offset mid-slide.
+        Stack() {
+          this.screen('')
+        }.width('100%').layoutWeight(1)
+        if (this.rootFooter) {
+          this.rootFooter()
+        }
+      }.width('100%').height('100%')
+    }
+    .mode(NavigationMode.Stack)
+    .hideTitleBar(true)
+    .hideToolBar(true)
+    .navDestination(this.destination)
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.config.theme === 'black' ? Color.Black : $r('app.color.ui_background'))
   }
 }

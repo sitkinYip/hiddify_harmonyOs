@@ -1,4 +1,7 @@
 import { VpnProfile } from '../profiles/ProfileStore';
+import { noQuotaLimit, quotaStatus, quotaWarning, updatedAgo } from '../profiles/ProfileQuota';
+import { tapFeedback } from './TapFeedback';
+import { useEnglish } from '../settings/Experience';
 
 export function displaySize(bytes: number): string {
   const units: string[] = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -13,12 +16,14 @@ export function displaySize(bytes: number): string {
 
 @Component
 export struct HdyProfileCard {
+  @StorageProp('hdyLanguage') private language: string = 'system';
   @Prop profile: VpnProfile;
   @Prop busy: boolean;
   @Prop refreshing: boolean = false;
   @Prop outcome: number = 0;
   @Prop canOpen: boolean = false;
   @Prop main: boolean = false;
+  @Prop upgrades: number = 0;
   @Prop active: boolean = false;
   @State private pressed: boolean = false;
   onSelect: () => void = (): void => {};
@@ -29,26 +34,78 @@ export struct HdyProfileCard {
   onShare: () => void = (): void => {};
   onRemove: () => void = (): void => {};
 
+  private text(zh: string, en: string): string {
+    return useEnglish(this.language) ? en : zh;
+  }
+
+  private allowance(): string {
+    if (this.profile.serverless) {
+      return this.text('无服务器直连 · 使用本机出口', 'Direct · Uses this device’s IP');
+    }
+    const used = displaySize(this.profile.upload + this.profile.download);
+    if (noQuotaLimit(this.profile)) {
+      return used + this.text(' / 不限量', ' / Unlimited');
+    }
+    const count = this.profile.nodes.length;
+    return this.profile.total ? used + ' / ' + displaySize(this.profile.total) :
+      count + this.text(' 个节点', count === 1 ? ' node' : ' nodes');
+  }
+
   private expiry(): string {
-    const date = new Date(this.profile.expire * 1000);
-    return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} 到期`;
+    return quotaStatus(this.profile, Date.now(), useEnglish(this.language));
+  }
+
+  private upgradeMessage(): string {
+    return this.text(this.upgrades + ' 个节点的服务器需升级',
+      'Server update needed for ' + this.upgrades + (this.upgrades === 1 ? ' node' : ' nodes'));
+  }
+
+  private updateFailure(): string {
+    const detail = this.profile.lastFailure ?? '';
+    const status = detail.match(/\bHTTP [1-5]\d\d\b/);
+    return this.text(detail, (status ? status[0] : 'Update failed') + '. Previous profile kept.');
+  }
+
+  private profileDescription(): string {
+    const prefix = this.main ? this.text('切换配置文件，', 'Switch profile, ') :
+      (this.active ? this.text('已选，', 'Selected, ') : '');
+    const parts: string[] = [this.profile.name, this.allowance(), this.expiry()];
+    if (this.upgrades > 0) {
+      parts.push(this.upgradeMessage());
+    }
+    if (!this.main && this.profile.lastFailure) {
+      parts.push(this.updateFailure());
+    }
+    return prefix + parts.filter((s: string): boolean => !!s).join(this.text('，', ', '));
+  }
+
+  private refreshDescription(): string {
+    if (this.refreshing) {
+      return this.text('正在更新订阅', 'Updating subscription');
+    }
+    if (this.outcome !== 0) {
+      return this.outcome > 0 ? this.text('订阅已更新', 'Subscription updated') :
+        this.text('更新失败，点按重试', 'Update failed. Tap to retry.');
+    }
+    return this.text('更新订阅', 'Update subscription');
   }
 
   @Builder
   actions() {
     Menu() {
-      MenuItem({ content: this.profile.pinned ? '取消置顶' : '置顶' })
+      MenuItem({ content: this.profile.pinned ? this.text('取消置顶', 'Unpin') : this.text('置顶', 'Pin') })
         .id('hdy-profile-pin').onClick((): void => this.onPin())
       if (this.profile.remote) {
-        MenuItem({ content: '更新' }).id('hdy-profile-sync').onClick((): void => this.onRefresh())
+        MenuItem({ content: this.text('更新', 'Update') }).id('hdy-profile-sync').onClick((): void => this.onRefresh())
       }
-      MenuItem({ content: this.profile.protectedConfig ? '分享密文' : '分享' })
+      MenuItem({ content: this.profile.protectedConfig ? this.text('分享密文', 'Share encrypted profile') :
+        this.text('分享', 'Share') })
         .id('hdy-profile-share').onClick((): void => this.onShare())
-      MenuItem({ content: '编辑' }).id('hdy-profile-edit').onClick((): void => this.onEdit())
+      MenuItem({ content: this.text('编辑', 'Edit') }).id('hdy-profile-edit').onClick((): void => this.onEdit())
       if (!this.profile.protectedConfig) {
-        MenuItem({ content: '另存副本' }).id('hdy-profile-copy').onClick((): void => this.onCopy())
+        MenuItem({ content: this.text('另存副本', 'Save a copy') }).id('hdy-profile-copy').onClick((): void => this.onCopy())
       }
-      MenuItem({ content: '删除' }).id('hdy-profile-remove')
+      MenuItem({ content: this.text('删除', 'Delete') }).id('hdy-profile-remove')
         .contentFontColor($r('app.color.ui_error')).onClick((): void => this.onRemove())
     }
   }
@@ -72,37 +129,40 @@ export struct HdyProfileCard {
           if (this.profile.pinned && !this.main) {
             SymbolGlyph($r('sys.symbol.pin_fill')).fontSize('15vp').fontColor([$r('app.color.ui_accent')])
           }
+          if (!this.main && this.profile.remote && this.profile.updatedAt > 0) {
+            Text(updatedAgo(this.profile.updatedAt, Date.now(), useEnglish(this.language)))
+              .id('hdy-profile-updated').fontSize(12).maxLines(1).maxFontScale(1.3)
+              .fontColor($r('app.color.ui_secondary'))
+          }
           if (this.main) {
             SymbolGlyph($r('sys.symbol.chevron_down'))
               .fontSize('14vp')
               .fontColor([$r('app.color.ui_secondary')])
           }
         }
-        if (this.profile.total > 0) {
+        if (this.upgrades > 0) {
+          Text(this.upgradeMessage()).fontColor($r('app.color.ui_error')).fontSize(12)
+        }
+        if (this.profile.total > 0 && !noQuotaLimit(this.profile)) {
           Progress({
             value: Math.min(this.profile.total, this.profile.upload + this.profile.download),
             total: this.profile.total,
             type: ProgressType.Linear
           })
-            .width('100%')
-            .color($r('app.color.ui_accent'))
+          .width('100%')
+          .color(quotaWarning(this.profile, Date.now()) ? $r('app.color.ui_error') : $r('app.color.ui_accent'))
             .backgroundColor($r('app.color.ui_divider'))
-          Text(displaySize(this.profile.upload + this.profile.download) + ' / ' + displaySize(this.profile.total))
-            .fontSize(12)
-            .fontColor($r('app.color.ui_secondary'))
         }
+        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+          Text(this.allowance()).fontSize(12).fontColor($r('app.color.ui_secondary')).padding({ right: 6 })
+          if (this.expiry()) {
+            Text(this.expiry()).id('hdy-profile-status').fontSize(12)
+              .fontColor(quotaWarning(this.profile, Date.now()) ? $r('app.color.ui_error') : $r('app.color.ui_secondary'))
+          }
+        }.width('100%')
         if (!this.main && this.profile.lastFailure) {
-          Text(this.profile.lastFailure)
+          Text(this.updateFailure())
             .fontSize(12).fontColor($r('app.color.ui_error')).maxLines(2)
-        }
-        if (this.profile.expire > 0) {
-          Text(this.expiry())
-            .fontSize(12)
-            .fontColor($r('app.color.ui_secondary'))
-        } else if (this.profile.total <= 0) {
-          Text(`${this.profile.nodes.length} 个节点`)
-            .fontSize(12)
-            .fontColor($r('app.color.ui_secondary'))
         }
       }
       .alignItems(HorizontalAlign.Start)
@@ -111,16 +171,13 @@ export struct HdyProfileCard {
       .id(this.main ? 'hdy-profile-current' : 'hdy-profile-option')
       .borderRadius(15)
       .backgroundColor(this.pressed ? $r('app.color.ui_container') : Color.Transparent)
-      .animation({ duration: this.pressed ? 70 : 170, curve: Curve.EaseOut })
       .accessibilityGroup(true)
-      .accessibilityText((this.main ? '切换配置文件，' : (this.active ? '已选，' : '')) + this.profile.name)
+      .accessibilityText(this.profileDescription())
       .enabled(!this.busy || this.canOpen)
-      .onTouch((event: TouchEvent): void => {
-        if (event.type !== TouchType.Move) {
-          this.pressed = event.type === TouchType.Down;
-        }
+      .onClick((): void => {
+        tapFeedback(this.getUIContext(), (active: boolean): void => { this.pressed = active; });
+        this.onSelect();
       })
-      .onClick((): void => this.onSelect())
       if (this.profile.remote) {
         Button({ type: ButtonType.Circle }) {
           if (this.refreshing) {
@@ -145,7 +202,7 @@ export struct HdyProfileCard {
         .width(44)
         .height(44)
         .backgroundColor(this.refreshing ? $r('app.color.ui_selected') : Color.Transparent)
-        .accessibilityText(this.refreshing ? '正在更新订阅' : '更新订阅')
+        .accessibilityText(this.refreshDescription())
         .enabled(!this.busy)
         .onClick((): void => this.onRefresh())
       }
@@ -159,7 +216,7 @@ export struct HdyProfileCard {
         .height(44)
         .backgroundColor(Color.Transparent)
         .id('hdy-profile-more')
-        .accessibilityText('配置文件选项')
+        .accessibilityText(this.text('配置文件选项', 'Profile options'))
         .enabled(!this.busy)
         .bindMenu(this.actions())
       }

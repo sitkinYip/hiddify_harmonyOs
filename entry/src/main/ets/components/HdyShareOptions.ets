@@ -10,7 +10,7 @@ const TITLES: string[] = ['原文', '字母', '短码', '紧凑', '句子', '相
 export struct HdyShareOptions {
   @Prop @Watch('sourceChanged') content: string;
   @Prop sealedOnly: boolean = false;
-  onResult: (value: string) => void = (_value: string): void => {};
+  onResult: (value: string, shorter?: string) => void = (_value: string): void => {};
   @State private lock: string = 'none';
   @State private receiver: string = 'device';
   @State private receiverKey: string = '';
@@ -106,7 +106,22 @@ export struct HdyShareOptions {
       this.lengths = result.lengths ?? {};
       const length = this.lengths[this.method] ?? text.length;
       this.count = length + ' 字符' + (text.length <= 16384 ? ' · ' + smsParts(text) + ' 条短信' : '');
-      this.onResult(text);
+      // The alternate QR is produced with exactly the same recipient, locks
+      // and opening restriction. Never substitute the original clear text.
+      let shorter = '';
+      if (this.method !== 'compressed' && text.length > 650 && (this.lengths['compressed'] ?? 2049) <= 2048) {
+        spec.method = 'compressed';
+        spec.carrier = '';
+        try {
+          const compressed = await protectCommand('profileEncode', this.content, spec);
+          shorter = compressed.text ?? '';
+        } catch {
+          // The selected representation can still be copied or sent as a file.
+        }
+      }
+      if (ticket === this.generation) {
+        this.onResult(text, shorter);
+      }
     } catch (reason) {
       if (ticket === this.generation) {
         this.errorText = (reason as Error).message;

@@ -121,6 +121,7 @@ const page = Object.assign(new Page(), { visible: true, active: true, coreStatus
   toggleVpn: () => { toggles++; }, shouldHold: () => false, toast() {} });
 const shortcut = { launchReasonMessage: 'shortcut' };
 const params = profile.shortcuts.map(item => item.wants[0].parameters);
+assert.deepEqual(params.map(item => item.hdyAction), ['connect', 'disconnect', 'toggle']);
 assert.doesNotMatch(read('module.json5'), /ShortcutAbility/);
 assert.ok(profile.shortcuts.every(item => item.wants.length === 1 && item.wants[0].abilityName === 'EntryAbility'));
 for (const item of profile.shortcuts) {
@@ -196,10 +197,13 @@ act(params[2]);
 assert.equal(toggles, 2);
 page.shouldHold = () => false;
 page.visible = false;
+page.tab = 1;
 act(params[2]);
+assert.equal(page.tab, 1);
 assert.equal(toggles, 2);
 page.visible = true;
 page.handleSystemAction();
+assert.equal(page.tab, 0);
 assert.equal(toggles, 3);
 page.vpnStatus = 2;
 receiveSystemAction({}, {parameters:params[2]}, shortcut);

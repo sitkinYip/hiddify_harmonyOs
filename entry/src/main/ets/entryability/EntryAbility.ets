@@ -72,14 +72,8 @@ export default class EntryAbility extends UIAbility {
   };
 
   private acceptWant(want: Want, launch: AbilityConstant.LaunchParam): void {
-    desktopSession.cancelReturn();
     if (!receiveSystemAction(this.context, want, launch)) {
       receiveProfileWant(want);
-    } else if (typeof want.parameters?.['hdyAction'] === 'string') {
-      desktopSession.shortcut(want.parameters['hdyAction'] as string);
-    } else if (typeof want.parameters?.['hdyNoticeStop'] === 'string' &&
-      desktopSession.controller.noticeMatches(want.parameters['hdyNoticeStop'] as string)) {
-      desktopSession.shortcut('disconnect');
     }
   }
 

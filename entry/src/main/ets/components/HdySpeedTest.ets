@@ -1,5 +1,6 @@
 import { uiMaterial } from '@kit.ArkUI';
 import { SpeedPlan, SpeedSelection, planSpeed, speedText } from '../profiles/SpeedPlan';
+import { useEnglish } from '../settings/Experience';
 import { nodeMaterial } from './Material';
 
 @Component
@@ -10,9 +11,11 @@ export struct HdySpeedTest {
   @Prop delays: number[] = [];
   @Prop startDirection: string = '';
   @Prop busy: boolean = false;
+  @Prop allowClear: boolean = true;
   onClose: () => void = (): void => {};
   onRun: (plan: SpeedPlan) => void = (_plan: SpeedPlan): void => {};
   onClear: () => void = (): void => {};
+  @StorageProp('hdyLanguage') private language: string = 'system';
   @StorageLink('hdySpeedDirection') private savedDirection: string = 'upload';
   @StorageLink('hdySpeedSize') private savedSize: number = 1;
   @StorageLink('hdySpeedLimit') private savedLimit: number = 20;
@@ -60,6 +63,38 @@ export struct HdySpeedTest {
     return ['5', '10', '20', '50'].filter((x: string): boolean => Number(x) < this.candidates.length).concat('0');
   }
 
+  private text(zh: string, en: string): string {
+    return useEnglish(this.language) ? en : zh;
+  }
+
+  private directions(): string[] {
+    return useEnglish(this.language) ? ['↓ Download', '↑ Upload', '⇅ Both'] : ['↓ 下载', '↑ 上传', '⇅ 双向'];
+  }
+
+  private limitLabels(): string[] {
+    const all = this.text('全部', 'All');
+    const top = this.text('前 ', 'Top ');
+    return this.limits().map((key: string): string => key === '0' ? all : top + key);
+  }
+
+  private estimate(): string {
+    if (this.selection.count > 0) {
+      return this.text('约 ', 'About ') + speedText(this.selection.total);
+    }
+    if (!this.candidates.length) {
+      return this.text('没有可测节点', 'No proxies to test');
+    }
+    return this.text('请先测延迟或选择全部', 'Check latency first or select All');
+  }
+
+  private details(): string {
+    const count = this.selection.count;
+    if (useEnglish(this.language)) {
+      return (count === 1 ? '1 proxy' : count + ' proxies') + ' · Cloudflare · Excludes protocol overhead';
+    }
+    return '共 ' + count + ' 个节点 · Cloudflare · 另有协议开销';
+  }
+
   @Builder
   label(value: string) {
     Text(value).fontSize(14).fontColor($r('app.color.ui_secondary')).width('100%').padding({ left: 6, top: 4 })
@@ -98,22 +133,21 @@ export struct HdySpeedTest {
     Column({ space: 14 }) {
       Scroll() {
         Column({ space: 12 }) {
-          Text('带宽测速').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.ui_text'))
-          this.segments('', ['download', 'upload', 'both'], ['↓ 下载', '↑ 上传', '⇅ 双向'])
-          this.label('每个节点 · 每个方向')
+          Text(this.text('带宽测速', 'Speed test')).fontSize(21).fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.ui_text'))
+          this.segments('', ['download', 'upload', 'both'], this.directions())
+          this.label(this.text('每个节点 · 每个方向', 'Data per proxy in each direction'))
           this.segments('size-', ['1', '5', '10', '50'], ['1 MB', '5 MB', '10 MB', '50 MB'])
           if (this.index === -1 && this.candidates.length > 1) {
-            this.label('按延迟从低到高')
-            this.segments('limit-', this.limits(), this.limits().map((key: string): string =>
-              key === '0' ? '全部' : '前 ' + key))
+            this.label(this.text('按延迟从低到高', 'Lowest latency first'))
+            this.segments('limit-', this.limits(), this.limitLabels())
           }
           Column({ space: 7 }) {
-            Text(this.selection.count > 0 ? '约 ' + speedText(this.selection.total) :
-              (this.candidates.length ? '请先测延迟或选择全部' : '没有可测节点'))
+            Text(this.estimate()).textAlign(TextAlign.Center)
               .fontSize(20).fontWeight(FontWeight.Medium).id('hdy-speed-estimate')
               .fontColor(this.selection.total >= 500 ? $r('app.color.ui_error') : $r('app.color.ui_accent'))
             if (this.selection.count > 0) {
-              Text('共 ' + this.selection.count + ' 个节点 · Cloudflare · 另有协议开销').fontSize(13)
+              Text(this.details()).fontSize(13)
                 .fontColor($r('app.color.ui_secondary')).textAlign(TextAlign.Center)
             }
           }.padding(18).width('100%').borderRadius(18).backgroundColor($r('app.color.ui_surface'))
@@ -121,14 +155,19 @@ export struct HdySpeedTest {
         }.width('100%').padding({ top: 6, bottom: 10 })
       }.scrollBar(BarState.Off).layoutWeight(1).align(Alignment.Top)
       Row({ space: 8 }) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.trash')).fontColor([$r('app.color.ui_error')]).fontSize('20vp')
-        }.id('hdy-speed-clear').width(48).height(48).backgroundColor($r('app.color.ui_surface'))
-        .accessibilityText('清除带宽测速结果').enabled(!this.busy).onClick((): void => this.onClear())
-        Button('取消').id('hdy-speed-cancel').height(48).layoutWeight(1)
+        if (this.allowClear) {
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.trash')).fontColor([$r('app.color.ui_error')]).fontSize('20vp')
+          }.id('hdy-speed-clear').width(48).height(48).backgroundColor($r('app.color.ui_surface'))
+          .accessibilityText(this.text('清除带宽测速结果', 'Clear speed test results'))
+          .enabled(!this.busy).onClick((): void => this.onClear())
+        }
+        Button(this.text('取消', 'Cancel')).id('hdy-speed-cancel').height(48).layoutWeight(1)
+          .padding({ left: 8, right: 8 }).fontSize(16)
           .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
           .onClick((): void => this.onClose())
-        Button('开始测速').id('hdy-speed-start').height(48).layoutWeight(1.4)
+        Button(this.text('开始测速', 'Start test')).id('hdy-speed-start').height(48).layoutWeight(1.4)
+          .padding({ left: 8, right: 8 }).fontSize(16)
           .enabled(!this.busy && this.selection.count > 0)
           .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
           .onClick((): void => this.start())

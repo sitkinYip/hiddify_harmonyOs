@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { fileIo, picker } from '@kit.CoreFileKit';
+import { fileIo, fileUri, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { generateBarcode, scanCore } from '@kit.ScanKit';
 import { systemShare } from '@kit.ShareKit';
@@ -61,8 +61,32 @@ export async function shareProfileText(context: common.UIAbilityContext, text: s
   }
 }
 
-// No plaintext draft or share cache is left in the application's sandbox.
-export async function exportProfileFile(context: common.UIAbilityContext, text: string): Promise<boolean> {
+export function profileShareLink(source: string, name: string): string {
+  if (!name.trim() || !/^https?:\/\//i.test(source)) {
+    return source;
+  }
+  try {
+    return source.split('#')[0] + '#' + encodeURIComponent(name.trim());
+  } catch {
+    return source;
+  }
+}
+
+export function compactQrText(text: string): string {
+  if (text.length > 256 * 1024 || !/^\s*[\[{]/.test(text)) {
+    return text;
+  }
+  // Preserve the exact spelling of numbers, duplicate keys, escapes and
+  // quoted whitespace. Never rewrite a YAML/INI document that looks like JSON.
+  try {
+    JSON.parse(text);
+    return text.replace(/"(?:[^"\\]|\\.)*"|\s+/g, (value: string): string => value.startsWith('"') ? value : '');
+  } catch {
+    return text;
+  }
+}
+
+export function profileFilename(text: string): string {
   let suffix = '.txt';
   if (/^\s*[\[{]/.test(text)) {
     try {
@@ -74,17 +98,18 @@ export async function exportProfileFile(context: common.UIAbilityContext, text: 
   } else if (/^proxies\s*:/m.test(text)) {
     suffix = '.yaml';
   }
-  return saveTextFile(context, text, 'Hiddify' + suffix);
+  return 'Hiddify' + suffix;
 }
 
-export async function saveTextFile(context: common.UIAbilityContext, text: string, filename: string): Promise<boolean> {
+export async function exportProfileFile(context: common.UIAbilityContext, text: string): Promise<boolean> {
+  return saveTextFile(context, text, profileFilename(text));
+}
+
+async function writeTextFile(path: string, text: string, create: boolean): Promise<void> {
   try {
-    const uris = await new picker.DocumentViewPicker(context).save({ newFileNames: [filename] });
-    if (!uris.length) {
-      return false;
-    }
     const data = encoded(text);
-    const file = await fileIo.open(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+    const file = await fileIo.open(path, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC |
+      (create ? fileIo.OpenMode.CREATE : 0));
     try {
       let written = 0;
       while (written < data.byteLength) {
@@ -97,6 +122,71 @@ export async function saveTextFile(context: common.UIAbilityContext, text: strin
     } finally {
       await fileIo.close(file);
     }
+  } catch {
+    throw new Error('文件未保存，请检查存储空间');
+  }
+}
+
+// ShareKit grants the recipient read access after the panel closes. Allow
+// time to open the file, then remove only our private handoff directory.
+const TTL = 5 * 60 * 1000;
+
+async function removeHandoff(path: string): Promise<void> {
+  try {
+    await fileIo.rmdir(path);
+  } catch {
+    // Already removed or evicted by the system.
+  }
+}
+
+export async function clearExpiredShares(context: common.UIAbilityContext): Promise<void> {
+  try {
+    const root = context.cacheDir + '/hdy-outgoing';
+    const entries = await fileIo.listFile(root);
+    for (const name of entries) {
+      if (!/^\d{13}-[a-f0-9-]{36}$/i.test(name)) {
+        continue;
+      }
+      const remaining = Number(name.slice(0, 13)) + TTL - Date.now();
+      if (remaining <= 0 || remaining > TTL) {
+        await removeHandoff(root + '/' + name);
+      } else {
+        setTimeout((): void => { removeHandoff(root + '/' + name); }, remaining);
+      }
+    }
+  } catch {
+    // No previous file transfers.
+  }
+}
+
+export async function shareTextFile(context: common.UIAbilityContext, text: string, filename: string): Promise<void> {
+  if (!/^[a-z0-9_-][a-z0-9_ -]{0,99}\.(?:txt|html|json|yaml)$/i.test(filename)) {
+    throw new Error('文件名无效');
+  }
+  const directory = context.cacheDir + '/hdy-outgoing/' + Date.now() + '-' + util.generateRandomUUID();
+  const path = directory + '/' + filename;
+  try {
+    await fileIo.mkdir(directory, true);
+    await writeTextFile(path, text, true);
+    const data = new systemShare.SharedData({
+      utd: uniformTypeDescriptor.UniformDataType.FILE, uri: fileUri.getUriFromPath(path), title: filename
+    });
+    const panel = new systemShare.ShareController(data);
+    await panel.show(context, { selectionMode: systemShare.SelectionMode.SINGLE });
+    setTimeout((): void => { removeHandoff(directory); }, TTL);
+  } catch {
+    await removeHandoff(directory);
+    throw new Error('无法分享文件，请尝试保存文件');
+  }
+}
+
+export async function saveTextFile(context: common.UIAbilityContext, text: string, filename: string): Promise<boolean> {
+  try {
+    const uris = await new picker.DocumentViewPicker(context).save({ newFileNames: [filename] });
+    if (!uris.length) {
+      return false;
+    }
+    await writeTextFile(uris[0], text, false);
     return true;
   } catch {
     throw new Error('文件未保存，请检查存储空间');

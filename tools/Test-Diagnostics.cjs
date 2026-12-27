@@ -53,12 +53,24 @@ function fixture() {
     page: async options => (await f.exec({ op: 'connections', owners: true, ...options })).connections
   };
   const hooks = {
-    '@kit.AbilityKit': { bundleManager: { async getBundleNameByUid(uid) { names.push(uid); return f.name(uid); } } },
+    '@kit.AbilityKit': { bundleManager: {
+      async getBundleNameByUid(uid) { names.push(uid); return f.name(uid); },
+      getBundleNameByUidSync(uid) {
+        if (uid === 503) throw Error(sentry);
+        return sentry;
+      }
+    } },
     '@kit.ArkTS': { process: { uid: 501 }, util: { generateRandomUUID: id } },
     '@kit.ArkData': {},
     '@kit.CoreFileKit': {},
     '@kit.NetworkKit': { connection: {
       ProtocolType: { PROTO_TYPE_TCP: 6, PROTO_TYPE_UDP: 17 },
+      getConnectOwnerUidSync(protocol, local, remote) {
+        calls.push([protocol,local,remote]);
+        if (protocol === 17 && local.family === 2) throw Error(sentry);
+        if (protocol === 17) return -1;
+        return local.family === 2 ? 503 : 501;
+      },
       async getConnectOwnerUid(protocol, local, remote) {
         calls.push([protocol, local, remote]);
         return f.uid(protocol, local, remote);
@@ -204,6 +216,30 @@ async function concurrent() {
   console.log('PASS per-page concurrency cap, owner lookup disabled while awaiting a result, no late cache writes');
 }
 
+async function ownerProbe() {
+  const f = fixture();
+  const v6 = { source:'[fdfe:dcba:9876::1]:2345', destination:'[2001:db8::1]:80' };
+  const rows = [...Array.from({ length: 10 }, () => flow()), flow({ network:'udp' }),
+    flow(v6), flow({ ...v6, network:'udp' }), flow({ inboundType:'mixed', network:'udp' }),
+    flow({ source:'127.0.0.1:8787', network:'udp' }),flow({ ...v6, original:'malformed' })];
+  f.respond = () => snapshot(rows);
+  for (const extra of [{source:'127.0.0.1:1'},{uid:1},{network:'tcp'},{query:'needle'},{items:rows}]) {
+    assert.equal((await f.exec({op:'ownerProbe',...extra})).code,20);
+  }
+  assert.equal(f.calls.length,0);
+  assert.equal(f.requests.length,0);
+  assert.deepEqual(await f.exec({op:'ownerProbe'}),{code:0,samples:[
+    {checked:3,named:3,uidOnly:0,denied:0},
+    {checked:1,named:0,uidOnly:0,denied:0},
+    {checked:1,named:0,uidOnly:1,denied:0},
+    {checked:1,named:0,uidOnly:0,denied:1}
+  ]});
+  assert.equal(f.calls.length,6);
+  assert.equal((await f.exec({op:'ownerProbe'})).code,23);
+  assert.deepEqual(f.requests,[{op:'connections',offset:0,limit:60}]);
+  console.log('PASS owner check limits TUN flow sampling, excludes supplied tuples and returns aggregate counts only');
+}
+
 async function boundaries() {
   const f = fixture();
   for (const q of ['','{','null','x'.repeat(2049),{op:'reload'},{op:'status'},{op:'closeConnection',id:'ALL'},
@@ -231,6 +267,14 @@ async function boundaries() {
     assert.equal((await f.exec({op:'connections'})).code,20);
   }
   f.respond = () => info();
+  const secondary = {op:'metadata', index:4, secondary:true, revision:'45', hidden:false};
+  for (const [count,revision] of [[5,'44'],[4,'45'],[0,'45']]) {
+    const invalid = await f.server.execute(JSON.stringify(secondary), 1, true, count, revision);
+    assert.equal(JSON.parse(invalid).code,20);
+  }
+  const reply = await f.server.execute(JSON.stringify(secondary), 1, true, 5, '45');
+  assert.equal(JSON.parse(reply).meta.server.ip, '');
+  assert.deepEqual(f.requests.at(-1), {op:'metadata', index:4, secondary:true, hidden:true, sites:[]});
   for (const op of ['metadata','services','locate','hopTest','inspectStatus']) {
     const data = await f.exec({op,index:1,sites:['chatgpt'],...attack},true);
     assert.deepEqual(f.requests.at(-1), {op,index:1,sites:['chatgpt'],hidden:true});
@@ -306,6 +350,7 @@ async function fragments() {
   await addresses();
   await identities();
   await concurrent();
+  await ownerProbe();
   await boundaries();
   await fragments();
 })().catch(err => { console.error(err); process.exitCode = 1; });

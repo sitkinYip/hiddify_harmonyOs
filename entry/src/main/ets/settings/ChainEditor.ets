@@ -6,11 +6,27 @@ import { copyProviderHops, ProviderHops, providerValues } from './ProviderOption
 import { HdyNodeIcon } from '../components/HdyNodeIcon';
 import { nodeLabel } from '../components/NodeRegion';
 
+export interface ChainSelection {
+  profileId: string;
+  endpoint: string;
+  group: boolean;
+}
+
+function chainNodes(profiles: VpnProfile[], profileId: string): string[] {
+  const current = profiles[0];
+  const nodes = profiles.find((item: VpnProfile): boolean => item.id === profileId)?.nodes ?? [];
+  if (!current || (profileId === current.id && nodes.length < 2)) {
+    return [];
+  }
+  return nodes.filter((tag: string): boolean =>
+    tag !== AUTO_NODE && (profileId !== current.id || tag !== current.selected));
+}
+
 @Component
 export struct HdyChainEditor {
   @Prop config: AppSettings;
   @Prop profiles: VpnProfile[];
-  @Prop page: string;
+  @Link selection: ChainSelection;
   @Prop initialDirection: string = '';
   @Prop initialMethod: string = '';
   onOpen: (page: string) => void = (_page: string): void => {};
@@ -22,12 +38,7 @@ export struct HdyChainEditor {
   @State private consent: string = '';
   @State private region: string = '';
   @State private hops: ProviderHops = copyProviderHops();
-  @State private profileId: string = '';
-  @State private endpoint: string = '';
-  @State private group: boolean = false;
   @State private errorText: string = '';
-  @State private query: string = '';
-  @State private pageLimit: number = 64;
 
   aboutToAppear(): void {
     this.mode = this.config.chainStatus ?? 'off';
@@ -44,9 +55,10 @@ export struct HdyChainEditor {
         this.remember('endpoint', 'profile');
       }
     }
-    this.profileId = this.config.chainProfileId || this.profiles[0]?.id || '';
-    this.endpoint = this.config.chainNode ?? '';
-    this.group = this.config.chainGroup === true;
+    this.selection = {
+      profileId: this.config.chainProfileId || this.profiles[0]?.id || '',
+      endpoint: this.config.chainNode ?? '', group: this.config.chainGroup === true
+    };
     if (['unblocker', 'extra_security'].includes(this.initialDirection)) {
       this.chooseMode(this.initialDirection);
       if (this.initialMethod === 'warp') {
@@ -58,7 +70,7 @@ export struct HdyChainEditor {
   }
 
   private extra(): VpnProfile | undefined {
-    return this.profiles.find((item: VpnProfile): boolean => item.id === this.profileId);
+    return this.profiles.find((item: VpnProfile): boolean => item.id === this.selection.profileId);
   }
 
   private mainLabel(): string {
@@ -117,16 +129,11 @@ export struct HdyChainEditor {
     }
   }
 
-  private needsManualNode(): boolean {
-    return this.method !== 'profile' && this.mode === 'extra_security' &&
-      this.profiles[0]?.selected === AUTO_NODE;
-  }
-
   private canCommit(): boolean {
     if (this.mode === 'off') {
       return true;
     }
-    return this.profiles.length > 0 && !this.needsManualNode() &&
+    return this.profiles.length > 0 &&
       (this.method === 'profile' || (!!this.consent && this.consent === chainProvider(this.method)));
   }
 
@@ -134,42 +141,15 @@ export struct HdyChainEditor {
     if (this.method !== 'profile') {
       return this.method === 'psiphon' ? 'Psiphon' : 'Cloudflare WARP';
     }
-    if (this.group && this.endpoint === AUTO_NODE && this.extra()?.nodes.length) {
+    if (this.selection.group && this.selection.endpoint === AUTO_NODE && this.extra()?.nodes.length) {
       return '自动选择 · 最低延迟';
     }
-    return this.validNodes().includes(this.endpoint) ? nodeLabel(this.endpoint) : '未选择节点';
-  }
-
-  private validNodes(): string[] {
-    const current = this.profiles[0];
-    const nodes = this.extra()?.nodes ?? [];
-    if (!current || (this.profileId === current.id && nodes.length < 2)) {
-      return [];
-    }
-    return nodes.filter((tag: string): boolean =>
-      tag !== AUTO_NODE && (this.profileId !== current.id || tag !== current.selected));
-  }
-
-  private visibleNodes(): string[] {
-    const needle = this.query.trim().toLowerCase();
-    return this.validNodes().filter((node: string): boolean => node.toLowerCase().includes(needle))
-      .slice(0, this.pageLimit);
+    return chainNodes(this.profiles, this.selection.profileId).includes(this.selection.endpoint) ? nodeLabel(this.selection.endpoint) : '未选择节点';
   }
 
   private openPage(page: string): void {
     this.errorText = '';
-    this.query = '';
-    this.pageLimit = 64;
     this.onOpen(page);
-  }
-
-  private selectProfile(id: string): void {
-    if (this.profileId !== id) {
-      this.profileId = id;
-      this.group = id !== this.profiles[0]?.id;
-      this.endpoint = this.group ? AUTO_NODE : '';
-    }
-    this.openPage(this.endpoint ? 'chain' : 'chainNode');
   }
 
   private commit(): void {
@@ -188,9 +168,9 @@ export struct HdyChainEditor {
       next.providerHops = copyProviderHops(this.hops);
     }
     const useProfile = this.mode !== 'off' && next.chainMode === 'profile';
-    next.chainGroup = useProfile && this.group ? true : undefined;
-    next.chainProfileId = useProfile ? this.profileId : '';
-    next.chainNode = useProfile ? this.endpoint : '';
+    next.chainGroup = useProfile && this.selection.group ? true : undefined;
+    next.chainProfileId = useProfile ? this.selection.profileId : '';
+    next.chainNode = useProfile ? this.selection.endpoint : '';
     this.errorText = validateChainSelection(next, this.profiles[0]?.id ?? '', this.profiles[0]?.selected ?? '',
       useProfile ? (this.extra()?.nodes ?? []) : []);
     if (!this.errorText) {
@@ -208,8 +188,8 @@ export struct HdyChainEditor {
           Row({ space: 6 }) {
             if (role === 'main' && this.profiles.length) {
               HdyNodeIcon({ label: this.profiles[0].selected, automatic: this.profiles[0].selected === AUTO_NODE, diameter: 20 })
-            } else if (role === 'hop' && this.method === 'profile' && this.endpoint) {
-              HdyNodeIcon({ label: this.endpoint, automatic: this.endpoint === AUTO_NODE, diameter: 20 })
+            } else if (role === 'hop' && this.method === 'profile' && this.selection.endpoint) {
+              HdyNodeIcon({ label: this.selection.endpoint, automatic: this.selection.endpoint === AUTO_NODE, diameter: 20 })
             }
             Text(role === 'main' ? this.mainLabel() : this.hopLabel())
               .id('hdy-chain-' + role + '-label')
@@ -284,12 +264,12 @@ export struct HdyChainEditor {
             HdySetting({ label: '代理配置文件', icon: $r('sys.symbol.doc_text'),
               summary: this.extra()?.name ?? '请选择', onOpen: (): void => this.openPage('chainProfile') })
               .id('hdy-chain-profile')
-            HdySetting({ label: this.group ? '节点组' : '固定节点', icon: $r('sys.symbol.paperplane'),
-              summary: this.group ? this.hopLabel() : '',
+            HdySetting({ label: this.selection.group ? '节点组' : '固定节点', icon: $r('sys.symbol.paperplane'),
+              summary: this.selection.group ? this.hopLabel() : '',
               onOpen: (): void => this.openPage('chainNode') })
               .id('hdy-chain-node')
               .enabled(this.extra() !== undefined)
-            if (this.extra() && this.validNodes().length === 0) {
+            if (this.extra() && chainNodes(this.profiles, this.selection.profileId).length === 0) {
               Text('此配置没有其他可用节点，请选择另一个配置文件。')
                 .fontSize(14).fontColor($r('app.color.ui_secondary'))
             }
@@ -309,16 +289,16 @@ export struct HdyChainEditor {
               },
               onConsent: (provider: string): void => { this.consent = provider; }
             })
-            if (this.needsManualNode() && this.onNodes) {
-              HdySetting({ label: '手动选择主节点', icon: $r('sys.symbol.paperplane'),
+            if (this.mode === 'extra_security' && this.onNodes) {
+              HdySetting({ label: '选择主节点', icon: $r('sys.symbol.paperplane'),
                 onOpen: (): void => { this.onNodes?.(); } })
                 .id('hdy-chain-main-node')
             }
             Text(this.mode === 'extra_security' ?
-              '当前模式不支持离线测速。落地代理需要手动选择主节点，更换前请先断开连接。' :
-              '当前模式不支持离线测速。')
+              '测速和选优只测主节点。连接后，实际流量仍经过落地代理。' :
+              '未连接时测速也会启动前置服务。')
               .fontSize(14)
-              .fontColor(this.needsManualNode() ? $r('app.color.ui_error') : $r('app.color.ui_secondary'))
+              .fontColor($r('app.color.ui_secondary'))
           }
           HdySetting({
             label: '保持 Psiphon 服务器', icon: $r('sys.symbol.network_acceleration'), switchRow: true,
@@ -354,6 +334,41 @@ export struct HdyChainEditor {
     .align(Alignment.Top)
   }
 
+  build() {
+    this.overview()
+  }
+}
+
+// Only the selection is shared. The editor keeps its form, scroll offset and
+// provider consent while each picker gets a fresh search field and list.
+@Component
+export struct HdyChainPicker {
+  @Prop profiles: VpnProfile[];
+  @Prop page: string;
+  @Link selection: ChainSelection;
+  onOpen: (page: string) => void = (_page: string): void => {};
+  @State private query: string = '';
+  @State private pageLimit: number = 64;
+
+  private validNodes(): string[] {
+    return chainNodes(this.profiles, this.selection.profileId);
+  }
+
+  private visibleNodes(): string[] {
+    const needle = this.query.trim().toLowerCase();
+    return this.validNodes().filter((node: string): boolean => node.toLowerCase().includes(needle))
+      .slice(0, this.pageLimit);
+  }
+
+  private selectProfile(id: string): void {
+    if (this.selection.profileId !== id) {
+      this.selection.profileId = id;
+      this.selection.group = id !== this.profiles[0]?.id;
+      this.selection.endpoint = this.selection.group ? AUTO_NODE : '';
+    }
+    this.onOpen(this.selection.endpoint ? 'chain' : 'chainNode');
+  }
+
   @Builder
   itemLabel(label: string, active: boolean) {
     Row({ space: 12 }) {
@@ -381,7 +396,7 @@ export struct HdyChainEditor {
         List({ space: 4 }) {
           ForEach(this.profiles, (item: VpnProfile, index: number) => {
             ListItem() {
-              this.itemLabel(item.name, item.id === this.profileId)
+              this.itemLabel(item.name, item.id === this.selection.profileId)
             }
             .id('hdy-chain-profile-' + index)
             .onClick((): void => this.selectProfile(item.id))
@@ -402,25 +417,26 @@ export struct HdyChainEditor {
             .fontSize(15).fontColor($r('app.color.ui_secondary')).margin({ top: 16 })
         }
         List({ space: 4 }) {
-          if (!this.query && this.extra() && this.profileId !== this.profiles[0]?.id) {
+          if (!this.query && this.selection.profileId !== this.profiles[0]?.id &&
+            this.profiles.some((item: VpnProfile): boolean => item.id === this.selection.profileId)) {
             ListItem() {
-              this.itemLabel(AUTO_NODE, this.endpoint === AUTO_NODE)
+              this.itemLabel(AUTO_NODE, this.selection.endpoint === AUTO_NODE)
             }
             .id('hdy-chain-auto')
             .onClick((): void => {
-              this.group = true;
-              this.endpoint = AUTO_NODE;
-              this.openPage('chain');
+              this.selection.group = true;
+              this.selection.endpoint = AUTO_NODE;
+              this.onOpen('chain');
             })
           }
           ForEach(this.visibleNodes(), (name: string, index: number) => {
             ListItem() {
-              this.itemLabel(name, name === this.endpoint)
+              this.itemLabel(name, name === this.selection.endpoint)
             }
             .id('hdy-chain-candidate-' + index)
             .onClick((): void => {
-              this.endpoint = name;
-              this.openPage('chain');
+              this.selection.endpoint = name;
+              this.onOpen('chain');
             })
           }, (name: string): string => name)
         }
@@ -432,8 +448,6 @@ export struct HdyChainEditor {
             this.pageLimit += 64;
           }
         })
-      } else {
-        this.overview()
       }
     }
     .width('100%')

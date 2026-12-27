@@ -64,24 +64,34 @@ const (
 )
 
 type session struct {
-	journal      *logWriter
-	directCheck  checkJob
-	inspection   inspectionState
-	cancel       context.CancelFunc
-	releaseRules context.CancelFunc
-	engine       *box.Box
-	running      *daemon.StartedService
-	stats        *traffic
-	proxies      *proxySet
-	nodes        *controller
+	resetBudget   func()
+	journal       *logWriter
+	directCheck   checkJob
+	inspection    inspectionState
+	hopInspection inspectionState
+	cancel        context.CancelFunc
+	releaseRules  context.CancelFunc
+	releaseTunnel func()
+	engine        *box.Box
+	running       *daemon.StartedService
+	stats         *traffic
+	proxies       *proxySet
+	nodes         *controller
 }
 
 func (s *session) close() error {
+	if s.resetBudget != nil {
+		defer s.resetBudget()
+	}
 	if s.journal != nil {
 		defer s.journal.stop()
 	}
 	s.directCheck.stop()
 	s.inspection.close()
+	s.hopInspection.close()
+	if s.releaseTunnel != nil {
+		defer s.releaseTunnel()
+	}
 	if s.releaseRules != nil {
 		defer s.releaseRules()
 	}

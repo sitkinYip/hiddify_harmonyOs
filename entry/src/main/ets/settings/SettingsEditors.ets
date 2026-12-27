@@ -1,7 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { AppSettings, copySettings, validateSettings, defaultIdentity, loadIdentity, SubscriptionIdentity,
-  validIdentity } from './SettingsStore';
-import { HdyField, HdySetting } from './SettingsWidgets';
+  TUN_STACKS, validIdentity, validTunnelRange } from './SettingsStore';
+import { HdyChoice, HdyField, HdySetting } from './SettingsWidgets';
+import { useEnglish } from './Experience';
+import { experimentalStack } from './TunnelOptions';
 import { makeSubscriptionSeed } from '../profiles/ProfileIdentity';
 import { copyProfileText } from '../profiles/ProfileOutput';
 
@@ -18,18 +20,31 @@ export struct HdyTuning {
   @State private timeout: string = '';
   @State private concurrency: string = '';
   @State private mtu: string = '';
+  @StorageLink('hdyLanguage') private language: string = 'system';
+  @State private stackName: string = 'gvisor';
+  @State private ranges: string[] = [];
+  @State private rangeText: string = '';
+  @State private showRanges: boolean = false;
   @State private errorText: string = '';
   @State private identity: SubscriptionIdentity = defaultIdentity();
   @State private working: boolean = false;
   @State private loaded: boolean = false;
   private savedSeed: string = '';
+  private gone: boolean = false;
+
+  aboutToDisappear(): void {
+    this.gone = true;
+  }
 
   aboutToAppear(): void {
+    this.gone = false;
     this.userAgent = this.config.userAgent ?? '';
     this.testUrl = this.config.testUrl;
     this.timeout = this.config.timeoutMs.toString();
     this.concurrency = this.config.concurrency.toString();
     this.mtu = this.config.mtu.toString();
+    this.stackName = this.config.tunImplementation ?? 'gvisor';
+    this.ranges = this.config.tunExcludeRanges?.slice() ?? [];
     if (this.subscription) {
       this.readIdentity();
     }
@@ -79,10 +94,39 @@ export struct HdyTuning {
     }
   }
 
+  private text(zh: string, en: string): string {
+    return useEnglish(this.language) ? en : zh;
+  }
+
+  private addRange(): boolean {
+    const entry = this.rangeText.trim().toLowerCase();
+    if (!validTunnelRange(entry)) {
+      this.errorText = this.text('请填写 IP 或 CIDR，不能排除整个地址族', 'Enter an IP address or CIDR with a prefix greater than 0.');
+      return false;
+    }
+    if (this.ranges.some((item: string): boolean => item.replace(/^!/, '').toLowerCase() === entry)) {
+      this.errorText = this.text('该网段已存在', 'This range already exists.');
+      return false;
+    }
+    if (this.ranges.length >= 256) {
+      this.errorText = this.text('最多排除 256 个网段', 'You can exclude up to 256 ranges.');
+      return false;
+    }
+    this.errorText = '';
+    this.ranges = this.ranges.concat(entry);
+    this.rangeText = '';
+    return true;
+  }
+
   private commit(): void {
     const next = copySettings(this.config);
     if (this.inbound) {
       next.mtu = Number(this.mtu);
+      if (!this.config.killSwitch && this.rangeText.trim() && !this.addRange()) {
+        return;
+      }
+      next.tunImplementation = this.stackName;
+      next.tunExcludeRanges = this.ranges.slice();
     } else if (this.subscription) {
       next.userAgent = this.userAgent;
     } else if (this.advanced) {
@@ -107,6 +151,22 @@ export struct HdyTuning {
           return;
         }
         this.onCommit(next, identity);
+        return;
+      }
+      const stack = experimentalStack(this.config, next);
+      if (stack) {
+        const baseline = JSON.stringify(this.config);
+        this.getUIContext().showAlertDialog({
+          title: this.text('启用实验网络栈？', 'Enable experimental stack?'),
+          message: stack + this.text(' 仍处于实验阶段，切换时可能短暂断网。若无法联网，请在入站设置中切回 gVisor。',
+            ' is experimental. Switching may interrupt traffic. If it fails, switch back to gVisor in Inbound.'),
+          primaryButton: { value: this.text('取消', 'Cancel'), action: (): void => {} },
+          secondaryButton: { value: this.text('确认启用', 'Enable'), action: (): void => {
+            if (!this.gone && baseline === JSON.stringify(this.config) && stack === this.stackName) {
+              this.onCommit(next);
+            }
+          } }
+        });
         return;
       }
       this.onCommit(next);
@@ -180,11 +240,81 @@ export struct HdyTuning {
     }
   }
 
+  @Builder
+  stackChoice() {
+    Text(this.text('VPN 网络栈', 'VPN network stack')).fontSize(15).fontColor($r('app.color.ui_secondary'))
+    HdyChoice({ options: TUN_STACKS, labels: useEnglish(this.language) ? ['sing15', 'Mixed', 'System', 'gVisor'] :
+      ['sing15', '混合', '系统', 'gVisor'], choice: this.stackName,
+      onPick: (key: string): void => {
+        this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, (): void => {
+          this.stackName = key;
+        });
+      } })
+      .id('hdy-tun-stack')
+    if (this.stackName !== 'gvisor') {
+      Text(this.text('实验网络栈。连接失败时，请切回 gVisor。',
+        'Experimental stack. Switch back to gVisor if the connection fails.'))
+        .fontSize(14).fontColor($r('app.color.ui_secondary')).transition(TransitionEffect.OPACITY)
+    }
+  }
+
+  @Builder
+  routeRanges() {
+    HdySetting({ label: this.text('排除网段', 'Excluded ranges'), icon: $r('sys.symbol.network_acceleration'),
+      summary: this.config.killSwitch ? this.text('断网保护期间停用', 'Disabled by kill switch') :
+        this.ranges.filter((value: string): boolean => !value.startsWith('!')).length + this.text(' 项已启用', ' enabled'),
+      onOpen: (): void => {
+        this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, (): void => {
+          this.showRanges = !this.showRanges;
+        });
+      } })
+      .id('hdy-tun-ranges')
+      .enabled(!this.config.killSwitch)
+    if (this.showRanges && !this.config.killSwitch) {
+      Column({ space: 8 }) {
+        Text(this.text('排除的地址绕过 VPN，不再经过分流规则。', 'Excluded addresses bypass the VPN and its routing rules.'))
+          .fontSize(14).fontColor($r('app.color.ui_secondary'))
+        ForEach(this.ranges, (item: string, index: number) => {
+          Row({ space: 8 }) {
+            Text(item.replace(/^!/, '')).fontSize(16).fontColor($r('app.color.ui_text')).layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: !item.startsWith('!') })
+              .accessibilityText(this.text('排除 ', 'Exclude ') + item.replace(/^!/, ''))
+              .id('hdy-tun-enable-' + index)
+              .onChange((enabled: boolean): void => {
+                const values = this.ranges.slice();
+                values[index] = (enabled ? '' : '!') + item.replace(/^!/, '');
+                this.ranges = values;
+              })
+            Button(this.text('删除', 'Delete')).fontSize(14).height(44).backgroundColor(Color.Transparent)
+              .fontColor($r('app.color.ui_error')).id('hdy-tun-remove-' + index)
+              .onClick((): void => {
+                const values = this.ranges.slice();
+                values.splice(index, 1);
+                this.ranges = values;
+              })
+          }
+          .width('100%')
+        }, (item: string, index: number): string => item + '-' + index)
+        HdyField({ label: this.text('IP 或 CIDR', 'IP or CIDR'), textValue: this.rangeText, hint: '192.168.10.0/24',
+          onEdit: (text: string): void => { this.rangeText = text; } })
+          .id('hdy-tun-address')
+        Button(this.text('添加网段', 'Add range')).height(44).fontSize(15)
+          .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
+          .enabled(this.rangeText.trim().length > 0).id('hdy-tun-add')
+          .onClick((): void => { this.addRange(); })
+      }
+      .width('100%')
+      .alignItems(HorizontalAlign.Start)
+      .transition(TransitionEffect.OPACITY)
+    }
+  }
+
   build() {
     Column({ space: 15 }) {
       if (this.inbound) {
-        Text('VPN · gVisor').fontSize(15).fontColor($r('app.color.ui_secondary'))
-        HdyField({ label: 'MTU（1280–1500 字节）', textValue: this.mtu, numeric: true,
+        this.stackChoice()
+        this.routeRanges()
+        HdyField({ label: this.text('MTU（1280–1500 字节）', 'MTU (1280–1500 bytes)'), textValue: this.mtu, numeric: true,
           onEdit: (s: string): void => { this.mtu = s; } })
       } else if (this.subscription) {
         HdyField({ label: '订阅 User-Agent', textValue: this.userAgent, multiple: true,
@@ -203,7 +333,7 @@ export struct HdyTuning {
       if (this.errorText.length > 0) {
         Text(this.errorText).fontSize(14).fontColor($r('app.color.ui_error'))
       }
-      Button('确定')
+      Button(this.text('确定', 'Save'))
         .id('hdy-setting-save')
         .enabled(!this.subscription || (this.loaded && !this.working))
         .width('100%')

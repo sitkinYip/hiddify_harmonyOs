@@ -31,7 +31,7 @@ func plainNode(n option.Outbound) option.Outbound {
 }
 func isEndpoint(n option.Outbound) bool {
 	switch n.Type {
-	case C.TypeWireGuard, C.TypeOpenVPNClient, C.TypeSSTPClient:
+	case C.TypeWireGuard, C.TypeAwg, C.TypeOpenVPNClient, C.TypeSSTPClient:
 		return true
 	}
 	return false
@@ -45,6 +45,10 @@ func vpnServer(n option.Outbound) option.ServerOptions {
 			return opts.Servers[0].ServerOptions
 		}
 	case *option.WireGuardEndpointOptions:
+		if len(opts.Peers) == 1 {
+			return option.ServerOptions{Server: opts.Peers[0].Address, ServerPort: opts.Peers[0].Port}
+		}
+	case *option.AwgEndpointOptions:
 		if len(opts.Peers) == 1 {
 			return option.ServerOptions{Server: opts.Peers[0].Address, ServerPort: opts.Peers[0].Port}
 		}
@@ -65,7 +69,7 @@ func validWGKey(key string) bool {
 func endpointIssue(node option.Outbound) nodeStatus {
 	switch o := node.Options.(type) {
 	case *option.WireGuardEndpointOptions:
-		if o.System || o.ListenPort != 0 || o.Workers < 0 || o.Workers > 64 {
+		if o.System || o.ListenPort != 0 || o.Workers < 0 || o.Workers > 64 || o.AWG.IsAvailble() {
 			return unsupportedNode
 		}
 		if len(o.Address) == 0 || len(o.Peers) == 0 || !validWGKey(o.PrivateKey) {
@@ -73,6 +77,19 @@ func endpointIssue(node option.Outbound) nodeStatus {
 		}
 		for _, peer := range o.Peers {
 			if !validWGKey(peer.PublicKey) || (peer.PreSharedKey != "" && !validWGKey(peer.PreSharedKey)) ||
+				peer.Address == "" || peer.Port == 0 || len(peer.AllowedIPs) == 0 || (len(peer.Reserved) > 0 && len(peer.Reserved) != 3) {
+				return malformedNode
+			}
+		}
+	case *option.AwgEndpointOptions:
+		if o.ListenPort != 0 || o.UseIntegratedTun {
+			return unsupportedNode
+		}
+		if len(o.Address) == 0 || len(o.Peers) == 0 || !validWGKey(o.PrivateKey) {
+			return malformedNode
+		}
+		for _, peer := range o.Peers {
+			if !validWGKey(peer.PublicKey) || (peer.PresharedKey != "" && !validWGKey(peer.PresharedKey)) ||
 				peer.Address == "" || peer.Port == 0 || len(peer.AllowedIPs) == 0 || (len(peer.Reserved) > 0 && len(peer.Reserved) != 3) {
 				return malformedNode
 			}
@@ -119,6 +136,16 @@ func groupMembers(n option.Outbound) []string {
 }
 
 func vpnGraph(cfg *option.Options) []*profileVertex {
+	// A serverless profile deliberately uses the physical network. Do not
+	// admit it as a fallback, member or detour in a proxy subscription.
+	serverless := len(cfg.Endpoints) == 0
+	for _, out := range cfg.Outbounds {
+		switch out.Type {
+		case C.TypeDirect, C.TypeBlock, C.TypeDNS:
+		default:
+			serverless = false
+		}
+	}
 	all := make([]*profileVertex, 0, len(cfg.Outbounds)+len(cfg.Endpoints))
 	byName := make(map[string]*profileVertex)
 	complex := len(cfg.Endpoints) > 0
@@ -151,6 +178,10 @@ func vpnGraph(cfg *option.Options) []*profileVertex {
 		defer func() { v.state = 2 }()
 		v.issue = dependentNode
 		n := v.row
+		if n.Type == C.TypeDirect && !serverless {
+			v.issue = helperNode
+			return false
+		}
 		if members := groupMembers(n); members != nil {
 			complex = true
 			seen := make(map[*profileVertex]bool)

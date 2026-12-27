@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"github.com/v7lthronyx1/filternet/pkg/filternet"
 	"slices"
 	"sync"
 	"time"
@@ -19,14 +20,16 @@ type request struct {
 	Offset, Limit            int
 	Sites                    []string
 	Matches                  map[string]bool
-	Hidden                   bool
+	Hidden, Secondary        bool
 }
 
 type status struct {
+	Report      *reportProgress `json:"report,omitempty"`
 	Share       *shareReply     `json:"share,omitempty"`
 	Fetch       *profileReply   `json:"fetch,omitempty"`
 	Usage       []int64         `json:"usage,omitempty"`
 	Invalid     []int           `json:"invalid,omitempty"`
+	Upgrades    []int           `json:"upgrades,omitempty"`
 	Document    string          `json:"document,omitempty"`
 	VPN         []vpnHint       `json:"vpn,omitempty"`
 	Journal     *logPage        `json:"journal,omitempty"`
@@ -66,6 +69,9 @@ func (s status) clone() status {
 }
 func (s status) withCode(code int) status { s.Code = code; return s }
 
+// Set by Build-Core.ps1 only after checking the upstream checkout.
+var coreRevision string
+
 func command(raw string) (response status) {
 	defer func() {
 		if recover() != nil {
@@ -77,12 +83,27 @@ func command(raw string) (response status) {
 		return emptyStatus(0).withCode(badRequest)
 	}
 	switch q.Op {
+	case "reportStart":
+		if networkReports.start(q.ID, q.Query, q.Dir, filternet.Run) {
+			return status{}
+		}
+		return status{Code: badRequest}
+	case "reportStatus", "reportCancel":
+		value, err := networkReports.take(q.ID, q.Op == "reportCancel")
+		if err != nil {
+			return status{Code: badRequest}
+		}
+		return status{Report: &value}
+	case "coreVersion":
+		return status{Document: coreRevision}
 	case "profileKey", "profileEncode", "profileDecode", "profileSeal":
 		return profileProtection(q)
 	case "editDocument":
 		return editDocument(q)
 	case "profileFetch":
 		return profileFetch(q)
+	case "profileFetchCancel":
+		return cancelProfileFetch(q.ID)
 	case "vpnNeeds":
 		lifecycle.Lock()
 		defer lifecycle.Unlock()
@@ -110,9 +131,9 @@ func command(raw string) (response status) {
 	var live *controller
 	chainOp := false
 	switch q.Op {
-	case "chainStatus", "chainSelect", "chainTest", "chainCancel", "chainRollback":
+	case "chainStatus", "chainSelect", "chainTest", "chainSpeed", "chainClearSpeed", "chainCancel", "chainRollback":
 		chainOp = true
-		q.Op = map[string]string{"chainStatus": "status", "chainSelect": "select", "chainTest": "test", "chainCancel": "cancel", "chainRollback": "rollback"}[q.Op]
+		q.Op = map[string]string{"chainStatus": "status", "chainSelect": "select", "chainTest": "test", "chainSpeed": "speed", "chainClearSpeed": "clearSpeed", "chainCancel": "cancel", "chainRollback": "rollback"}[q.Op]
 	}
 	// Never keep the lifecycle lock during a probe or selection.
 	func() {
@@ -147,6 +168,7 @@ func (c *controller) execute(q request) (reply status) {
 		if q.Op == "status" && !c.closed && c.engine != nil {
 			reply.Usage = c.engine.nodeUsage()
 			reply.Invalid = invalidNodes(c.engine)
+			reply.Upgrades = c.upgrades()
 		}
 		if reply.Distributed {
 			reply.Active = -1
@@ -174,10 +196,7 @@ func (c *controller) execute(q request) (reply status) {
 		}
 		return emptyStatus(0).withCode(c.engine.retryProvider())
 	case "select", "rollback", "test", "speed", "wake":
-		if c.settings.fixedProvider() {
-			return c.state.clone().withCode(unsupportedMode)
-		}
-		if c.settings.usesProvider() && c.state.Provider != "ready" {
+		if c.settings.usesProvider() && !c.settings.fixedProvider() && c.state.Provider != "ready" {
 			return c.state.clone().withCode(unreachable)
 		}
 	}
@@ -312,7 +331,6 @@ func offlineCommand(q request) status {
 		if code := s.validateProvider(); code != ok {
 			return state.withCode(code)
 		}
-		return state.withCode(unsupportedMode)
 	}
 	// A different detour, DNS/TLS policy or test endpoint changes the path
 	// even when the primary profile did not change.
@@ -336,6 +354,26 @@ func offlineCommand(q request) status {
 	return state
 }
 
+// Only an explicitly requested test may start a consented front hop.
+func (c *controller) waitForEntry(p *proxySet, deadline time.Time) int {
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		closed := c.closed
+		c.mu.Unlock()
+		if closed {
+			return notConnected
+		}
+		switch p.providerStatus() {
+		case "ready":
+			return ok
+		case "failed", "":
+			return unreachable
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return unreachable
+}
+
 func (c *controller) runOffline(q request) {
 	// Only one ephemeral service at a time, even across a rapid cancel/start.
 	offlineGate.Lock()
@@ -348,6 +386,7 @@ func (c *controller) runOffline(q request) {
 		c.mu.Lock()
 		c.engine = nil
 		c.settings.ChainContent = ""
+		c.settings.Provider = providerConfiguration{}
 		c.state.Testing = false
 		if code != ok {
 			c.state.Code = code
@@ -369,9 +408,19 @@ func (c *controller) runOffline(q request) {
 	}
 	var s *session
 	if code == ok {
-		s, code = startProxy(-1, nodes, q.Dir, c.settings, 0)
+		options := c.settings
+		// With a shared exit a node test measures just the entry, as it
+		// does online. Do not initialize a second provider for that.
+		if options.fixedProvider() {
+			options.ChainStatus, options.ChainMode = "off", "profile"
+			options.Provider = providerConfiguration{}
+		}
+		s, code = startProxy(-1, nodes, q.Dir, options, 0)
 		if s != nil {
 			defer s.close()
+			if options.usesProvider() {
+				code = c.waitForEntry(s.proxies, time.Now().Add(60*time.Second))
+			}
 		}
 	}
 	c.mu.Lock()

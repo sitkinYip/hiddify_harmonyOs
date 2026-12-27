@@ -4,7 +4,7 @@ import { profileText } from '../profiles/ProfilePaste';
 import { scanProfile } from '../profiles/ProfileInputs';
 import { appendNodes, editorJson, editableSource, needsConversion } from '../profiles/EditorImport';
 import { protectedContent } from '../profiles/Subscription';
-import { authError, AUTO_NODE, ProfileAuth, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
+import { authError, ProfileAuth, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
 import { subscriptionOrigin } from '../profiles/ProfileOverrides';
 import { MAX_INTERVAL_HOURS } from '../profiles/ProfileSchedule';
 import { nodeReport } from '../profiles/ProfileReport';
@@ -16,6 +16,7 @@ import { HdySetting } from '../settings/SettingsWidgets';
 import { displaySize } from './HdyProfileCard';
 import { HdyProfileShare } from './HdyProfileShare';
 import { HdyProfileFilter } from './HdyProfileFilter';
+import { noQuotaLimit } from '../profiles/ProfileQuota';
 import { keepLabel, keepSettings, KeepTop } from '../profiles/KeepTop';
 import { HdyKeepTop } from './HdyKeepTop';
 
@@ -47,6 +48,7 @@ export struct HdyProfileDetails {
   @Prop shareFirst: boolean = false;
   @Prop shareTag: string = '';
   @Prop editLocalFirst: boolean = false;
+  @Prop creating: boolean = false;
   onLocal: (name: string, body: string) => void = (_name: string, _body: string): void => {};
   controller: ProfileDetailsController = new ProfileDetailsController();
   onBack: () => void = (): void => {};
@@ -85,6 +87,7 @@ export struct HdyProfileDetails {
   @State private query: string = '';
   @State private limit: number = 48;
   @State private structured: boolean = false;
+  @State private selectingProtocol: boolean = false;
   @State private duplicateCount: number = 0;
   @State private canEditNodes: boolean = false;
   @State private shareBody: string = '';
@@ -115,6 +118,14 @@ export struct HdyProfileDetails {
     this.enabledUpdate = hours >= 0;
     this.interval = Math.max(0, hours).toString();
     this.usingAuth = this.profile.hasAuth ?? false;
+    if (this.creating) {
+      this.original = '{"outbounds":[]}';
+      this.originalRules = JSON.stringify(this.rules);
+      this.setContent(this.original, false);
+      this.page = DetailPage.Nodes;
+      this.loading = false;
+      return;
+    }
     this.load();
   }
 
@@ -358,7 +369,7 @@ export struct HdyProfileDetails {
     if (this.busy || this.saving || !this.changed()) {
       return;
     }
-    if (!this.label.trim()) {
+    if (!this.label.trim() && !this.creating) {
       this.hint('请输入配置名称');
       return;
     }
@@ -380,7 +391,8 @@ export struct HdyProfileDetails {
     }
     this.saving = true;
     try {
-      await this.onSave(this.label.trim(), this.content, this.hours(), auth, this.restricted ? undefined : this.rules,
+      const label = this.label.trim() || this.document.rows[0]?.name || '本地配置';
+      await this.onSave(label, this.content, this.hours(), auth, this.restricted ? undefined : this.rules,
         this.profile.hints ? this.hintKeys : undefined);
     } catch {
       if (this.active) {
@@ -429,7 +441,7 @@ export struct HdyProfileDetails {
     } else if ((this.page === DetailPage.Raw && this.draft !== this.content) ||
       (this.page === DetailPage.Filter && JSON.stringify(this.ruleDraft) !== JSON.stringify(this.rules))) {
       this.discard((): void => this.move(DetailPage.Profile));
-    } else if (this.page !== DetailPage.Profile && !this.shareFirst) {
+    } else if (this.page !== DetailPage.Profile && !this.shareFirst && !this.creating) {
       this.move(DetailPage.Profile);
     } else if (!this.loading && !this.failed && this.changed()) {
       this.discard((): void => this.onBack());
@@ -443,6 +455,7 @@ export struct HdyProfileDetails {
     this.draft = row?.text ?? '';
     this.nodeForm = new ProtocolDraft(this.document.format, row?.protocol ?? 'vless', this.draft);
     this.structured = this.nodeForm.available;
+    this.selectingProtocol = !row && this.structured;
     this.move(DetailPage.Node);
   }
 
@@ -492,7 +505,8 @@ export struct HdyProfileDetails {
       primaryButton: { value: '取消', action: (): void => {} },
       secondaryButton: { value: row ? '删除' : '清理', fontColor: $r('app.color.ui_error'), action: (): void => {
         try {
-          this.setContent(this.document.remove(indices));
+          this.setContent(this.creating && indices.length === this.document.rows.length ?
+            this.original : this.document.remove(indices));
           this.move(DetailPage.Nodes);
         } catch {
           this.hint('请至少保留一个节点');
@@ -509,7 +523,7 @@ export struct HdyProfileDetails {
       case DetailPage.Filter: return '节点筛选';
       case DetailPage.Keep: return '保留节点';
       case DetailPage.Raw: return '编辑原文';
-      case DetailPage.Nodes: return '编辑节点';
+      case DetailPage.Nodes: return this.creating ? '新建配置' : '编辑节点';
       case DetailPage.Node: return this.current ? '编辑节点' : '添加节点';
       default: return '配置详情';
     }
@@ -546,7 +560,8 @@ export struct HdyProfileDetails {
           .backgroundColor($r('app.color.ui_accent'))
           .enabled(this.changed())
           .onClick((): void => { this.save(); })
-      } else if (this.page === DetailPage.Raw || this.page === DetailPage.Node || this.page === DetailPage.Filter) {
+    } else if (this.page === DetailPage.Raw || (this.page === DetailPage.Node && !this.selectingProtocol) ||
+      this.page === DetailPage.Filter) {
         Button('应用')
           .id('hdy-detail-apply')
           .height(44)
@@ -559,6 +574,11 @@ export struct HdyProfileDetails {
           Button('撤销').id('hdy-detail-undo').height(44).fontSize(15)
             .fontColor($r('app.color.ui_accent')).backgroundColor(Color.Transparent)
             .onClick((): void => this.undo())
+        }
+        if (this.creating) {
+          Button('保存').height(44).fontSize(16).id('hdy-create-profile')
+            .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
+            .enabled(this.canEditNodes).onClick((): void => { this.save(); })
         }
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.plus')).fontSize('22vp').fontColor([$r('app.color.ui_accent')])
@@ -678,10 +698,6 @@ export struct HdyProfileDetails {
           this.hintKeys = this.hintKeys.filter(k => k !== key);
           return;
         }
-        if (key === 'chain' && this.profile.selected === AUTO_NODE) {
-          this.hint('请先手动选择主节点');
-          return;
-        }
         if (key === 'chain' || key === 'ip' || key === 'test') {
           const message = key === 'chain' ?
             '未指定全局链式代理时，流量会再经过 ' + summary + '。启用即表示同意该服务的使用条款。' :
@@ -779,9 +795,11 @@ export struct HdyProfileDetails {
         .fontSize(14)
         .fontColor($r('app.color.ui_error'))
     }
-    if (this.profile.remote && (this.profile.upload || this.profile.download || this.profile.total)) {
+    if (this.profile.remote && (this.profile.upload || this.profile.download || this.profile.total || this.profile.unlimited)) {
       this.metric('上传 / 下载', displaySize(this.profile.upload) + ' / ' + displaySize(this.profile.download))
-      if (this.profile.total > 0) {
+      if (noQuotaLimit(this.profile)) {
+        this.metric('总流量', '不限量')
+      } else if (this.profile.total > 0) {
         this.metric('总流量', displaySize(this.profile.total))
         Progress({
           value: Math.min(this.profile.total, this.profile.upload + this.profile.download), total: this.profile.total,
@@ -975,9 +993,15 @@ export struct HdyProfileDetails {
   @Builder
   nodes() {
     Column({ space: 10 }) {
-      Search({ value: this.query, placeholder: '搜索节点或协议' })
-        .height(46)
-        .onChange((s: string): void => this.filter(s))
+      if (this.creating) {
+        TextInput({ text: this.label, placeholder: '配置名称（默认使用首个节点名称）' }).id('hdy-create-name')
+          .height(46).maxLength(80).onChange((value: string): void => { this.label = value; })
+      }
+      if (!this.creating || this.canEditNodes) {
+        Search({ value: this.query, placeholder: '搜索节点或协议' })
+          .height(46)
+          .onChange((s: string): void => this.filter(s))
+      }
       Row({ space: 8 }) {
         Row() {
           PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
@@ -1005,7 +1029,11 @@ export struct HdyProfileDetails {
             this.move(DetailPage.Clean);
           })
       }.width('100%')
-      if (!this.nodeRows.length) {
+      if (this.creating && !this.canEditNodes) {
+        Button('添加节点').width('100%').height(48).id('hdy-create-add')
+          .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
+          .onClick((): void => this.editNode())
+      } else if (!this.nodeRows.length) {
         Text('没有匹配的节点').fontSize(15).fontColor($r('app.color.ui_secondary'))
       }
       List() {
@@ -1105,7 +1133,8 @@ export struct HdyProfileDetails {
   nodeEditor() {
     Column({ space: 10 }) {
       if (this.structured) {
-        HdyProtocolForm({ form: this.nodeForm, onSource: (): void => this.nodeSource() }).layoutWeight(1)
+        HdyProtocolForm({ form: this.nodeForm, onSource: (): void => this.nodeSource(),
+          onPicking: (active: boolean): void => { this.selectingProtocol = active; } }).layoutWeight(1)
       } else {
         Column() {
           this.rawEditor()

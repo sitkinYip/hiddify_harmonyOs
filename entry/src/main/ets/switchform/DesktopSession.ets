@@ -3,7 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AUTO_NODE, ProfileStore, VpnProfile } from '../profiles/ProfileStore';
 import { loadSettings } from '../settings/SettingsStore';
 import { VpnController, VpnState } from '../vpn/VpnController';
-import { cardLabel, cardRate, SwitchCards } from './SwitchCards';
+import { CardExtras, cardExtras, cardLabel, cardRate, SwitchCards } from './SwitchCards';
 import { readTicket } from './SystemActions';
 
 interface LiveSelection {
@@ -12,6 +12,7 @@ interface LiveSelection {
   active: number;
   distributed?: boolean;
   recent?: number;
+  delays?: number[];
 }
 
 function statusName(state: VpnState): string {
@@ -35,7 +36,7 @@ export function cardCommand(context: common.Context, raw: string): string {
     const data = JSON.parse(raw) as Record<string, Object>;
     const id = data['hdyCard'];
     const op = data['hdyOp'];
-    if (typeof id !== 'string' || (op !== 'connect' && op !== 'disconnect')) {
+    if (typeof id !== 'string' || (op !== 'connect' && op !== 'disconnect' && op !== 'refresh')) {
       return '';
     }
     const ticket = readTicket(context, id);
@@ -51,6 +52,7 @@ class DesktopSession {
   private context?: common.UIAbilityContext;
   private attaching?: Promise<void>;
   private cards: SwitchCards = new SwitchCards();
+  private extras?: CardExtras;
   private state: VpnState = VpnState.Idle;
   private detail: string = '';
   private nodes: string[] = [];
@@ -65,8 +67,6 @@ class DesktopSession {
   private polling: boolean = false;
   private busy: boolean = false;
   private epoch: number = 0;
-  private returnTarget: string = '';
-  private autoReturnUntil: number = 0;
   private visible: boolean = false;
   onChange?: (state: VpnState, detail: string) => void;
   onStats?: (up: number, down: number) => void;
@@ -81,6 +81,8 @@ class DesktopSession {
 
   init(context: common.UIAbilityContext): void {
     this.context = context;
+    // A cold form call may never create a window or deliver a background event.
+    this.controller.visibility(this.visible);
     this.controller.proxyMode = (): boolean => this.proxy;
     this.render(true);
   }
@@ -103,54 +105,44 @@ class DesktopSession {
     }
   }
 
-  setProfile(profile: VpnProfile | undefined, proxy: boolean, active: string = ''): void {
-    const next = profile?.selected ?? '';
-    const label = next === AUTO_NODE ? active : next;
-    this.nodes = profile?.nodes ?? [];
-    const changed = this.proxy !== proxy || this.selected !== next || this.node !== label;
+  setProfile(profile: VpnProfile | undefined, proxy: boolean, active: string = '', extras?: CardExtras): void {
+    const hop = extras?.exit;
+    const next = hop ? hop.selected : profile?.selected ?? '';
+    const label = hop ? hop.active : profile?.protectedConfig ? '' : next === AUTO_NODE ? active : next;
+    this.nodes = hop ? hop.names : profile?.protectedConfig ? [] : profile?.nodes ?? [];
+    const changed = this.proxy !== proxy || this.selected !== next || this.node !== label ||
+      this.extras?.profile !== extras?.profile || this.extras?.remote !== extras?.remote ||
+      this.extras?.feedback !== extras?.feedback || this.extras?.ping !== extras?.ping ||
+      this.extras?.usage !== extras?.usage || this.extras?.enabled.join() !== extras?.enabled.join();
+    this.extras = extras;
     this.proxy = proxy;
     this.selected = next;
     this.node = label;
+    this.updateNotice();
     if (changed) {
       this.render(true);
     }
   }
 
+  private updateNotice(): void {
+    // The launcher and the lock screen have separate disclosure settings.
+    const extra = this.extras;
+    const names = extra?.noticeNames && extra.profile ?
+      [cardLabel(extra.profile), cardLabel(this.node)].filter((label: string) => !!label).join(' · ') : '';
+    this.controller.noticeStyle = { speed: extra?.noticeSpeed !== false, names: names };
+  }
+
+  refreshCards(id: string): void {
+    this.cards.preferencesChanged(id);
+    this.render(true);
+  }
+
   foreground(value: boolean): void {
     this.visible = value;
-    if (value) {
-      // Repeating Connect while already connected (or Disconnect when
-      // idle) does not produce a state change to trigger the return.
-      this.finishShortcut();
-    } else {
-      this.cancelReturn();
-    }
-  }
-
-  cancelReturn(): void {
-    this.returnTarget = '';
-  }
-
-  shortcut(op: string): void {
-    if (this.visible) {
-      return;
-    }
-    this.autoReturnUntil = Date.now() + 15000;
-    this.returnTarget = op === 'connect' || (op === 'toggle' &&
-      (this.state === VpnState.Idle || this.state === VpnState.Failed)) ? 'on' : 'off';
-  }
-
-  private finishShortcut(): void {
-    if (!this.returnTarget || this.returnTarget !== statusName(this.state)) {
-      return;
-    }
-    this.cancelReturn();
-    if (this.visible && this.context && Date.now() <= this.autoReturnUntil) {
-      try {
-        this.context.moveAbilityToBackground().catch((): void => {});
-      } catch {
-        // If the user already left the app, the system rejects the request.
-      }
+    this.controller.visibility(value);
+    // Idle cards have no traffic events to refresh them after a language change.
+    if (this.context && this.cards.syncLanguage(this.context)) {
+      this.render(true);
     }
   }
 
@@ -166,13 +158,9 @@ class DesktopSession {
         this.node = '';
       }
     }
-    if (state === VpnState.Failed || state === VpnState.Blocked || state === VpnState.Unconfirmed) {
-      this.cancelReturn();
-    }
     this.onChange?.(state, detail);
     if (changed) {
       this.render(true);
-      this.finishShortcut();
     }
   }
 
@@ -180,7 +168,7 @@ class DesktopSession {
     if (this.context) {
       this.cards.update(this.context, {
         state: override || statusName(this.state), node: cardLabel(this.node), proxy: this.proxy,
-        up: this.upRate, down: this.downRate
+        up: this.upRate, down: this.downRate, extras: this.extras
       }, force);
     }
   }
@@ -209,14 +197,22 @@ class DesktopSession {
     const nodes = this.nodes;
     const previous = this.node;
     try {
-      const result = JSON.parse(await this.controller.nodeCommand('status', -1)) as LiveSelection;
+      const hop = this.extras?.exit;
+      const result = JSON.parse(hop ? await this.controller.nodeCommand('chainStatus', -1, String(hop.version)) :
+        await this.controller.nodeCommand('status', -1)) as LiveSelection;
       const index = result.distributed ? result.recent ?? -1 : result.active;
       if (!this.visible && previous === this.node && session &&
         this.controller.connectedSession() === session && nodes === this.nodes &&
         result.code === 0 && this.selected === AUTO_NODE && Number.isInteger(index)) {
         const name = nodes[index] ?? '';
-        if (this.node !== name) {
+        const delay = name ? (result.delays?.[index] ?? 0) : 0;
+        const ping = delay > 0 ? Math.round(delay) + ' ms' : '';
+        if (this.node !== name || (this.extras && this.extras.ping !== ping)) {
           this.node = name;
+          this.updateNotice();
+          if (this.extras) {
+            this.extras.ping = ping;
+          }
           this.render();
         }
       }
@@ -229,11 +225,15 @@ class DesktopSession {
 
   async call(op: string): Promise<void> {
     const context = this.context;
+    if (context && op === 'refresh') {
+      // A tap on a stale spinner must not start or tear down a tunnel.
+      this.render(true);
+      return;
+    }
     if (!context || this.busy || (op !== 'connect' && op !== 'disconnect')) {
       return;
     }
     this.busy = true;
-    this.cancelReturn();
     const epoch = this.epoch;
     try {
       await this.attach(context, true);
@@ -277,12 +277,14 @@ class DesktopSession {
         this.render(true, 'error');
         return;
       }
-      this.setProfile(profile, config.serviceMode === 'proxy' && !config.killSwitch);
-      await this.controller.connect();
+      const exit = config.chainGroup && config.chainStatus === 'extra_security' ?
+        profiles.find((item: VpnProfile): boolean => item.id === config.chainProfileId && item.id !== profile.id) : undefined;
+      this.setProfile(profile, config.serviceMode === 'proxy' && !config.killSwitch, '', cardExtras(config, profile, exit));
+      await this.controller.connect(true);
     } catch {
       if (epoch === this.epoch) {
         hilog.warn(0, 'Hiddify', 'Card operation unavailable');
-        this.render(true, 'error');
+        this.render(true, this.state === VpnState.Idle ? 'error' : '');
       }
     } finally {
       if (epoch === this.epoch) {
@@ -300,7 +302,6 @@ class DesktopSession {
 
   destroy(): void {
     this.epoch++;
-    this.cancelReturn();
     this.unbind();
     this.controller.detach();
     this.attaching = undefined;
@@ -314,6 +315,7 @@ class DesktopSession {
     this.previous = 0;
     this.node = '';
     this.nodes = [];
+    this.extras = undefined;
     this.selected = '';
     this.render(true);
     this.context = undefined;

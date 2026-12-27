@@ -8,6 +8,7 @@ export interface ProfileHints {
   sleep?: string;
   chain?: string;
   quicOff?: boolean;
+  catalog?: string[];
   enabled: string[];
 }
 
@@ -65,26 +66,62 @@ export function parseProfileHints(fields: Record<string, string>): ProfileHints 
   return hints.test || hints.ip || hints.size || hints.chain || hints.quicOff ? hints : undefined;
 }
 
-export function acceptedHints(fresh?: ProfileHints, previous?: ProfileHints): ProfileHints | undefined {
-  if (!fresh || !previous) {
+// Earlier catalog rows persisted requested features before the separate
+// service agreement existed. Keep the provider visible for manual activation,
+// but require that confirmation before allowing registration or a connection.
+export function storedProfileHints(value?: ProfileHints): ProfileHints | undefined {
+  const legacy = value?.catalog;
+  if (value && legacy && (legacy.includes('psiphon_over_proxies') || legacy.includes('warp_over_proxies'))) {
+    value.enabled = value.enabled.filter((key: string): boolean => key !== 'chain');
+    value.catalog = legacy.includes('fragment') ? ['fragment'] : [];
+    value.catalog.push(legacy.includes('psiphon_over_proxies') ? 'psiphon' : 'warp');
+  }
+  return value;
+}
+
+export function acceptedHints(fresh?: ProfileHints, previous?: ProfileHints, agreed?: string[]): ProfileHints | undefined {
+  const saved = storedProfileHints(previous);
+  const required = agreed ?? saved?.catalog;
+  if (fresh) {
+    fresh.enabled = fresh.enabled.filter((key: string): boolean => key !== 'chain');
+  }
+  if (required?.length) {
+    const hints: ProfileHints = fresh ?? { enabled: [] };
+    hints.catalog = required.slice();
+    if (required.includes('fragment') && !hints.size) {
+      hints.size = '10-30';
+      hints.sleep = '2-8';
+      hints.enabled.push('fragment');
+    }
+    const provider = required.includes('psiphon') ? 'psiphon' : (required.includes('warp') ? 'warp' : '');
+    if (provider) {
+      hints.chain = provider;
+      if (agreed?.includes(provider)) {
+        hints.enabled.push('chain');
+      }
+    }
+    fresh = hints;
+  }
+  if (!fresh || !saved) {
     return fresh;
   }
   // Bind permission to the complete value. A subsequent refresh cannot silently
   // change a permitted test destination or start another chain provider.
   const enabled: string[] = [];
-  if (fresh.size && (!previous.size || previous.enabled.includes('fragment'))) {
+  if (fresh.size && (!saved.size || saved.enabled.includes('fragment') || agreed?.includes('fragment'))) {
     enabled.push('fragment');
   }
-  if (fresh.quicOff && (!previous.quicOff || previous.enabled.includes('quic'))) {
+  if (fresh.quicOff && (!saved.quicOff || saved.enabled.includes('quic'))) {
     enabled.push('quic');
   }
-  if (fresh.test && fresh.test === previous.test && previous.enabled.includes('test')) {
+  if (fresh.test && fresh.test === saved.test && saved.enabled.includes('test')) {
     enabled.push('test');
   }
-  if (fresh.ip && fresh.ip === previous.ip && previous.enabled.includes('ip')) {
+  if (fresh.ip && fresh.ip === saved.ip && saved.enabled.includes('ip')) {
     enabled.push('ip');
   }
-  if (fresh.chain && fresh.chain === previous.chain && previous.enabled.includes('chain')) {
+  if (fresh.chain && ((fresh.chain === saved.chain && saved.enabled.includes('chain')) ||
+    fresh.enabled.includes('chain'))) {
     enabled.push('chain');
   }
   fresh.enabled = enabled;

@@ -53,6 +53,38 @@
       "value": "#BA1A1A"
     },
     {
+      "name": "power_idle",
+      "value": "#4A4D8B"
+    },
+    {
+      "name": "power_starting",
+      "value": "#455FE9"
+    },
+    {
+      "name": "power_connected",
+      "value": "#44A334"
+    },
+    {
+      "name": "power_error",
+      "value": "#D43337"
+    },
+    {
+      "name": "power_center",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "power_face",
+      "value": "#FEFEFF"
+    },
+    {
+      "name": "power_edge",
+      "value": "#E8E8EB"
+    },
+    {
+      "name": "power_shadow",
+      "value": "#33080A22"
+    },
+    {
       "name": "ui_map",
       "value": "#0F182640"
     },

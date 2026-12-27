@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
 	"sync"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
@@ -13,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 	"golang.org/x/sys/unix"
 )
@@ -23,10 +25,17 @@ type platform struct {
 	input, output int
 	stats         *traffic
 	addresses     []netip.Addr
+	owner         *ownerBinding
+	stackName     string
+	afterStart    func()
+	afterClose    func()
 }
 
 type vpnTun struct {
 	mu     sync.Mutex
+	readMu sync.Mutex
+	memory *tun.MemoryTun
+	pull   bool
 	fd     int
 	output int
 	wake   [2]int
@@ -48,6 +57,9 @@ func (p *platform) OpenInterface(opts *tun.Options, _ option.TunPlatformOptions)
 		return nil, err
 	}
 	p.addresses = nil
+	if p.input == p.output && p.input >= 0 {
+		p.owner = currentOwner.Load()
+	}
 	for _, prefix := range append(opts.Inet4Address, opts.Inet6Address...) {
 		p.addresses = append(p.addresses, prefix.Addr())
 	}
@@ -63,7 +75,26 @@ func (p *platform) OpenInterface(opts *tun.Options, _ option.TunPlatformOptions)
 			return nil, err
 		}
 	}
-	t.link.AddNotify(t)
+	switch p.stackName {
+	case "sing15":
+		// Linux's native sing-tun backend requires a kernel NativeTun,
+		// not an app-owned descriptor. Its MemoryTun takes L3 frames
+		// directly. Wait for the Go engine to attach before pumping.
+		t.memory = tun.NewMemoryTun(tun.MemoryTunOptions{MTU: int(opts.MTU), Outbound: func(packets []*buf.Buffer) {
+			defer buf.ReleaseMulti(packets)
+			for _, packet := range packets {
+				_, _ = t.Write(packet.Bytes())
+			}
+		}})
+		p.afterStart = func() { _ = t.Start() }
+		p.afterClose = func() { _ = t.Close() }
+		return t.memory, nil
+	case "system", "mixed":
+		// These stacks call Read themselves, unlike gVisor.
+		t.pull = true
+	default:
+		t.link.AddNotify(t)
+	}
 	return t, nil
 }
 
@@ -84,28 +115,22 @@ func (t *vpnTun) WriteNotify() {
 	}
 }
 
-func (t *vpnTun) Read(b []byte) (int, error) { return unix.Read(t.fd, b) }
-func (t *vpnTun) Write(b []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	n, err := unix.Write(t.output, b)
-	if n > 0 && t.stats != nil {
-		t.stats.down.Add(uint64(n))
-		if n == len(b) && err == nil {
-			t.stats.recordReply(b)
-		}
+// The extension still protects the process and every outbound socket.
+// Only the kernel TCP stack's two internal listeners reach this hook.
+func (t *vpnTun) BindVPNListener(fd int) {
+	if t.pull {
+		t.stats.bindListener(fd)
 	}
-	return n, err
-}
-func (t *vpnTun) Start() error {
-	t.wg.Add(1)
-	go t.receive()
-	return nil
 }
 
-func (t *vpnTun) receive() {
-	defer t.wg.Done()
-	defer t.stats.readerStopped.Store(true)
+// Read is interrupted by the wake pipe on shutdown. Do not retry on a
+// numeric descriptor after it may have been returned to the process.
+func (t *vpnTun) Read(b []byte) (int, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	if t.fd < 0 {
+		return 0, os.ErrClosed
+	}
 	poll := []unix.PollFd{
 		{Fd: int32(t.fd), Events: unix.POLLIN},
 		{Fd: int32(t.wake[0]), Events: unix.POLLIN},
@@ -116,13 +141,54 @@ func (t *vpnTun) receive() {
 			continue
 		}
 		if err != nil || poll[1].Revents != 0 || poll[0].Revents&unix.POLLIN == 0 {
-			return
+			t.stats.readerStopped.Store(true)
+			return 0, os.ErrClosed
 		}
-		frame := make([]byte, t.link.MTU())
-		n, err := t.Read(frame)
+		n, err := unix.Read(t.fd, b)
 		if err == unix.EAGAIN || err == unix.EINTR {
 			continue
 		}
+		if err != nil || n <= 0 {
+			t.stats.readerStopped.Store(true)
+			return 0, os.ErrClosed
+		}
+		t.stats.up.Add(uint64(n))
+		if t.pull {
+			t.stats.natPacket(b[:n], true)
+		}
+		return n, nil
+	}
+}
+func (t *vpnTun) Write(b []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n, err := unix.Write(t.output, b)
+	if n > 0 && t.stats != nil {
+		t.stats.down.Add(uint64(n))
+		if n == len(b) && err == nil {
+			if t.pull {
+				t.stats.natPacket(b, false)
+			}
+			t.stats.recordReply(b)
+		}
+	}
+	return n, err
+}
+func (t *vpnTun) Start() error {
+	if t.pull {
+		return nil
+	}
+	t.wg.Add(1)
+	go t.receive()
+	return nil
+}
+
+func (t *vpnTun) receive() {
+	defer t.wg.Done()
+	defer t.stats.readerStopped.Store(true)
+	for {
+		frame := make([]byte, t.link.MTU())
+		n, err := t.Read(frame)
 		if err != nil || n <= 0 {
 			return
 		}
@@ -134,8 +200,11 @@ func (t *vpnTun) receive() {
 		default:
 			continue
 		}
-		if t.stats != nil {
-			t.stats.up.Add(uint64(n))
+		if t.memory != nil {
+			if _, err := t.memory.Write(frame[:n]); err != nil {
+				return
+			}
+			continue
 		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame[:n])})
 		t.link.InjectInbound(proto, pkt)
@@ -151,6 +220,8 @@ func (t *vpnTun) Close() error {
 		_ = unix.Close(t.wake[1])
 		t.wg.Wait()
 		t.link.Close()
+		t.readMu.Lock()
+		defer t.readMu.Unlock()
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		err = errors.Join(unix.Close(t.wake[0]), unix.Close(t.fd))
@@ -182,8 +253,18 @@ func (*platform) ClearDNSCache()                                                
 func (*platform) RequestPermissionForWIFIState() error                                    { return errors.ErrUnsupported }
 func (*platform) ReadWIFIState(context.Context) adapter.WIFIState                         { return adapter.WIFIState{} }
 func (*platform) SystemCertificates() []string                                            { return nil }
-func (*platform) UsePlatformConnectionOwnerFinder() bool                                  { return false }
-func (*platform) FindConnectionOwner(*adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
+
+// The router may choose a searcher before OpenInterface. Never fall back
+// to guessing process ownership with a desktop Linux socket searcher.
+func (*platform) UsePlatformConnectionOwnerFinder() bool { return true }
+func (p *platform) FindConnectionOwner(q *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
+	if q != nil && p.input >= 0 && p.input == p.output {
+		name := p.owner.lookup(p.addresses, q.IpProtocol, q.SourceAddress, q.SourcePort, q.DestinationAddress, q.DestinationPort)
+		if name != "" {
+			// A bundle identifies the application. Do not query an OS account.
+			return &adapter.ConnectionOwner{UserId: -1, PackageNames: []string{ownerToken(name)}}, nil
+		}
+	}
 	return nil, errors.ErrUnsupported
 }
 func (*platform) UsePlatformWIFIMonitor() bool                 { return false }

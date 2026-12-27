@@ -10,12 +10,12 @@ import (
 
 // Treat every subscription as private, including tokens embedded in a path.
 // This call runs in the foreground app, where the system VPN still applies.
-func HarmonyProfileFetch(link, agent, auth, hwid string) (*FetchUrlResponse, error) {
+func HarmonyProfileFetch(parent context.Context, link, agent, auth, hwid string) (*FetchUrlResponse, error) {
 	link, err := subscriptionTarget(link)
 	if err != nil {
 		return nil, http.ErrNotSupported
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 18*time.Second)
 	defer cancel()
 	var headers []*HttpHeader
 	for name, value := range map[string]string{"Authorization": auth, "X-Hwid": hwid} {

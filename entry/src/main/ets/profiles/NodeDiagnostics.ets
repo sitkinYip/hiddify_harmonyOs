@@ -1,3 +1,13 @@
+export function warningLabel(reason: string): string {
+  switch (reason) {
+    case 'plaintext': return '明文传输';
+    case 'no_cipher': return '未加密';
+    case 'weak_cipher': return '加密算法较弱';
+    case 'tls_insecure': return '已跳过 TLS 证书校验';
+    default: return reason ? '安全性较低' : '';
+  }
+}
+
 export interface NodeAddress {
   ip: string;
   country: string;
@@ -25,6 +35,7 @@ export interface NodeInfo {
   server: NodeAddress;
   exit: NodeAddress;
   warning: string;
+  reason?: string;
   upgrade: string;
   removeAt: number;
   failure: string;

@@ -1,6 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
-import { copyProfileText, exportProfileFile, profileQr, shareProfileText } from '../profiles/ProfileOutput';
+import { compactQrText, copyProfileText, exportProfileFile, profileFilename, profileQr, profileShareLink, shareProfileText,
+  shareTextFile } from '../profiles/ProfileOutput';
 import { HdyChoice } from '../settings/SettingsWidgets';
 import { actionLabel } from './HdyActions';
 import { HdyTvTransfer } from './HdyTvTransfer';
@@ -15,6 +16,7 @@ export struct HdyProfileShare {
   @Prop sealedOnly: boolean = false;
   @State private secure: boolean = false;
   @State private encoded: string = '';
+  @State private compressedQr: boolean = false;
   @State private link: boolean = true;
   @State private television: boolean = false;
   @State private bitmap: image.PixelMap | undefined = undefined;
@@ -38,22 +40,39 @@ export struct HdyProfileShare {
     old?.release().catch((): void => {});
   }
 
+  private sourceText(): string {
+    return this.sealedOnly ? this.source : profileShareLink(this.source, this.name);
+  }
+
   private text(): string {
     if (this.secure) {
       return this.encoded;
     }
-    return this.link ? this.source : this.content;
+    return this.link ? this.sourceText() : this.content;
   }
 
-  private async renderQr(): Promise<void> {
+  private async renderQr(shorter: string = ''): Promise<void> {
     const ticket = ++this.generation;
     this.releaseQr();
     this.qrError = '';
+    this.compressedQr = false;
     if (!this.text()) {
       return;
     }
     try {
-      const result = await profileQr(this.text());
+      const shown = this.secure || this.sealedOnly ? this.text() : compactQrText(this.text());
+      let result: image.PixelMap;
+      try {
+        result = await profileQr(shown);
+      } catch (reason) {
+        if (!shorter || ticket !== this.generation) {
+          throw reason as Error;
+        }
+        result = await profileQr(shorter);
+        if (ticket === this.generation) {
+          this.compressedQr = true;
+        }
+      }
       if (ticket !== this.generation) {
         result.release().catch((): void => {});
         return;
@@ -84,6 +103,8 @@ export struct HdyProfileShare {
         if (await exportProfileFile(host, this.text())) {
           message = '已保存配置文件';
         }
+      } else if (action === 'send-file') {
+        await shareTextFile(host, this.text(), profileFilename(this.text()));
       } else {
         await shareProfileText(host, this.text(), this.link && !this.secure);
       }
@@ -122,7 +143,7 @@ export struct HdyProfileShare {
 
   @Builder
   tvSheet() {
-    HdyTvTransfer({ source: this.source, onBack: (): void => { this.television = false; } })
+    HdyTvTransfer({ source: this.sourceText(), onBack: (): void => { this.television = false; } })
   }
 
   @Builder
@@ -155,7 +176,10 @@ export struct HdyProfileShare {
           .borderRadius(22)
           .backgroundColor(Color.White)
         }
-        Text(this.sealedOnly ? '只分享原始密文，接收方仍需匹配原公钥。' :
+    if (this.compressedQr) {
+      Text('二维码使用压缩编码').fontSize(14).fontColor($r('app.color.ui_secondary'))
+    }
+    Text(this.sealedOnly ? '只分享原始密文，接收方仍需匹配原公钥。' :
           this.secure ? '请单独告知接收方所需的密码。' :
           this.nodeOnly ? '分享内容包含节点及其依赖，可能含密码和密钥。请只发给信任的人。' :
           this.link ? '链接可能包含订阅凭据，请只分享给信任的人。' :
@@ -189,12 +213,12 @@ export struct HdyProfileShare {
             dragBar: true,
             backgroundColor: $r('app.color.ui_background')
           })
-        } else if (!this.link || this.secure) {
-          Row() {
-            this.actionButton('file', '保存到文件', this.text().length > 256 * 1024)
-          }
-          .width('100%')
         }
+    Row({ space: 12 }) {
+      this.actionButton('file', '保存到文件', false)
+      this.actionButton('send-file', '分享文件', this.text().length > 256 * 1024)
+    }
+    .width('100%')
         if (this.action) {
           LoadingProgress().width(24).height(24).color($r('app.color.ui_accent'))
         }
@@ -235,11 +259,11 @@ export struct HdyProfileShare {
           }
         }).enabled(!this.action)
         if (this.secure) {
-          HdyShareOptions({ content: this.link ? this.source : this.content, sealedOnly: this.sealedOnly,
-            onResult: (value: string): void => {
+          HdyShareOptions({ content: this.link ? this.sourceText() : this.content, sealedOnly: this.sealedOnly,
+            onResult: (value: string, shorter?: string): void => {
               if (this.secure && this.encoded !== value) {
                 this.encoded = value;
-                this.renderQr();
+                this.renderQr(shorter);
               }
             } }).enabled(!this.action)
         }

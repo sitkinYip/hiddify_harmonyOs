@@ -95,6 +95,8 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 }
 
 type proxySet struct {
+	manager     adapter.OutboundManager
+	owner       *ownerBinding
 	chain       *controller
 	secondary   bool
 	rulePools   map[string]*rulePool
@@ -119,7 +121,12 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	offline := fd < 0 && fd != proxyOnlyFD
 	if offline {
 		if options.usesProvider() {
-			return nil, unsupportedMode
+			if code := options.validateProvider(); code != ok {
+				return nil, code
+			}
+			if options.fixedProvider() {
+				return nil, unsupportedMode
+			}
 		}
 		selected = -1
 	}
@@ -132,13 +139,24 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	}
 	ctx, cancel := context.WithCancel(libbox.BaseContext(nil))
 	s := &session{cancel: cancel, stats: &traffic{}}
+	if !offline && options.MemoryLimit {
+		s.resetBudget = limitRuntimeMemory()
+	}
 	defer func() {
 		if s.proxies == nil {
 			_ = s.close()
 		}
 	}()
 	ctx = filemanager.WithDefault(ctx, dir, dir, os.Getuid(), os.Getgid())
-	ctx = service.ContextWith[adapter.PlatformInterface](ctx, &platform{input: fd, output: fd, stats: s.stats})
+	device := &platform{input: fd, output: fd, stats: s.stats, stackName: options.TunImplementation}
+	var owner *ownerBinding
+	if !offline && len(options.ownerPackages()) != 0 {
+		owner = currentOwner.Load()
+		if owner == nil || fd < 0 {
+			return nil, badRequest
+		}
+	}
+	ctx = service.ContextWith[adapter.PlatformInterface](ctx, device)
 	ctx = service.ContextWith[adapter.DialObserver](ctx, s.stats)
 	registry, valid := service.FromContext[adapter.DNSTransportRegistry](ctx).(*dns.TransportRegistry)
 	if !valid {
@@ -150,6 +168,11 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	}
 	rulesCtx, releaseRules := context.WithCancel(ctx)
 	s.releaseRules = releaseRules
+	s.releaseTunnel = func() {
+		if device.afterClose != nil {
+			device.afterClose()
+		}
+	}
 	cfg, code := buildProxy(rulesCtx, nodes, options, plan, offline, dir)
 	if code != ok {
 		return nil, code
@@ -162,6 +185,14 @@ func startProxy(fd int, nodes []option.Outbound, dir string, options settings, s
 	}
 	live, code := launchProxy(ctx, s, cfg, options, plan)
 	if code == ok {
+		if owner != nil && (owner != device.owner || owner != currentOwner.Load()) {
+			_ = live.close()
+			return nil, badRequest
+		}
+		live.proxies.owner = owner
+		if device.afterStart != nil {
+			device.afterStart()
+		}
 		live.proxies.endpoints = cfg.Endpoints
 		live.proxies.logins = plan.logins
 	}
@@ -197,11 +228,8 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 	}
 	manager := instance.Outbound()
 	target := nodeTag(initial)
-	if options.fixedProvider() {
-		target = options.providerTag()
-	}
 	main := manager.Default()
-	if plan.group != nil && options.ChainStatus == config.ChainStatusExtraSecurity {
+	if (plan.group != nil || options.fixedProvider()) && options.ChainStatus == config.ChainStatusExtraSecurity {
 		// In this direction the terminal route is the second selector. Its
 		// members all dial through the private main selector, never direct.
 		if main == nil || main.Tag() != selectedTag {
@@ -218,6 +246,7 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 		return nil, startFailed
 	}
 	p := &proxySet{initial: initial, preferred: plan.preferred, selector: selector, router: instance.Router(), dns: resolver, out: make([]adapter.Outbound, len(plan.blocked))}
+	p.manager = manager
 	p.keep = plan.keep
 	p.rulePools = options.pools
 	if group, found := manager.Outbound(balanceTag); found {
@@ -245,7 +274,10 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 		p.out[i] = out
 	}
 	if options.fixedProvider() {
-		p.out[initial] = p.provider
+		exit, valid := manager.Default().(*group.Selector)
+		if !valid || !exit.SelectOutbound(options.providerTag()) || exit.Selected("tcp") != p.provider {
+			return nil, badChain
+		}
 	}
 	for _, pool := range p.rulePools {
 		if pool.options == nil {

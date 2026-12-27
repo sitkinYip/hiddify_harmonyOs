@@ -3,8 +3,10 @@ import { process, util } from '@kit.ArkTS';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { NoticeStyle } from '../notifications/TransferTask';
 import { TunnelNotice } from '../notifications/TunnelNotice';
 import { HttpsProbe, TunnelStats } from './HttpsProbe';
+import { VpnIncidents } from './VpnIncidents';
 import { NodeClient } from './NodeCommands';
 import { LocalProxy } from './LocalProxy';
 import { onProxyExit } from './VpnChannel';
@@ -42,7 +44,18 @@ function observeAuthorization(receive: (granted: boolean) => void): void {
 export class VpnController {
   proxyMode?: () => boolean;
   onTraffic?: (up: number, down: number) => void;
+  readonly incidents: VpnIncidents = new VpnIncidents();
   private readonly notice: TunnelNotice = new TunnelNotice();
+  private style: NoticeStyle = { speed: true, names: '' };
+
+  set noticeStyle(value: NoticeStyle) {
+    this.style = value;
+    this.notice.style = value;
+    if (this.local) {
+      this.local.noticeStyle = value;
+    }
+  }
+
   private notifyEnabled: boolean = false;
   private noticeHold: boolean = false;
   private notifiedSession: string = '';
@@ -67,7 +80,6 @@ export class VpnController {
   private systemDns: boolean = false;
   private onChange: (state: VpnState, detail: string) => void;
   private onStats?: (up: number, down: number) => void;
-  private stats: TunnelStats = { up: 0, down: 0, answered: 0 };
   private filesDir: string = '';
   private state: VpnState = VpnState.Idle;
   private bundle: string = '';
@@ -75,30 +87,36 @@ export class VpnController {
   private subscriber?: commonEventManager.CommonEventSubscriber;
   private authorization?: (granted: boolean) => void;
   private ownerChallenge: string = '';
+  private cardStart: boolean = false;
   private probe?: HttpsProbe;
   private checkingStart: boolean = false;
   private providerPending: boolean = false;
   private routeKey: string = '';
   private deadline: number = -1;
   private heartbeat: number = -1;
+  private peerCheck: number = -1;
+  private peerMarker: string = '';
   private generation: number = 0;
   private stopReason: string = '';
   private restartSession: string = '';
   private guard: boolean = false;
   private queued: string = '';
-  private waitingReload: boolean = false;
+  private waitingReload: string = '';
+  private reloadRetry: number = -1;
   private awaitingBlock: boolean = false;
   private unanswered: number = 0;
 
   constructor(onChange: (state: VpnState, detail: string) => void, onStats?: (up: number, down: number) => void) {
     this.onChange = onChange;
     this.onStats = onStats;
+    this.notice.onRemoved = (): void => this.incidents.noticeLost();
   }
 
   async attach(context: common.UIAbilityContext): Promise<void> {
     this.context = context;
     this.bundle = context.applicationInfo.name;
     this.filesDir = context.filesDir;
+    this.incidents.open(this.filesDir);
     if (this.subscriber) {
       this.query();
       return;
@@ -146,7 +164,7 @@ export class VpnController {
     this.foreground = true;
   }
 
-  async connect(): Promise<void> {
+  async connect(fromCard: boolean = false): Promise<void> {
     if (!this.canStart()) {
       return;
     }
@@ -165,10 +183,14 @@ export class VpnController {
     const session = util.generateRandomUUID();
     this.cancelLoginRetry();
     this.session = session;
+    this.cardStart = fromCard;
     this.change(VpnState.Starting);
-    this.deadline = setTimeout(() => this.requestStop('等待 VPN 授权超时，请重试'), 180000);
+    // A headless card has no authorization page or cancel button. A late
+    // grant must never revive a request after this deadline.
+    this.deadline = setTimeout(() => this.requestStop(fromCard ?
+      '卡片启动超时，请在应用内确认 VPN 授权' : '等待 VPN 授权超时，请重试'), fromCard ? 15000 : 180000);
     try {
-      await holdOwner(this.filesDir, session);
+      await holdOwner(this.filesDir, session, (): void => this.verifyPeer(session));
       if (session !== this.session || this.state !== VpnState.Starting) {
         releaseOwner(session);
         return;
@@ -195,6 +217,7 @@ export class VpnController {
     const session = util.generateRandomUUID();
     this.session = session;
     const local = new LocalProxy(context, session);
+    local.noticeStyle = this.style;
     this.local = local;
     local.onRules = (): void => {
       if (this.local === local) {
@@ -314,9 +337,7 @@ export class VpnController {
     if ((this.state === VpnState.Starting || this.state === VpnState.Reloading) &&
       this.checkingStart && !this.awaitingBlock) {
       this.queued = '';
-      this.startReload();
-      this.waitingReload = true;
-      notify(this.bundle, COMMAND, session, Signal.Reload, 'replace');
+      this.requestReload(true);
     } else {
       this.reload(true);
     }
@@ -350,10 +371,25 @@ export class VpnController {
       this.change(VpnState.Reloading);
       this.applyLocal(this.local, replace);
     } else {
-      this.startReload();
-      this.waitingReload = true;
-      notify(this.bundle, COMMAND, this.session, Signal.Reload, replace ? 'replace' : 'policy');
+      this.requestReload(replace);
     }
+  }
+
+  private requestReload(replace: boolean): void {
+    this.startReload();
+    const marker = util.generateRandomUUID();
+    const session = this.session;
+    const policy = replace ? 'replace' : 'policy';
+    this.waitingReload = marker;
+    // Retry a lost command once. The extension coalesces duplicate markers.
+    clearTimeout(this.reloadRetry);
+    this.reloadRetry = setTimeout(() => {
+      if (this.session === session && marker === this.waitingReload && this.state === VpnState.Reloading &&
+        !this.awaitingBlock) {
+        notify(this.bundle, COMMAND, session, Signal.Reload, policy, marker);
+      }
+    }, 1200);
+    notify(this.bundle, COMMAND, session, Signal.Reload, policy, marker);
   }
 
   private startReload(): void {
@@ -407,7 +443,7 @@ export class VpnController {
     }
   }
 
-  private visibility(visible: boolean): void {
+  visibility(visible: boolean): void {
     if (this.foreground === visible) {
       return;
     }
@@ -442,7 +478,8 @@ export class VpnController {
     if (phase === Signal.RequestOwner) {
       // Only a live connect() after holdOwner() may answer. A re-attached
       // page or a late authorization following cancellation has no claim.
-      if (this.foreground && this.session && this.state === VpnState.Starting && this.authorization &&
+      // Only the authenticated card command may start without a window.
+      if ((this.foreground || this.cardStart) && this.session && this.state === VpnState.Starting && this.authorization &&
         awaitingAuthorization === this.authorization && validVpnId(id)) {
         this.ownerChallenge = id;
         notify(this.bundle, COMMAND, id, Signal.ConfirmOwner, this.session + ':' + process.pid);
@@ -462,6 +499,24 @@ export class VpnController {
     if (id !== this.session) {
       return;
     }
+    if (phase === Signal.PeerAck) {
+      if (this.peerMarker && message.parameters?.['detail'] === this.peerMarker) {
+        clearTimeout(this.peerCheck);
+        this.peerMarker = '';
+      }
+      return;
+    }
+    // Ready may precede or replace a lost Reloading event. A delayed
+    // response from the previous route cannot validate this reload.
+    if (this.waitingReload && (ready || phase === Signal.Reloading)) {
+      if (message.parameters?.['marker'] !== this.waitingReload) {
+        return;
+      }
+      clearTimeout(this.reloadRetry);
+      if (ready) {
+        this.waitingReload = '';
+      }
+    }
     this.unanswered = 0;
     if (phase === Signal.NodeResult) {
       this.nodes.receive(message.parameters?.['detail'] as string);
@@ -474,6 +529,14 @@ export class VpnController {
         this.onVpnLogin?.(message.parameters?.['detail'] as string, id);
       }
     } else if (phase === Signal.Stats) {
+      // Stats are emitted only by a live Ready core. If a one-shot Ready
+      // event was lost, recover its full policy before probing. A sample
+      // alone is never sufficient evidence of a working tunnel.
+      if ((this.state === VpnState.Starting || this.state === VpnState.Reloading) &&
+        !this.checkingStart && !this.awaitingBlock) {
+        hilog.info(0, 'Hiddify', 'Startup querying missed ready');
+        this.query();
+      }
       if (this.state !== VpnState.Stopping && this.state !== VpnState.Unconfirmed) {
         this.updateStats(message.parameters?.['detail'] as string);
       }
@@ -491,7 +554,7 @@ export class VpnController {
     } else if (phase === Signal.Blocked) {
       this.guard = true;
       this.awaitingBlock = false;
-      this.waitingReload = false;
+      this.waitingReload = '';
       this.checkingStart = false;
       clearTimeout(this.deadline);
       this.cancelCheck();
@@ -503,23 +566,28 @@ export class VpnController {
       if (this.state !== VpnState.Reloading) {
         this.startReload();
       }
-      this.waitingReload = false;
       this.providerProgress(message.parameters?.['detail'] as string);
     } else if ((this.state === VpnState.Starting || this.state === VpnState.Reloading) &&
       !this.checkingStart && !this.awaitingBlock && !this.waitingReload) {
       if (phase === Signal.Awaiting) {
         const challenge = message.parameters?.['detail'] as string | undefined;
-        if (challenge && (challenge !== this.ownerChallenge || !this.foreground)) {
+        if (challenge && (challenge !== this.ownerChallenge || (!this.foreground && !this.cardStart))) {
           return;
         }
-        this.releaseObserver();
-        this.armStartTimeout();
+        if (this.authorization) {
+          this.releaseObserver();
+          this.armStartTimeout();
+        }
         notify(this.bundle, COMMAND, id, Signal.Activate, typeof challenge === 'string' ? challenge : '');
       } else if (phase === Signal.Starting) {
         this.providerProgress(message.parameters?.['detail'] as string);
       } else if (ready) {
         this.providerOffer = '';
+        this.cardStart = false;
         this.checkingStart = true;
+        if (!this.foreground) {
+          notify(this.bundle, COMMAND, id, Signal.Visibility, 'hidden');
+        }
         this.armStartTimeout(phase === Signal.AutoReady);
         const detail = message.parameters?.['detail'] as string;
         const parts: string[] = typeof detail === 'string' ? detail.split(':') : [];
@@ -675,7 +743,6 @@ export class VpnController {
       const next = JSON.parse(detail) as TunnelStats;
       if (Number.isFinite(next.up) && Number.isFinite(next.down) && Number.isFinite(next.answered) &&
         next.up >= 0 && next.down >= 0 && next.answered >= 0) {
-        this.stats = next;
         this.onTraffic?.(next.up, next.down);
         if (this.notifiedSession === this.session) {
           this.notice.sample(next.up, next.down);
@@ -710,6 +777,29 @@ export class VpnController {
     this.flushChanges();
   }
 
+  // Background pages have no periodic heartbeat. A peer close can also
+  // precede an orderly shutdown, so first check the independent event
+  // channel. A response from this session cancels the pending check.
+  private verifyPeer(session: string, retry: boolean = false): void {
+    if (!session || this.session !== session || this.state === VpnState.Stopping) {
+      return;
+    }
+    clearTimeout(this.peerCheck);
+    this.peerMarker = util.generateRandomUUID();
+    this.query(this.peerMarker);
+    this.peerCheck = setTimeout((): void => {
+      if (session !== this.session || this.state === VpnState.Stopping) {
+        return;
+      }
+      if (!retry) {
+        this.verifyPeer(session, true);
+        return;
+      }
+      this.unanswered = 3;
+      this.requestStop('VPN 扩展连接已中断，请重试');
+    }, 2000);
+  }
+
   private watchExtension(): void {
     clearInterval(this.heartbeat);
     if (!this.foreground) {
@@ -719,6 +809,7 @@ export class VpnController {
       // A suspended UI may resume after minutes. Count unanswered requests
       // rather than stopping a healthy tunnel based on elapsed wall time.
       if (this.unanswered >= 3 && this.state !== VpnState.Unconfirmed) {
+        hilog.warn(0, 'Hiddify', 'Heartbeat missed three replies');
         this.requestStop('VPN 扩展无响应，请重试');
       } else {
         this.unanswered = Math.min(3, this.unanswered + 1);
@@ -727,8 +818,8 @@ export class VpnController {
     }, 10000);
   }
 
-  private query(): void {
-    notify(this.bundle, COMMAND, this.session, Signal.Query);
+  private query(marker: string = ''): void {
+    notify(this.bundle, COMMAND, this.session, Signal.Query, this.foreground ? 'visible' : 'hidden', marker);
   }
 
   private requestStatus(): void {
@@ -767,7 +858,7 @@ export class VpnController {
         this.requestStatus();
       } else {
         notify(this.bundle, COMMAND, this.session, Signal.Fault);
-        this.deadline = setTimeout(() => this.query(), 5000);
+        this.confirmBlock(this.session, 0);
       }
       this.watchExtension();
       return;
@@ -779,6 +870,22 @@ export class VpnController {
     // Fault returns an explicit failure on Closed. A normal system teardown
     // or revocation returns an empty detail and cannot authorize a retry.
     notify(this.bundle, COMMAND, this.session, failedCheck ? Signal.Fault : Signal.Stop, reason ? 'checkLogin' : '');
+  }
+
+  // A card has no foreground heartbeat. A missed Fault or Blocked
+  // must not leave an unverified route spinning indefinitely.
+  private confirmBlock(session: string, attempts: number): void {
+    this.deadline = setTimeout(() => {
+      if (!this.awaitingBlock || this.session !== session || this.state === VpnState.Stopping) {
+        return;
+      }
+      if (attempts >= 2) {
+        this.change(VpnState.Unconfirmed, 'VPN 扩展无响应，请检查系统 VPN 状态');
+      } else {
+        this.confirmBlock(session, attempts + 1);
+      }
+      this.requestStatus();
+    }, 5000);
   }
 
   private waitForClose(): void {
@@ -876,6 +983,12 @@ export class VpnController {
   }
 
   private change(state: VpnState, detail: string = ''): void {
+    if (this.state !== state) {
+      if (state === VpnState.Failed || state === VpnState.Unconfirmed) {
+        this.incidents.failure(detail);
+      }
+      hilog.info(0, 'Hiddify', 'VPN state=%{public}d foreground=%{public}d', state, this.foreground ? 1 : 0);
+    }
     this.state = state;
     if (state === VpnState.Blocked || state === VpnState.Failed || state === VpnState.Idle) {
       this.stopNotice();
@@ -890,8 +1003,9 @@ export class VpnController {
     if (release && this.session) {
       releaseOwner(this.session);
     }
-    this.stats = { up: 0, down: 0, answered: 0 };
     this.onStats?.(0, 0);
+    clearTimeout(this.peerCheck);
+    this.peerMarker = '';
     clearTimeout(this.deadline);
     clearInterval(this.heartbeat);
     this.releaseObserver();
@@ -900,9 +1014,11 @@ export class VpnController {
     this.netRevision = 0;
     this.checkingStart = false;
     this.providerPending = false;
-    this.waitingReload = false;
+    clearTimeout(this.reloadRetry);
+    this.waitingReload = '';
     this.awaitingBlock = false;
     this.ownerChallenge = '';
+    this.cardStart = false;
     this.guard = false;
     this.queued = '';
     this.routeKey = '';

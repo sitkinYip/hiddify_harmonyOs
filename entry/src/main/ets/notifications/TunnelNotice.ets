@@ -4,7 +4,7 @@ import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { listen, unlisten } from '../vpn/VpnChannel';
-import { TransferTask } from './TransferTask';
+import { noticeTitle, NoticeStyle, TransferTask } from './TransferTask';
 
 const ID = 26213;
 
@@ -29,8 +29,12 @@ function size(bytes: number): string {
   return (bytes / 1048576).toFixed(1) + ' MB';
 }
 
-// Keep lock-screen content independent of the selected profile, host and URL.
 export class TunnelNotice {
+  onRemoved?: () => void;
+  set style(value: NoticeStyle) {
+    this.transfer.style = value;
+  }
+
   private bundle: string = '';
   private published: boolean = false;
   private next: number = 0;
@@ -75,6 +79,7 @@ export class TunnelNotice {
     }
     this.hiddenSession = this.session;
     hilog.info(0, 'Hiddify', 'Notice hidden');
+    this.onRemoved?.();
     this.close();
   }
 
@@ -184,8 +189,8 @@ export class TunnelNotice {
           actionButtons: this.hold ? undefined : [{ title: '断开连接', wantAgent: this.stopAgent }],
           content: {
             notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-            normal: { title: (this.proxy ? '本地代理' : 'VPN') + ' · ↑ ' + size(tx) + '/s   ↓ ' + size(rx) + '/s',
-              text: '已上传 ' + size(up) + '    已下载 ' + size(down) }
+            normal: { title: noticeTitle(this.proxy ? '本地代理' : 'VPN', tx, rx, this.transfer.style),
+              text: this.transfer.style?.names || ('已上传 ' + size(up) + '    已下载 ' + size(down)) }
           }
         });
         if (!this.published) {
@@ -197,8 +202,7 @@ export class TunnelNotice {
       const code = (err as BusinessError).code;
       hilog.warn(0, 'Hiddify', 'Notice publish failed code=%{public}d', code ?? 0);
       if (code === 1600007 && this.published) {
-        this.hiddenSession = this.session;
-        this.bundle = '';
+        this.removed(this.event);
       } else if (!this.stopAgent || [401, 1600004, 1600005, 1600014, 1600020].includes(code)) {
         this.bundle = '';
       } else {

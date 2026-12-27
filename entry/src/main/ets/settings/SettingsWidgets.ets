@@ -1,4 +1,5 @@
 import { uiMaterial } from '@kit.ArkUI';
+import { tapFeedback } from '../components/TapFeedback';
 import { nodeMaterial } from '../components/Material';
 
 export const EGRESS: string[] = ['proxy', 'direct', 'block'];
@@ -105,15 +106,10 @@ export struct HdySetting {
     .padding({ left: 4, right: 4, top: 10, bottom: 10 })
     .borderRadius(16)
     .backgroundColor(this.pressed ? $r('app.color.ui_surface') : Color.Transparent)
-    .animation({ duration: this.pressed ? 70 : 170, curve: Curve.EaseOut })
-    .onTouch((event: TouchEvent): void => {
-      if (event.type !== TouchType.Move) {
-        this.pressed = event.type === TouchType.Down;
-      }
-    })
     .accessibilityText(this.label + (this.switchRow ? (this.checked ? '，已开启' : '，已关闭') : '') +
       (this.summary ? '，' + this.summary : ''))
     .onClick((): void => {
+      tapFeedback(this.getUIContext(), (active: boolean): void => { this.pressed = active; });
       if (this.switchRow) {
         this.onSwitch(!this.checked);
       } else {

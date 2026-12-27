@@ -4,10 +4,16 @@ import { ProtocolField } from '../profiles/ProtocolSchema';
 const TITLES: Record<string, string> = {
   'wireguard': 'WireGuard', 'openvpn-client': 'OpenVPN', 'sstp-client': 'SSTP',
   'vless': 'VLESS', 'vmess': 'VMess', 'trojan': 'Trojan', 'shadowsocks': 'Shadowsocks', 'hysteria2': 'Hysteria 2',
-  'tuic': 'TUIC', 'anytls': 'AnyTLS', 'hysteria': 'Hysteria', 'snell': 'Snell', 'socks': 'SOCKS', 'http': 'HTTP'
+  'tuic': 'TUIC', 'anytls': 'AnyTLS', 'hysteria': 'Hysteria', 'snell': 'Snell', 'socks': 'SOCKS', 'http': 'HTTP',
+  'ssh': 'SSH', 'shadowtls': 'ShadowTLS', 'juicity': 'Juicity', 'trusttunnel': 'TrustTunnel', 'mieru': 'Mieru',
+  'awg': 'AmneziaWG (AWG)'
 };
 
 const LABELS: Record<string, string> = {
+  'user': '用户名', 'host_key': '主机公钥', 'private_key_passphrase': '私钥口令', 'host_key_algorithms': '主机密钥算法',
+  'client_version': '客户端版本', 'mac': '消息认证算法', 'kex_algorithm': '密钥交换算法', 'portBindings': '端口绑定',
+  'handshake_mode': '握手方式', 'multiplexing': '多路复用', 'health_check': '健康检查', 'underlay': '独立 UDP',
+  'pinned_certchain_sha256': '证书链 SHA-256', 'quic_congestion_control': 'QUIC 拥塞控制', 'awg': 'AmneziaWG 参数',
   'detour': '前置节点名称', 'address': '接口地址', 'private_key': '私钥', 'peers': '对端',
   'servers': '服务器列表', 'workers': '工作线程', 'mtu': 'MTU', 'auth_methods': '认证方式',
   'data_ciphers': '数据加密方式', 'eap_tls': 'EAP-TLS',
@@ -97,7 +103,7 @@ function placeholder(field: ProtocolField): string {
 }
 
 function inputType(field: ProtocolField): InputType {
-  if (/(password|auth[-_]?str|auth|uuid|psk|userkey|token|secrets|private_key)$/.test(field.key)) {
+  if (/(password|auth[-_]?str|auth|uuid|psk|userkey|token|secrets|private_key|private_key_passphrase)$/.test(field.key)) {
     return InputType.Password;
   }
   return field.kind === 'number' ? InputType.Number : InputType.Normal;
@@ -114,16 +120,20 @@ function options(values: string[], names: boolean = false): SelectOption[] {
 export struct HdyProtocolForm {
   form: ProtocolDraft = new ProtocolDraft();
   onSource?: () => void;
+  onPicking?: (active: boolean) => void;
   @State private protocol: string = 'vless';
   @State private groups: string[] = [];
   @State private active: string = '基本';
   @State private fields: ProtocolField[] = [];
   @State private preset: number = 0;
+  @State private picking: boolean = false;
+  @State private query: string = '';
   private available: string[] = [];
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
     this.available = this.form.protocols();
+    this.picking = this.form.isNew;
     this.protocol = this.form.protocol;
     this.refresh('基本');
   }
@@ -147,6 +157,61 @@ export struct HdyProtocolForm {
       values.push(text);
     }
     return [''].concat(values);
+  }
+
+  @Builder
+  protocolPicker() {
+    Search({ value: this.query, placeholder: '搜索协议' }).height(46).id('hdy-protocol-search')
+      .onChange((value: string): void => { this.query = value; })
+    List({ space: 6 }) {
+      ForEach(this.available.filter((key: string): boolean =>
+        (key + ' ' + TITLES[key]).toLowerCase().includes(this.query.trim().toLowerCase())), (key: string) => {
+        ListItem() {
+          Row({ space: 10 }) {
+            Text(TITLES[key] || key).layoutWeight(1).fontSize(17).fontColor($r('app.color.ui_text'))
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('16vp').fontColor([$r('app.color.ui_secondary')])
+          }.width('100%').constraintSize({ minHeight: 52 }).padding({ left: 16, right: 16 }).borderRadius(16)
+          .backgroundColor($r('app.color.ui_surface')).id('hdy-protocol-pick-' + key)
+          .onClick((): void => {
+            this.getUIContext().getFocusController().clearFocus();
+            this.form.select(key);
+            this.protocol = this.form.protocol;
+            this.refresh('基本');
+            this.onPicking?.(false);
+            this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, (): void => {
+              this.picking = false;
+            });
+          })
+        }
+      }, (key: string): string => key)
+    }.width('100%').layoutWeight(1).scrollBar(BarState.Off)
+    .transition(TransitionEffect.OPACITY)
+  }
+
+  @Builder
+  stepControls() {
+    Row({ space: 10 }) {
+      Button('上一步').height(44).id('hdy-protocol-prev')
+        .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
+        .onClick((): void => {
+          const index = this.groups.indexOf(this.active);
+          if (index > 0) {
+            this.changeGroup(this.groups[index - 1]);
+          } else {
+            this.query = '';
+            this.picking = true;
+            this.onPicking?.(true);
+          }
+        })
+      Blank()
+      Text((this.groups.indexOf(this.active) + 1) + ' / ' + this.groups.length)
+        .fontSize(14).fontColor($r('app.color.ui_secondary'))
+      if (this.groups.indexOf(this.active) < this.groups.length - 1) {
+        Button('下一步').height(44).id('hdy-protocol-next')
+          .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
+          .onClick((): void => this.changeGroup(this.groups[this.groups.indexOf(this.active) + 1]))
+      }
+    }.width('100%')
   }
 
   @Builder
@@ -283,10 +348,15 @@ export struct HdyProtocolForm {
     }
   }
 
-  build() {
+  @Builder
+  editor() {
     Column({ space: 8 }) {
       this.protocolRow()
       this.groupRow()
+      if (this.protocol === 'ssh' && this.active === '基本') {
+        Text('请向管理员核实主机公钥，连接时将校验服务器身份。').fontSize(14)
+          .fontColor($r('app.color.ui_secondary')).width('100%')
+      }
       Scroll(this.scroller) {
         Column({ space: 14 }) {
           ForEach(this.fields, (item: ProtocolField) => {
@@ -301,8 +371,21 @@ export struct HdyProtocolForm {
       .scrollBar(BarState.Off)
       .width('100%')
       .layoutWeight(1)
+      if (this.form.isNew) {
+        this.stepControls()
+      }
     }
     .width('100%')
     .height('100%')
+  }
+
+  build() {
+    Column({ space: 8 }) {
+      if (this.picking) {
+        this.protocolPicker()
+      } else {
+        this.editor()
+      }
+    }.width('100%').height('100%')
   }
 }

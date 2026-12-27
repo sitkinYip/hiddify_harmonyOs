@@ -1,5 +1,7 @@
 import { bundleManager, common, ConfigurationConstant } from '@kit.AbilityKit';
 import { vibrator } from '@kit.SensorServiceKit';
+import { NodeCatalog } from '../profiles/ProfileStore';
+import { tunnelRouteKey } from '../settings/TunnelOptions';
 import { HdyLog } from '../components/HdyLog';
 import { appKind, exitLabel, LogReply, SessionEvent } from '../profiles/Journal';
 import { uiMaterial } from '@kit.ArkUI';
@@ -18,7 +20,7 @@ import { HdyConnections } from '../components/HdyConnections';
 import { HdyNodeInfo } from '../components/HdyNodeInfo';
 import { HdyHealth } from '../components/HdyHealth';
 import { activeMember, eligibleDelays, failedPool, FlagInfo, flagFor, InfoReply, rememberFlag, statusDelay } from '../profiles/NodeDiagnostics';
-import { HdyNodeIcon } from '../components/HdyNodeIcon';
+import { HdyHomeNode } from '../components/HdyHomeNode';
 import { nodeLabel } from '../components/NodeRegion';
 import { HdyProfileCard, displaySize } from '../components/HdyProfileCard';
 import { requestNotice } from '../notifications/TunnelNotice';
@@ -26,7 +28,15 @@ import { AppSettings, autoModeLabel, databaseName, defaultSettings, loadSettings
   startSeparateStores, hasOldStores, removeOldStores, SubscriptionIdentity,
   AUTO_MODES, MODE_LABELS, copySettings, hasCustomInterval, defaultCheckInterval, needsTransferConsent,
   transferBudget, validateSettings, validateChainSelection } from '../settings/SettingsStore';
-import { SettingsPage, parentSection } from '../settings/SettingsPage';
+import { SettingsPage } from '../settings/SettingsPage';
+import { registerPreferences } from '../settings/UserPreferences';
+import { parentSection } from '../settings/SettingsNavigation';
+import { setRegionalDns } from '../settings/SettingsStore';
+import { HdyWelcome } from '../settings/HdyWelcome';
+import { CARD_ACTIONS } from '../switchform/SystemActions';
+import { MotionPreference, localizedMode, useEnglish } from '../settings/Experience';
+import { Channel, installedChannel, queryRelease } from '../settings/Distribution';
+import { checkDue } from '../settings/ReleaseInfo';
 import { copyProviderHops, providerValues } from '../settings/ProviderOptions';
 import { scheduledAppLists } from '../settings/AppRecommendations';
 import { suggestionsDue } from '../settings/AppRouting';
@@ -37,23 +47,24 @@ import { NodeSession, NodeView, idleView } from '../profiles/NodeSession';
 import { SpeedPlan } from '../profiles/SpeedPlan';
 import { ProfileDetailsController, HdyProfileDetails } from '../components/HdyProfileDetails';
 import { editorJson } from '../profiles/EditorImport';
-import { HdyProtocolForm } from '../components/HdyProtocolForm';
-import { ProtocolDraft } from '../profiles/ProtocolDraft';
 import { HdyImportOptions } from '../components/HdyImportOptions';
 import { actionLabel } from '../components/HdyActions';
-import { CHECK_MS, isDue, isStale } from '../profiles/ProfileSchedule';
+import { CHECK_MS, isDue, isStale, MAX_INTERVAL_HOURS } from '../profiles/ProfileSchedule';
 import { consumeIncoming, normalizeProfileLink, pickProfiles, ProfileInput, wrappedSubscription,
   scanProfile } from '../profiles/ProfileInputs';
 import { displayProfiles, needsRestart, refreshBatch, savedRow, UpdateRow, updateSummary } from '../profiles/ProfileManagement';
-import { importLabel, nodeReport, profileFailure, skippedNodes } from '../profiles/ProfileReport';
+import { importLabel, nodeReport, profileChallenge, profileFailure, skippedNodes } from '../profiles/ProfileReport';
 import { AUTO_NODE, bestNode, LoginPrompt, ProfileAuth, ProfileStore, VpnHint, VpnProfile } from '../profiles/ProfileStore';
 import { HdyVpnLogin } from '../components/HdyVpnLogin';
 import { ProfileFilter } from '../profiles/ProfileFilter';
-import { profileSource } from '../profiles/Subscription';
+import { profileSource, SubscriptionJob } from '../profiles/Subscription';
+import { FreeEntry } from '../profiles/FreeProfiles';
+import { clearExpiredShares } from '../profiles/ProfileOutput';
 import { subscriptionOrigin } from '../profiles/ProfileOverrides';
 import { VpnController, VpnState } from '../vpn/VpnController';
 import { takeSystemAction } from '../switchform/SystemActions';
 import { desktopSession } from '../switchform/DesktopSession';
+import { cardExtras } from '../switchform/SwitchCards';
 
 enum HdyPanel {
   Add,
@@ -73,18 +84,18 @@ enum HdyCoreState {
   Failed
 }
 
-PersistentStorage.persistProp('hdyProfileOrder', 'newest');
-PersistentStorage.persistProp('hdyFlagStyle', 'bubble');
-PersistentStorage.persistProp('hdyNodeSort', 2);
-PersistentStorage.persistProp('hdyHideInvalid', false);
-PersistentStorage.persistProp('hdyNodeSignal', false);
-PersistentStorage.persistProp('hdySpeedDirection', 'upload');
-PersistentStorage.persistProp('hdySpeedSize', 1);
-PersistentStorage.persistProp('hdySpeedLimit', 20);
+registerPreferences();
 
 @Entry
 @Component
 struct Index {
+  @StorageLink('hdyLanguage') private language: string = 'system';
+  @StorageLink('hdyIntroDone') private introDone: boolean = false;
+  @State private welcoming: boolean = false;
+  @State private motion: boolean = false;
+  private motionPreference: MotionPreference = new MotionPreference();
+  private channel: Channel = Channel.Unconfigured;
+  private checkingVersion: boolean = false;
   @StorageProp('hdyTop') private insetTop: number = 0;
   @StorageProp('hdyBottom') private insetBottom: number = 0;
   @StorageProp('hdyKeyboard') private keyboard: number = 0;
@@ -109,14 +120,22 @@ struct Index {
   @State private config: AppSettings = defaultSettings();
   @State private section: string = '';
   @State private quickSection: string = '';
+  @State private cardView: string = '';
+  @State private editingCard: string = '';
   @State private routeLink: string = '';
   @State private nodeView: NodeView = idleView();
   @State private events: SessionEvent[] = [];
   private eventId: number = 0;
   private logCapacity: number = 1000;
-  @State private protocols: string[] = [];
+  @State private catalog: NodeCatalog = { types: [], warnings: [] };
+  private catalogTicket: number = 0;
+  @State private hopCatalog: NodeCatalog = { types: [], warnings: [] };
   @State private flags: FlagInfo[] = [];
+  @State private observedExit: string = '';
+  private observedMember: number = -1;
   @State private infoIndex: number = -1;
+  @State private infoSecondary: boolean = false;
+  private hopController: NodesController = new NodesController();
   private fromList: boolean = false;
   private lastHop: AppSettings | undefined;
   @State private switching: number = -2;
@@ -134,6 +153,7 @@ struct Index {
   @State private sheetVisible: boolean = false;
   @State private profiles: VpnProfile[] = [];
   @State private inputText: string = '';
+  @State private inputOrigin: string = '';
   @State private inputName: string = '';
   @State private needsUnlock: boolean = false;
   @State private unlockPassword: string = '';
@@ -163,8 +183,16 @@ struct Index {
   @State private picking: boolean = false;
   @State private manual: boolean = false;
   @State private creatingNode: boolean = false;
-  private newNode: ProtocolDraft | undefined;
   @State private freeExpanded: boolean = false;
+  private freeChoice?: FreeEntry;
+  @State private period: number = 0;
+  @State private hours: string = '24';
+  private periodChanged: boolean = false;
+  private download?: SubscriptionJob;
+  @State private requestStatus: string = '';
+  @State private canCancel: boolean = false;
+  @State private showBatch: boolean = false;
+  @State private batchStopped: boolean = false;
   @State private authRequired: boolean = false;
   @State private username: string = '';
   @State private password: string = '';
@@ -196,9 +224,9 @@ struct Index {
   private readonly nodeSurface: uiMaterial.Material | undefined = nodeMaterial();
   private controller: VpnController = desktopSession.controller;
   private connectionChanged = (state: VpnState, detail: string): void => {
-    if (state !== this.vpnStatus || state === VpnState.Connected) {
-      this.record(this.eventMessage(state, detail), state === VpnState.Failed ||
-        (state === VpnState.Connected && !!detail && !detail.includes('正在验证')));
+    if (state !== VpnState.Failed && state !== VpnState.Unconfirmed &&
+      (state !== this.vpnStatus || state === VpnState.Connected)) {
+      this.record(this.eventMessage(state, detail), state === VpnState.Connected && !!detail && !detail.includes('正在验证'));
     }
     if (state === VpnState.Connected && this.vpnStatus === VpnState.Reloading && !detail) {
       this.toast('已应用到当前连接');
@@ -211,6 +239,7 @@ struct Index {
     }
     if (state !== VpnState.Connected || detail.includes('切换')) {
       this.flags = [];
+      this.observedExit = '';
       if (detail.includes('切换') && this.panel === HdyPanel.Info && this.sheetVisible) {
         this.sheetVisible = false;
       }
@@ -239,8 +268,13 @@ struct Index {
 
   private syncDesktop(): void {
     const profile = this.profiles[0];
+    const exit = this.isHopExit() ? this.hopProfile() : undefined;
+    const delay = exit ? (this.hopState.delays?.[this.hopState.active] ?? 0) : this.homeDelay();
+    const feedback = profile && this.outcomeId === profile.id ? (this.outcome > 0 ? 'ok' : 'failed') :
+      (profile && this.refreshingId === profile.id ? 'busy' : '');
     desktopSession.setProfile(profile, this.config.serviceMode === 'proxy' && !this.config.killSwitch,
-      profile ? this.activeLabel() : '');
+      profile && !profile.protectedConfig ? this.activeLabel() : '',
+      cardExtras(this.config, profile, exit, exit ? this.hopName() : '', delay, feedback));
   }
 
   private eventMessage(state: VpnState, detail: string): string {
@@ -324,6 +358,8 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    clearExpiredShares(this.inputContext());
+    this.motionPreference.start((value: boolean): void => { this.motion = value; }, this.visible);
     desktopSession.onChange = this.connectionChanged;
     desktopSession.onStats = this.trafficChanged;
     desktopSession.beforeCard = async (op: string): Promise<boolean> => {
@@ -341,6 +377,7 @@ struct Index {
     this.controller.proxyMode = (): boolean => this.config.serviceMode === 'proxy' && !this.config.killSwitch;
     this.active = true;
     try {
+      this.channel = installedChannel(this.inputContext());
       this.versionName = bundleManager.getBundleInfoForSelfSync(
         bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).versionName;
     } catch {
@@ -351,7 +388,10 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.download?.cancel();
+    this.motionPreference.stop();
     this.controller.onProviderOffer = undefined;
+    this.controller.incidents.onRecord = undefined;
     this.controller.onVpnLogin = undefined;
     this.controller.proxyMode = undefined;
     this.pendingLogin = undefined;
@@ -375,7 +415,7 @@ struct Index {
       this.cancelLogin();
       return true;
     }
-    if (this.sheetVisible && this.panel === HdyPanel.Nodes && this.nodesController.back()) {
+    if (this.sheetVisible && this.panel === HdyPanel.Nodes && (this.nodeGroup === 'hop' ? this.hopController : this.nodesController).back()) {
       return true;
     }
     if (!this.sheetVisible && this.leakTest) {
@@ -422,10 +462,16 @@ struct Index {
           return;
         }
         this.attached = true;
+        const history = this.controller.incidents;
+        this.events = history.rows.concat(this.events.filter((row: SessionEvent): boolean => row.id > 0));
+        history.onRecord = (row: SessionEvent): void => {
+          this.events = [row].concat(this.events.slice(0, this.logCapacity - 1));
+        };
       }
       // Resolve the settings namespace first. A failed startup must not
       // cache an old profile or catalog handle before the recovery choice.
-      this.config = await loadSettings(context);
+      let noPreferences = false;
+      this.config = await loadSettings(context, (): void => { noPreferences = true; });
       this.store = new ProfileStore(context);
       this.theme(this.config.theme);
       this.session = new NodeSession(context, this.store, this.controller, (view: NodeView, selected: string): void => {
@@ -443,6 +489,9 @@ struct Index {
             current.selected = selected;
             this.profiles = this.profiles.slice();
           }
+          if (this.observedExit && this.homeMember() !== this.observedMember) {
+            this.observedExit = '';
+          }
           this.syncDesktop();
         }
       }, (message: string): void => this.notifyFailure(message));
@@ -450,6 +499,12 @@ struct Index {
       await this.reloadProfiles();
       this.storesReady = true;
       this.oldStores = await hasOldStores(context).catch((): boolean => false);
+      // Never infer a fresh install from an absent preference alone. The
+      // settings row, profiles and any legacy database take precedence.
+      this.welcoming = !this.introDone && noPreferences && !this.oldStores && this.profiles.length === 0;
+      if (!this.welcoming) {
+        this.introDone = true;
+      }
     } catch (reason) {
       const inaccessible = (reason as Error)?.message === SETTINGS_UNAVAILABLE;
       this.vpnDetail = inaccessible ? SETTINGS_UNAVAILABLE : '无法加载配置或 VPN 状态，请重试';
@@ -473,6 +528,7 @@ struct Index {
     this.handleSystemAction();
     this.incoming();
     this.scheduleUpdates(1500);
+    this.checkVersion();
     if (this.active && this.coreStatus === HdyCoreState.Ready) {
       this.ruleSchedule.configure(this.inputContext(), this.config, this.visible);
     }
@@ -527,7 +583,7 @@ struct Index {
     if (this.store) {
       this.profiles = await this.store.list();
       await this.pruneRuleChoices();
-      this.protocols = [];
+      this.loadCatalog();
       await this.session?.reset(this.profiles[0]);
       this.syncDesktop();
     }
@@ -559,13 +615,60 @@ struct Index {
     }
   }
 
+  private openCardView(id: string, view: string): void {
+    if (this.sheetVisible || this.vpnPrompt || this.saving || this.writing || this.loginBusy ||
+      (this.section && this.section !== 'cards' && this.section !== 'general' && this.section !== 'about')) {
+      this.toast(this.text('请先完成当前操作', 'Finish the current task first'));
+      return;
+    }
+    this.connections = false;
+    this.leakTest = false;
+    this.networkPage = false;
+    if (view === 'customize') {
+      this.editingCard = id;
+      this.openSetting('cards');
+      return;
+    }
+    this.tab = 0;
+    this.section = '';
+    if (view === 'profiles') {
+      this.showPanel(HdyPanel.Profiles);
+    } else if (view === 'nodes') {
+      this.homeNodeAction(false);
+    } else if (view === 'update') {
+      const profile = this.profiles[0];
+      if (!profile?.remote) {
+        this.showPanel(HdyPanel.Profiles);
+        return;
+      }
+      this.getUIContext().showAlertDialog({
+        title: this.text('更新当前订阅？', 'Update current subscription?'),
+        message: this.vpnStatus === VpnState.Connected ?
+          this.text('节点变更后将重新连接。', 'Changes to proxies will reconnect the tunnel.') : '',
+        primaryButton: { value: this.text('取消', 'Cancel'), action: (): void => {} },
+        secondaryButton: { value: this.text('更新', 'Update'), action: (): void => {
+          if (this.active && this.visible && this.profiles[0]?.id === profile.id && this.profiles[0]?.remote) {
+            this.refreshProfile(profile.id);
+          }
+        } }
+      });
+    } else if (CARD_ACTIONS.includes(view)) {
+      this.showPanel(HdyPanel.Quick);
+      this.cardView = view;
+    }
+  }
+
   private handleSystemAction(): void {
-    if (!this.visible || !this.active || this.coreStatus === HdyCoreState.Loading) {
+    if (this.welcoming || !this.visible || !this.active || this.coreStatus === HdyCoreState.Loading) {
       return;
     }
     const request = takeSystemAction((session: string): boolean => this.controller.noticeMatches(session));
     if (!request || (request.op === 'toggle' && this.lastSystemToggle > 0 &&
       request.time - this.lastSystemToggle < 900)) {
+      return;
+    }
+    if (request.op === 'cardView') {
+      this.openCardView(request.card ?? '', request.view ?? '');
       return;
     }
     this.lastSystemToggle = request.op === 'toggle' ? request.time : 0;
@@ -602,6 +705,8 @@ struct Index {
   }
 
   private pageVisibility(): void {
+    this.motionPreference.display(this.visible);
+    this.checkVersion();
     this.handleSystemAction();
     if (this.visible && this.pendingLogin) {
       this.loginIfNeeded(false);
@@ -614,10 +719,74 @@ struct Index {
     this.session?.display(this.visible, this.sheetVisible && this.panel === HdyPanel.Nodes);
   }
 
+  private async finishWelcome(region: string, language: string): Promise<boolean> {
+    if (!this.welcoming || this.profiles.length || !this.active || !this.storesReady) {
+      return false;
+    }
+    const next = copySettings(this.config);
+    next.routeRegion = region;
+    setRegionalDns(next, region);
+    if (!await this.persistSettings(next)) {
+      return false;
+    }
+    this.language = language;
+    this.introDone = true;
+    this.welcoming = false;
+    this.handleSystemAction();
+    this.incoming();
+    return true;
+  }
+
+  private async checkVersion(): Promise<void> {
+    if (this.channel !== Channel.Community || !this.active || !this.visible || this.welcoming ||
+      !this.storesReady || !this.versionName ||
+      this.checkingVersion || !checkDue(Date.now(), AppStorage.get<number>('hdyReleaseChecked') ?? 0,
+      AppStorage.get<boolean>('hdyAutoUpdate') ?? false)) {
+      return;
+    }
+    this.checkingVersion = true;
+    const beta = AppStorage.get<boolean>('hdyBetaUpdate') ?? false;
+    AppStorage.set<number>('hdyReleaseChecked', Date.now());
+    try {
+      const data = await queryRelease(this.channel, this.versionName, beta);
+      if (!this.active || !AppStorage.get<boolean>('hdyAutoUpdate') ||
+        beta !== AppStorage.get<boolean>('hdyBetaUpdate')) {
+        return;
+      }
+      if (!data || data.tag === AppStorage.get<string>('hdyIgnoredRelease')) {
+        AppStorage.setOrCreate<string>('hdyReleaseResult', '');
+        return;
+      }
+      AppStorage.setOrCreate<string>('hdyReleaseResult', JSON.stringify(data));
+      if (this.visible && !this.sheetVisible && !this.vpnPrompt && !this.section && !this.connections && !this.leakTest) {
+        this.getUIContext().showAlertDialog({
+          title: 'Hiddify ' + data.tag,
+          message: this.text('鸿蒙版有新版本', 'A new HarmonyOS version is available.'),
+          buttons: [
+            { value: this.text('稍后', 'Later'), action: (): void => {} },
+            { value: this.text('跳过此版本', 'Skip version'), action: (): void => {
+              AppStorage.set<string>('hdyIgnoredRelease', data.tag);
+              AppStorage.set<string>('hdyReleaseResult', '');
+            } },
+            { value: this.text('查看更新', 'View release'), action: (): void => this.openSetting('about') }
+          ]
+        });
+      }
+    } catch {
+      // Automatic checks are best effort. The manual check shows failures.
+    } finally {
+      this.checkingVersion = false;
+    }
+  }
+
+  private text(zh: string, en: string): string {
+    return useEnglish(this.language) ? en : zh;
+  }
+
   private theme(name: string): void {
     try {
       const mode = name === 'light' ? ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT :
-        (name === 'dark' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK :
+        (name === 'dark' || name === 'black' ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK :
           ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
       this.getUIContext().getHostContext()?.getApplicationContext().setColorMode(mode);
     } catch {
@@ -667,8 +836,8 @@ struct Index {
   }
 
   private networkOptions(value: AppSettings): string {
-    const exclude = ['theme', 'haptics', 'quickItems', 'userAgent', 'ruleUpdateHours', 'intervalCustom',
-      'killSwitchHold', 'killSwitchInQuickSettings', 'appLists', 'hideLocalProxyOnPick'];
+    const exclude = ['theme', 'haptics', 'noticeSpeed', 'noticeNames', 'quickItems', 'userAgent', 'ruleUpdateHours', 'intervalCustom',
+      'killSwitchHold', 'killSwitchInQuickSettings', 'appLists', 'hideLocalProxyOnPick', 'tunExcludeRanges'];
     const names = Object.keys(value).filter((key: string) => !exclude.includes(key)).sort();
     const fields = value as Object as Record<string, Object>;
     return JSON.stringify(names.map((key: string) => key + '=' + JSON.stringify(fields[key])));
@@ -678,7 +847,7 @@ struct Index {
     return new Promise<boolean>((resolve) => {
       this.getUIContext().showAlertDialog({
         title: '重建系统 VPN？',
-        message: '更改应用范围或 MTU 需要重建网卡。期间断网保护会短暂失效，流量可能直连。',
+        message: '更改网络路由、应用范围或 MTU 需要重建网卡。期间断网保护会短暂失效，流量可能直连。',
         primaryButton: { value: '取消', action: (): void => resolve(false) },
         secondaryButton: { value: '重建', action: (): void => resolve(true) },
         cancel: (): void => resolve(false)
@@ -693,9 +862,10 @@ struct Index {
     }
     const sessionId = this.controller.settingsSession();
     const switchingService = (value.serviceMode ?? 'tun') !== (this.config.serviceMode ?? 'tun');
-    const rebuild = switchingService || value.mtu !== this.config.mtu || value.appMode !== this.config.appMode ||
+    const rebuild = switchingService || tunnelRouteKey(value) !== tunnelRouteKey(this.config) ||
+      value.mtu !== this.config.mtu || value.appMode !== this.config.appMode ||
       (value.appMode !== 'all' && JSON.stringify(value.apps) !== JSON.stringify(this.config.apps));
-    const changed = this.networkOptions(this.config) !== this.networkOptions(value);
+    const changed = rebuild || this.networkOptions(this.config) !== this.networkOptions(value);
     // Hot reload applies to new flows. Replace the engine without releasing
     // the TUN when tightening protection so old direct sockets cannot linger.
     const tighten = !!value.killSwitch && (!this.config.killSwitch ||
@@ -709,11 +879,6 @@ struct Index {
       (value.autoMode === 'spread' && (this.config.balancerStrategy ?? '') !== (value.balancerStrategy ?? '')));
     if (changeMode) {
       if (!this.canChange()) {
-        return false;
-      }
-      if ((value.chainStatus === 'extra_security' && (value.chainMode ?? 'profile') !== 'profile') ||
-        (value.chainStatus === 'off' && this.profiles[0].hints?.enabled.includes('chain'))) {
-        this.notifyFailure('服务商作为出口时需要手动选择主节点，请先更改链式代理');
         return false;
       }
       this.saving = true;
@@ -740,7 +905,14 @@ struct Index {
         this.theme(value.theme);
       }
       const switchedOn = !this.config.haptics && value.haptics;
+      const hopChanged = this.config.chainProfileId !== value.chainProfileId ||
+        this.config.chainGroup !== value.chainGroup || this.config.chainStatus !== value.chainStatus;
       this.config = value;
+      if (hopChanged) {
+        this.observedExit = '';
+        this.hopState = emptyHop();
+        this.loadHopCatalog();
+      }
       this.syncDesktop();
       if (this.active && sessionId && changed && !changeMode && this.controller.settingsSession() === sessionId) {
         if (this.vpnStatus === VpnState.Blocked && !value.killSwitch) {
@@ -810,6 +982,10 @@ struct Index {
       if (this.active && version === this.hopRequest && this.hopProfile()?.updatedAt === hop.updatedAt &&
         this.hopProfile()?.id === hop.id && state.code !== 23) {
         this.hopState = state;
+        if (this.observedExit && this.homeMember() !== this.observedMember) {
+          this.observedExit = '';
+        }
+        this.syncDesktop();
       }
     } catch {
       // The next foreground heartbeat requests a new snapshot.
@@ -818,10 +994,10 @@ struct Index {
     }
   }
 
-  private async hopAction(op: string, index: number): Promise<void> {
+  private async hopAction(op: string, index: number, plan?: SpeedPlan): Promise<void> {
     const hop = this.hopProfile();
     if (!hop || this.hopBusy || this.saving || this.writing || this.switching !== -2 || this.nodeView.testing ||
-      index < -1 || index >= hop.nodes.length || !['chainSelect', 'chainTest', 'chainCancel'].includes(op)) {
+      index < -1 || index >= hop.nodes.length || !['chainSelect', 'chainTest', 'chainCancel', 'chainSpeed', 'chainClearSpeed'].includes(op)) {
       return;
     }
     const live = this.vpnStatus === VpnState.Connected;
@@ -839,7 +1015,8 @@ struct Index {
     try {
       let result = emptyHop();
       if (live) {
-        result = JSON.parse(await this.controller.nodeCommand(op, index, revision)) as HopView;
+        const detail = op === 'chainSpeed' ? revision + ':' + JSON.stringify(plan) : revision;
+        result = JSON.parse(await this.controller.nodeCommand(op, index, detail)) as HopView;
         if (this.controller.settingsSession() !== session) {
           return;
         }
@@ -865,6 +1042,7 @@ struct Index {
         this.feedback();
         if (live && this.controller.settingsSession() === session) {
           this.flags = [];
+          this.observedExit = '';
           this.controller.recheck();
         }
         this.session?.settingsChanged(next).catch((): void => {});
@@ -925,10 +1103,6 @@ struct Index {
     }
     if (op === 'select') {
       const current = this.profiles[0];
-      if (index === -1 && current.hints?.enabled.includes('chain') && this.config.chainStatus === 'off') {
-        this.notifyFailure('请先关闭订阅的落地代理');
-        return;
-      }
       if (current.selected === (index === -1 ? AUTO_NODE : current.nodes[index])) {
         this.sheetVisible = false;
         return;
@@ -978,17 +1152,19 @@ struct Index {
       !!this.nodeView.distributed, this.nodeView.recent ?? -1) : -1;
   }
 
-  private showInfo(index: number): void {
+  private showInfo(index: number, secondary: boolean = false): void {
     if (!this.profiles.length || this.saving || this.switching !== -2) {
       return;
     }
     this.fromList = this.sheetVisible && this.panel === HdyPanel.Nodes;
     this.infoIndex = index;
+    this.infoSecondary = secondary;
     this.showPanel(HdyPanel.Info);
   }
 
-  private async inspect(op: string, index: number, sites: string[] = []): Promise<InfoReply> {
-    const profile = this.profiles[0];
+  private async inspect(op: string, index: number, sites: string[] = [],
+    secondary: boolean = false): Promise<InfoReply> {
+    const profile = secondary ? this.hopProfile() : this.profiles[0];
     const session = this.controller.connectedSession();
     const stale: InfoReply = { code: 14 };
     if (!this.store || !profile || index < -1 || index >= profile.nodes.length) {
@@ -997,7 +1173,7 @@ struct Index {
     try {
       let raw: string;
       if (this.vpnStatus === VpnState.Connected) {
-        if (op === 'providerSearch') {
+        if (!secondary && op === 'providerSearch') {
           const result = JSON.parse(await this.controller.nodeCommand('providerSearch', -1)) as InfoReply;
           if (session !== this.controller.connectedSession()) {
             return stale;
@@ -1007,25 +1183,28 @@ struct Index {
           }
           op = 'metadata';
         }
-        raw = await this.controller.diagnostics(JSON.stringify({ op: op, index: index, sites: sites }));
+        raw = await this.controller.diagnostics(JSON.stringify({ op: op, index: index, sites: sites,
+          secondary: secondary, revision: String(profile.updatedAt) }));
       } else if (op === 'metadata' && index >= 0) {
-        const current = await this.store.active();
-        if (current.id !== profile.id || current.nodes[index] !== profile.nodes[index]) {
-          return stale;
-        }
-        const task: Promise<string> = core.command(JSON.stringify({ op: 'metadata', content: current.content,
-          index: index, hidden: !!current.protectedConfig }));
-        raw = await task;
+        raw = await this.store.nodeMetadata(profile, index);
       } else {
         return { code: 19 };
       }
-      if (session !== this.controller.connectedSession() || this.profiles[0]?.id !== profile.id ||
-        this.profiles[0]?.updatedAt !== profile.updatedAt) {
+      const current = secondary ? this.hopProfile() : this.profiles[0];
+      if (session !== this.controller.connectedSession() || current?.id !== profile.id ||
+        current?.updatedAt !== profile.updatedAt) {
         return stale;
       }
       const reply = JSON.parse(raw) as InfoReply;
       if (reply.code === 0 && reply.meta && (!reply.meta.running || op === 'locate' || op === 'services')) {
-        this.flags = rememberFlag(this.flags, reply.meta, profile.nodes.length);
+        if (!secondary) {
+          this.flags = rememberFlag(this.flags, reply.meta, profile.nodes.length);
+        }
+        if (session && !profile.protectedConfig && !this.profiles[0]?.protectedConfig &&
+          secondary === this.isHopExit() && reply.meta.index === this.homeMember()) {
+          this.observedMember = reply.meta.index;
+          this.observedExit = reply.meta.running ? '' : reply.meta.exit.ip;
+        }
       }
       return reply;
     } catch {
@@ -1035,16 +1214,11 @@ struct Index {
 
   private activeName(): string {
     const label = this.activeLabel();
-    return label ? nodeLabel(label) : '自动选择 · ' + autoModeLabel(this.config);
+    return label ? nodeLabel(label) : this.text('自动选择 · ', 'Auto · ') + localizedMode(autoModeLabel(this.config), this.language);
   }
 
   private chooseGoal(mode: string): void {
     if (!AUTO_MODES.includes(mode) || !this.profiles.length || !this.canChange()) {
-      return;
-    }
-    if ((this.config.chainStatus === 'extra_security' && (this.config.chainMode ?? 'profile') !== 'profile') ||
-      (this.config.chainStatus === 'off' && this.profiles[0].hints?.enabled.includes('chain'))) {
-      this.notifyFailure('服务商作为出口时需要手动选择主节点');
       return;
     }
     if ((this.config.autoMode ?? 'lowest') === mode) {
@@ -1183,8 +1357,9 @@ struct Index {
 
   private activeDescription(): string {
     const mode = this.activeMode();
-    const prefix = mode && this.nodeView.distributed ? '最近分配，' : '';
-    return '选择节点，' + prefix + this.activeName() + (mode ? '，自动选择，' + mode : '');
+    const prefix = mode && this.nodeView.distributed ? this.text('最近分配，', 'Last assigned, ') : '';
+    return this.text('选择节点，', 'Select proxy, ') + prefix + this.activeName() +
+      (mode ? this.text('，自动选择，', ', automatic, ') + localizedMode(mode, this.language) : '');
   }
 
   private failedLogin(raw: string, session: string): void {
@@ -1350,6 +1525,10 @@ struct Index {
   }
 
   private clearDraft(): void {
+    this.freeChoice = undefined;
+    this.periodChanged = false;
+    this.period = 0;
+    this.hours = '24';
     this.subscriptionLink = false;
     this.authRow = '';
     this.retryFiles = new Map();
@@ -1360,7 +1539,6 @@ struct Index {
     this.unlockRefresh = '';
     this.manual = false;
     this.creatingNode = false;
-    this.newNode = undefined;
     this.authRequired = false;
     this.username = '';
     this.password = '';
@@ -1374,6 +1552,12 @@ struct Index {
 
   private editContent(text: string): void {
     if (text !== this.inputText) {
+      if (this.freeChoice) {
+        this.freeChoice = undefined;
+        this.periodChanged = false;
+        this.period = 0;
+        this.hours = '24';
+      }
       this.subscriptionLink = false;
       this.needsUnlock = false;
       this.unlockPassword = '';
@@ -1386,13 +1570,14 @@ struct Index {
     ++this.pasteTicket;
     this.pasting = false;
     this.inputText = text;
+    this.inputOrigin = this.importOrigin(text);
   }
 
   private showPanel(panel: HdyPanel): void {
     if (!this.storesReady && panel !== HdyPanel.Logs) {
       return;
     }
-    if (this.saving && !(this.batchRunning && panel === HdyPanel.Profiles)) {
+    if (this.saving && !(this.batchRunning && (panel === HdyPanel.Profiles || panel === HdyPanel.Updates))) {
       return;
     }
     this.clearDraft();
@@ -1402,16 +1587,40 @@ struct Index {
     this.panel = this.profiles.length === 0 && panel !== HdyPanel.Quick &&
       panel !== HdyPanel.Logs ? HdyPanel.Add : panel;
     this.quickSection = '';
+    this.cardView = '';
     this.sheetVisible = true;
     this.pageVisibility();
-    if (this.panel === HdyPanel.Nodes && this.store && !this.protocols.length) {
-      const profile = this.profiles[0];
-      this.store.types(profile).then((types: string[]): void => {
-        if (this.profiles[0]?.id === profile.id && this.profiles[0].updatedAt === profile.updatedAt) {
-          this.protocols = types;
+    if (this.panel === HdyPanel.Nodes && !this.catalog.types.length) {
+      this.loadCatalog();
+    }
+  }
+
+  private loadHopCatalog(): void {
+    this.hopCatalog = { types: [], warnings: [] };
+    const hop = this.hopProfile();
+    if (hop && this.store) {
+      this.store.catalog(hop).then((catalog: NodeCatalog) => {
+        if (this.active && this.hopProfile()?.id === hop.id && this.hopProfile()?.updatedAt === hop.updatedAt) {
+          this.hopCatalog = catalog;
         }
       }).catch((): void => {});
     }
+  }
+
+  private loadCatalog(): void {
+    const ticket = ++this.catalogTicket;
+    const profile = this.profiles[0];
+    this.catalog = { types: [], warnings: [] };
+    this.loadHopCatalog();
+    if (!profile || !this.store) {
+      return;
+    }
+    this.store.catalog(profile).then((catalog: NodeCatalog) => {
+      if (ticket === this.catalogTicket && this.profiles[0]?.id === profile.id &&
+        this.profiles[0].updatedAt === profile.updatedAt) {
+        this.catalog = catalog;
+      }
+    }).catch((): void => {});
   }
 
   private async paste(result: PasteButtonOnClickResult): Promise<void> {
@@ -1458,6 +1667,19 @@ struct Index {
     this.issue = '';
   }
 
+  private addFree(item: FreeEntry): void {
+    if (this.saving || !this.sheetVisible || this.panel !== HdyPanel.Add || this.manual) {
+      return;
+    }
+    this.showManual(item.sublink, item.title);
+    this.subscriptionLink = true;
+    this.freeChoice = item;
+    this.periodChanged = true;
+    this.period = 2;
+    this.hours = '12';
+    this.importCurrent();
+  }
+
   private leaveNodeForm(): void {
     if (this.authRow) {
       this.endFileAuth();
@@ -1471,17 +1693,20 @@ struct Index {
     this.showManual('', this.inputName);
   }
 
-  private previewNode(): void {
-    if (!this.newNode) {
-      return;
+  private emptyProfile(): VpnProfile {
+    return { id: '', name: this.inputName.trim(), remote: false, selected: '', updatedAt: 0, nodes: [],
+      upload: 0, download: 0, total: 0, expire: 0 };
+  }
+
+  private async createProfile(name: string, body: string): Promise<boolean> {
+    const store = this.store;
+    if (!store || !this.creatingNode || this.saving || !body.trim().startsWith('{')) {
+      return false;
     }
-    try {
-      const content = '{"outbounds":[' + this.newNode.render() + ']}';
-      this.getUIContext().getFocusController().clearFocus();
-      this.showManual(content, this.inputName || this.newNode.name);
-    } catch (reason) {
-      this.issue = (reason as Error).message || '请检查节点设置';
-    }
+    return this.apply(async (): Promise<void> => {
+      const saved = await store.importProfile(body, name, '', true);
+      this.toast('已添加，' + nodeReport(saved.nodes.length, saved.omissions, true));
+    }, 'import');
   }
 
   private pasteClicked(result: PasteButtonOnClickResult, code: number): void {
@@ -1532,6 +1757,9 @@ struct Index {
   // Never replace an open editor or fetch a URL supplied by another application
   // before the user has seen the import and explicitly pressed Add.
   private async incoming(): Promise<void> {
+    if (this.welcoming) {
+      return;
+    }
     if (!this.active || !this.visible || this.sheetVisible || this.saving || this.receiving || this.vpnPrompt || this.readingLogin ||
       this.coreStatus !== HdyCoreState.Ready || !this.incomingSerial) {
       return;
@@ -1586,9 +1814,11 @@ struct Index {
     clearTimeout(this.flashTimer);
     this.outcome = failed ? -1 : 1;
     this.outcomeId = id;
+    this.syncDesktop();
     this.flashTimer = setTimeout((): void => {
       this.outcomeId = '';
       this.outcome = 0;
+      this.syncDesktop();
     }, 2000);
   }
 
@@ -1622,14 +1852,130 @@ struct Index {
 
   // Commit and validate while the old tunnel still works. Collapse changes to the
   // active profile and its fixed hop into at most one restart per operation.
+  private beginProfileChange(kind: string, id: string): void {
+    this.saving = true;
+    this.refreshingId = kind === 'refresh' ? id : '';
+    if (kind === 'refresh') {
+      this.syncDesktop();
+    }
+    if (kind === 'refresh' || kind === 'batch' || kind === 'import') {
+      this.download = new SubscriptionJob((value: string, active: boolean): void => {
+        this.requestStatus = value;
+        this.canCancel = active;
+      });
+    }
+    this.issue = '';
+    this.unchanged = [];
+  }
+
+  private async syncProfileSession(kind: string, id: string, session: string, before: VpnProfile[]): Promise<void> {
+    const chainId = this.config.chainStatus !== 'off' ? this.config.chainProfileId || '' : '';
+    const restart = needsRestart(before, this.profiles, chainId, this.unchanged);
+    if (kind === 'remove') {
+      if (this.detailId === id) {
+        this.panel = HdyPanel.Profiles;
+      }
+      this.batchRows = this.batchRows.filter((row: UpdateRow): boolean => row.id !== id);
+    }
+    this.syncDesktop();
+    if (restart) {
+      this.flags = [];
+      this.observedExit = '';
+      if (this.panel === HdyPanel.Info && this.sheetVisible) {
+        this.sheetVisible = false;
+      }
+    }
+    if (session && this.controller.settingsSession() === session) {
+      if (kind === 'remove' && id === before[0]?.id) {
+        await this.stop();
+      } else if (restart) {
+        this.record('配置已更改，正在重新连接');
+        this.controller.restart(session);
+      }
+    }
+    if ((kind === 'remove' || kind === 'prune') && this.config.ruleChoices?.length) {
+      await this.pruneRuleChoices();
+    }
+    if (kind !== 'pin') {
+      if (kind !== 'keep') {
+        this.loadCatalog();
+      }
+      await this.session?.reset(this.profiles[0]);
+    }
+  }
+
+  private showProfileResult(kind: string, id: string, before: VpnProfile[]): void {
+    if (kind === 'refresh') {
+      this.refreshed(id);
+    } else if (kind === 'edit' || kind === 'remove') {
+      const edited = this.profiles.find((item: VpnProfile): boolean => item.id === id);
+      const changed = edited && before.some((item: VpnProfile): boolean =>
+        item.id === id && item.updatedAt !== edited.updatedAt);
+      this.toast(edited && changed ? '已保存，' + nodeReport(edited.nodes.length, edited.omissions, true) :
+        (kind === 'edit' ? '已保存' : '已删除'));
+      this.backToProfiles();
+    } else if (kind === 'import' || kind === 'select') {
+      this.tab = 0;
+      this.section = '';
+      this.loginAfterSheet = !!this.profiles[0]?.needsLogin;
+      if (!this.importRows.length) {
+        this.sheetVisible = false;
+        this.clearDraft();
+      }
+    }
+  }
+
+  private async refreshFailed(id: string, detail: string, unlock: boolean): Promise<void> {
+    this.record('订阅更新失败', true);
+    this.toast('更新失败，' + detail);
+    this.flash(id, true);
+    try {
+      const updated = await this.store?.list();
+      if (updated && this.active) {
+        this.profiles = updated;
+      }
+    } catch {
+      // Keep the previous list when storage itself is unavailable.
+    }
+    if (unlock && this.active && this.visible) {
+      this.clearDraft();
+      this.panel = HdyPanel.Add;
+      this.manual = true;
+      this.needsUnlock = true;
+      this.unlockRefresh = id;
+      this.sheetVisible = true;
+      this.issue = detail;
+    }
+  }
+
+  private async profileChangeFailed(kind: string, id: string, error: Error): Promise<void> {
+    if (this.download?.cancelled) {
+      this.toast('已取消下载');
+      return;
+    }
+    const detail = profileFailure(error?.message, '未能保存配置，请重试');
+    const challenge = profileChallenge(error);
+    if (kind === 'refresh') {
+      await this.refreshFailed(id, detail, challenge === 'unlock');
+    } else if (kind === 'import' && this.sheetVisible) {
+      this.issue = this.importRows.length && !this.authRow ? '' : detail;
+      if (!this.files.length && !this.importRows.length) {
+        if (challenge === 'unlock') {
+          this.needsUnlock = true;
+        } else if (challenge === 'auth') {
+          this.authRequired = true;
+        }
+      }
+    } else {
+      this.notifyFailure(detail);
+    }
+  }
+
   private async apply(task: () => Promise<void>, kind: string, id: string = ''): Promise<boolean> {
     if (!this.canChange() || !this.store) {
       return false;
     }
-    this.saving = true;
-    this.refreshingId = kind === 'refresh' ? id : '';
-    this.issue = '';
-    this.unchanged = [];
+    this.beginProfileChange(kind, id);
     const session = this.controller.settingsSession();
     const before = this.profiles;
     try {
@@ -1647,101 +1993,47 @@ struct Index {
       if (!this.active) {
         return false;
       }
-      const chainId = this.config.chainStatus !== 'off' ? this.config.chainProfileId || '' : '';
-      const restart = needsRestart(before, updated, chainId, this.unchanged);
-      if (kind === 'remove' && this.detailId === id) {
-        this.panel = HdyPanel.Profiles;
-      }
-      if (kind === 'remove') {
-        this.batchRows = this.batchRows.filter((row: UpdateRow): boolean => row.id !== id);
-      }
       this.profiles = updated;
-      this.syncDesktop();
-      if (restart) {
-        this.flags = [];
-        if (this.panel === HdyPanel.Info && this.sheetVisible) {
-          this.sheetVisible = false;
-        }
-      }
-      if (session && this.controller.settingsSession() === session) {
-        if (kind === 'remove' && id === before[0]?.id) {
-          await this.stop();
-        } else if (restart) {
-          this.record('配置已更改，正在重新连接');
-          this.controller.restart(session);
-        }
-      }
-      if ((kind === 'remove' || kind === 'prune') && this.config.ruleChoices?.length) {
-        await this.pruneRuleChoices();
-      }
-      if (kind !== 'pin') {
-        if (kind !== 'keep') {
-          this.protocols = [];
-        }
-        await this.session?.reset(this.profiles[0]);
-      }
-      if (kind === 'refresh') {
-        this.refreshed(id);
-      } else if (kind === 'edit' || kind === 'remove') {
-        const edited = updated.find((item: VpnProfile): boolean => item.id === id);
-        const changed = edited && before.some((item: VpnProfile): boolean =>
-          item.id === id && item.updatedAt !== edited.updatedAt);
-        this.toast(edited && changed ? '已保存，' + nodeReport(edited.nodes.length, edited.omissions, true) :
-          (kind === 'edit' ? '已保存' : '已删除'));
-        this.backToProfiles();
-      } else if (kind === 'import' || kind === 'select') {
-        this.tab = 0;
-        this.section = '';
-        this.loginAfterSheet = !!updated[0]?.needsLogin;
-        if (!this.importRows.length) {
-          this.sheetVisible = false;
-          this.clearDraft();
-        }
-      }
-      return true;
-    } catch (err) {
+      await this.syncProfileSession(kind, id, session, before);
       if (!this.active) {
         return false;
       }
-      const detail = profileFailure((err as Error)?.message, '未能保存配置，请重试');
-      const needsPassword = detail === '请使用服务商提供的解锁密码' ||
-        detail === '解锁失败，请检查密码和应用密钥是否匹配';
-      if (kind === 'refresh') {
-        this.record('订阅更新失败', true);
-        this.toast('更新失败，' + detail);
-        this.flash(id, true);
-        try {
-          this.profiles = await this.store.list();
-        } catch {
-          // Keep the previous list when storage itself is unavailable.
+      this.showProfileResult(kind, id, before);
+      return true;
+    } catch (err) {
+      if (this.active) {
+        await this.profileChangeFailed(kind, id, err as Error);
+        if (this.active) {
+          this.session?.display(this.visible, this.panel === HdyPanel.Nodes && this.sheetVisible);
         }
-        if (needsPassword && this.active && this.visible) {
-          this.clearDraft();
-          this.panel = HdyPanel.Add;
-          this.manual = true;
-          this.needsUnlock = true;
-          this.unlockRefresh = id;
-          this.sheetVisible = true;
-          this.issue = detail;
-        }
-      } else if (kind === 'import' && this.sheetVisible) {
-        this.issue = this.importRows.length && !this.authRow ? '' : detail;
-        if (needsPassword && !this.files.length && !this.importRows.length) {
-          this.needsUnlock = true;
-        }
-        if (detail === '订阅需要用户名和密码' && !this.files.length && !this.importRows.length) {
-          this.authRequired = true;
-        }
-      } else {
-        this.notifyFailure(detail);
       }
-      this.session?.display(this.visible, this.panel === HdyPanel.Nodes && this.sheetVisible);
       return false;
     } finally {
+      this.download = undefined;
+      this.requestStatus = '';
+      this.canCancel = false;
       this.saving = false;
       this.refreshingId = '';
+      if (kind === 'refresh') { this.syncDesktop(); }
       this.incoming();
     }
+  }
+
+  private allowDirect(): Promise<boolean> {
+    if (!this.active || !this.visible || !this.sheetVisible || this.config.killSwitch || this.config.chainStatus !== 'off' ||
+      this.vpnStatus !== VpnState.Idle) {
+      throw new Error('请先断开连接并关闭断网保护和链式代理');
+    }
+    return new Promise<boolean>((resolve: (value: boolean) => void): void => {
+      this.getUIContext().showAlertDialog({
+        title: '使用无服务器直连？',
+        message: '此配置不经过远端代理。网站会看到本机网络的公网地址，运营商也能看到连接目标。',
+        primaryButton: { value: '取消', action: (): void => resolve(false) },
+        secondaryButton: { value: '同意直连', action: (): void => resolve(this.active && this.visible &&
+          this.sheetVisible && !this.config.killSwitch && this.config.chainStatus === 'off' && this.vpnStatus === VpnState.Idle) },
+        cancel: (): void => resolve(false)
+      });
+    });
   }
 
   private chooseDuplicate(): Promise<number> {
@@ -1766,6 +2058,10 @@ struct Index {
     } catch {
       return '';
     }
+  }
+
+  private sourceOrigin(): string {
+    return this.authRow ? this.importOrigin(this.retryFiles.get(this.authRow)?.text ?? '') : this.inputOrigin;
   }
 
   private beginFileAuth(row: UpdateRow): void {
@@ -1801,6 +2097,15 @@ struct Index {
     }
     const items: ProfileInput[] = retry ? [retry] : this.files.length ? this.files :
       [{ name: this.inputName.trim(), text: this.inputText.trim(), subscriptionLink: this.subscriptionLink }];
+    const interval = !this.files.length && !retry && this.periodChanged && this.importOrigin(this.inputText) ?
+      (this.period === 2 ? Number(this.hours) : -this.period) : undefined;
+    if (interval !== undefined && this.period === 2 &&
+      (!/^\d{1,4}$/.test(this.hours) || interval < 1 || interval > MAX_INTERVAL_HOURS)) {
+      this.issue = '请输入 1 到 ' + MAX_INTERVAL_HOURS + ' 之间的小时数';
+      return;
+    }
+    const features = !retry && !this.files.length && this.freeChoice?.sublink === this.inputText ?
+      this.freeChoice?.features : undefined;
     const secret = this.needsUnlock && !this.files.length ? this.unlockPassword : '';
     this.unlockPassword = '';
     const auth: ProfileAuth | undefined = this.authRequired && !this.files.length ?
@@ -1812,6 +2117,9 @@ struct Index {
       const challenges = new Map<string, ProfileInput>();
       let totalNodes = 0;
       for (const item of items) {
+        if (this.download?.cancelled) {
+          break;
+        }
         if (!this.active) {
           return;
         }
@@ -1839,27 +2147,35 @@ struct Index {
             if (!match) {
               throw new Error('配置已失效');
             }
-            result = match.remote ? await store.refresh(existing, this.config.userAgent, auth, secret) : match;
+            if (match.serverless && !await this.allowDirect()) {
+              throw new Error('未同意无服务器直连');
+            }
+            result = match.remote ? await store.refresh(existing, this.config.userAgent, auth, secret,
+              this.download, interval, features) : match;
             if (result.contentChanged === false) {
               this.unchanged.push(existing);
             }
             if (existing !== list[0].id) {
               await store.select(existing, result.selected);
             }
-          } else if (item.subscriptionLink || wrappedSubscription(item.text)) {
-            result = await store.importProfile(input, item.name.trim(), this.config.userAgent, !!existing, auth, secret, true);
-          } else if (secret) {
-            result = await store.importProfile(input, item.name.trim(), this.config.userAgent, !!existing, auth, secret);
           } else {
-            result = await store.importProfile(input, item.name.trim(), this.config.userAgent, !!existing, auth);
+            result = await store.importProfile(input, item.name.trim(), this.config.userAgent, !!existing, auth, secret,
+              item.subscriptionLink || wrappedSubscription(item.text), this.download, interval, features,
+              (): Promise<boolean> => this.allowDirect());
           }
           rows.push(savedRow(rowId, title, result, items.length === 1));
           totalNodes += result.nodes.length;
         } catch (reason) {
-          const message = profileFailure((reason as Error)?.message, '导入失败，请检查配置');
-          const unlock = message === '请使用服务商提供的解锁密码' || message === '解锁失败，请检查密码和应用密钥是否匹配';
-          const login = message === '订阅需要用户名和密码';
-          const challenge = login ? 'auth' : (unlock ? (auth ? 'both' : 'unlock') : '');
+          if (this.download?.cancelled) {
+            break;
+          }
+          const error = reason as Error;
+          const message = profileFailure(error?.message, '导入失败，请检查配置');
+          const challenge = profileChallenge(error, !!auth);
+          if (challenge && items.length === 1 && !retryId && !item.error) {
+            // Keep the typed challenge intact for the single-input form.
+            throw error;
+          }
           if (challenge && !item.error) {
             challenges.set(rowId, item);
           }
@@ -1867,6 +2183,16 @@ struct Index {
         }
       }
       if (!this.active) {
+        return;
+      }
+      if (this.download?.cancelled) {
+        if (!totalNodes) {
+          throw new Error('已取消下载');
+        }
+        this.clearDraft();
+        this.retryFiles = challenges;
+        this.importRows = rows;
+        this.toast('已停止导入，' + updateSummary(rows, true));
         return;
       }
       if (retryId) {
@@ -1919,13 +2245,16 @@ struct Index {
       return;
     }
     this.apply(async (): Promise<void> => {
+      if (profile.serverless && this.profiles[0].id !== profile.id && !await this.allowDirect()) {
+        throw new Error('未同意无服务器直连');
+      }
       await this.store?.select(profile.id, node);
     }, 'select');
   }
 
   private refreshProfile(id: string): void {
     this.apply(async (): Promise<void> => {
-      const result = await this.store?.refresh(id, this.config.userAgent);
+      const result = await this.store?.refresh(id, this.config.userAgent, undefined, undefined, this.download);
       this.downloadNotice = result?.downloadNotice ?? '';
       if (result?.contentChanged === false) {
         this.unchanged.push(id);
@@ -1938,7 +2267,7 @@ struct Index {
     const password = this.unlockPassword;
     this.unlockPassword = '';
     if (await this.apply(async (): Promise<void> => {
-      const result = await this.store?.refresh(id, this.config.userAgent, undefined, password);
+      const result = await this.store?.refresh(id, this.config.userAgent, undefined, password, this.download);
       this.downloadNotice = result?.downloadNotice ?? '';
       if (result?.contentChanged === false) {
         this.unchanged.push(id);
@@ -2091,22 +2420,25 @@ struct Index {
     }
     this.batchRows = [];
     this.batchRunning = true;
+    this.showBatch = !automatic;
+    this.batchStopped = false;
     if (!automatic) {
       this.panel = HdyPanel.Updates;
     }
     const ok = await this.apply(async (): Promise<void> => {
       this.unchanged = await refreshBatch(remote,
-        (id: string): Promise<VpnProfile> => store.refresh(id, this.config.userAgent),
+        (id: string): Promise<VpnProfile> => store.refresh(id, this.config.userAgent, undefined, undefined, this.download),
         (rows: UpdateRow[], id: string): void => {
           if (this.active) {
             this.batchRows = rows;
             this.refreshingId = id;
           }
-        }, (): boolean => !this.active || (automatic && !this.visible));
+        }, (): boolean => !!this.download?.cancelled || !this.active || (automatic && !this.visible));
+      this.batchStopped = !!this.download?.cancelled;
     }, 'batch');
     this.batchRunning = false;
     if (ok && this.active) {
-      const summary = updateSummary(this.batchRows);
+      const summary = (this.batchStopped ? '已停止，' : '') + updateSummary(this.batchRows);
       this.record((automatic ? '定时更新 · ' : '批量更新 · ') + summary,
         this.batchRows.some((row: UpdateRow): boolean => row.failed || !!row.skipped));
       if (this.panel !== HdyPanel.Updates || !this.sheetVisible) {
@@ -2162,63 +2494,59 @@ struct Index {
   private statusText(): string {
     switch (this.vpnStatus) {
       case VpnState.Starting:
-        return '连接中…';
+        return this.text('连接中…', 'Connecting…');
       case VpnState.Reloading:
-        return '正在应用设置…';
+        return this.text('正在应用设置…', 'Applying settings…');
       case VpnState.Blocked:
-        return '断网保护中';
+        return this.text('断网保护中', 'Kill switch active');
       case VpnState.Unconfirmed:
-        return '保护状态未确认';
+        return this.text('保护状态未确认', 'Protection unconfirmed');
       case VpnState.Connected:
-        return this.config.serviceMode === 'proxy' ? '代理已启动' : '已连接';
+        return this.config.serviceMode === 'proxy' ? this.text('代理已启动', 'Proxy active') : this.text('已连接', 'Connected');
       case VpnState.Stopping:
-        return '断开连接中…';
+        return this.text('断开连接中…', 'Disconnecting…');
       case VpnState.Failed:
-        return '无法连接';
+        return this.text('无法连接', 'Connection failed');
       default:
         if (this.coreStatus === HdyCoreState.Failed) {
-          return '点击重试';
+          return this.text('点击重试', 'Tap to retry');
         }
-        return this.coreStatus === HdyCoreState.Ready ? '点击连接' : '正在准备…';
+        return this.coreStatus === HdyCoreState.Ready ? this.text('点击连接', 'Tap to connect') : this.text('正在准备…', 'Preparing…');
     }
   }
 
   private panelTitle(): string {
     switch (this.panel) {
       case HdyPanel.Profiles:
-        return '配置文件';
+        return this.text('配置文件', 'Profiles');
       case HdyPanel.Updates:
-        return this.pruning ? '清理长期失败的订阅' : '更新订阅';
+        return this.pruning ? this.text('清理长期失败的订阅', 'Clean up failed profiles') : this.text('更新订阅', 'Update subscriptions');
       case HdyPanel.Nodes:
-        return '节点';
+        return this.text('节点', 'Proxies');
       case HdyPanel.Info:
-        return '节点详情';
+        return this.text('节点详情', 'Proxy details');
       case HdyPanel.Health:
-        return '连接健康';
+        return this.text('连接健康', 'Connection health');
       case HdyPanel.Logs:
-        return '日志';
+        return this.text('日志', 'Logs');
       default:
-        return this.authRow ? (this.authRequired ? '订阅认证' : '解锁配置') :
-          (this.importRows.length ? '导入结果' : '添加配置文件');
+        return this.authRow ? (this.authRequired ? this.text('订阅认证', 'Subscription login') : this.text('解锁配置', 'Unlock profile')) :
+          (this.importRows.length ? this.text('导入结果', 'Import results') : this.text('添加配置文件', 'Add profile'));
     }
   }
   @Builder
   addForm() {
     if (this.unlockRefresh) {
       this.passwordField()
-      Button('解锁并更新').id('hdy-refresh-unlock').width('100%').height(48)
+      Button(this.text('解锁并更新', 'Unlock and update')).id('hdy-refresh-unlock').width('100%').height(48)
         .backgroundColor($r('app.color.ui_accent')).fontColor($r('app.color.ui_control'))
         .enabled(!!this.unlockPassword && !this.saving)
         .onClick((): void => { this.retryUnlock(); })
-    } else if (this.creatingNode && this.newNode) {
-      HdyProtocolForm({ form: this.newNode }).layoutWeight(1)
-      Button('预览配置')
-        .id('hdy-new-node-preview')
-        .height(48).width('100%').fontSize(16)
-        .fontColor($r('app.color.ui_control'))
-        .backgroundColor($r('app.color.ui_accent'))
-        .enabled(!this.saving)
-        .onClick((): void => this.previewNode())
+    } else if (this.creatingNode) {
+      HdyProfileDetails({ profile: this.emptyProfile(), busy: this.saving, creating: true,
+        controller: this.detailsController,
+        onSave: (name: string, body: string): Promise<boolean> => this.createProfile(name, body),
+        onBack: (): void => this.leaveNodeForm() }).layoutWeight(1)
     } else {
       this.manualContent()
     }
@@ -2238,12 +2566,13 @@ struct Index {
   }
 
   @Builder
-  sourceHeader(origin: string) {
-    if (origin) {
+  sourceHeader() {
+    if (this.sourceOrigin()) {
       Row({ space: 9 }) {
-        SymbolGlyph(origin.startsWith('https://') ? $r('sys.symbol.lock') : $r('sys.symbol.exclamationmark_triangle'))
-          .fontSize('19vp').fontColor([origin.startsWith('https://') ? $r('app.color.ui_accent') : $r('app.color.ui_error')])
-        Text(origin).fontSize(16).fontWeight(FontWeight.Medium).layoutWeight(1)
+        SymbolGlyph(this.sourceOrigin().startsWith('https://') ? $r('sys.symbol.lock') : $r('sys.symbol.exclamationmark_triangle'))
+          .fontSize('19vp').fontColor([this.sourceOrigin().startsWith('https://') ?
+            $r('app.color.ui_accent') : $r('app.color.ui_error')])
+        Text(this.sourceOrigin()).fontSize(16).fontWeight(FontWeight.Medium).layoutWeight(1)
           .wordBreak(WordBreak.BREAK_ALL).fontColor($r('app.color.ui_text')).id('hdy-import-origin').privacySensitive(true)
       }
       .width('100%').padding(12).borderRadius(14).backgroundColor($r('app.color.ui_container'))
@@ -2257,7 +2586,7 @@ struct Index {
       Column({ space: 12 }) {
         Text(this.importRows.find(r => r.id === this.authRow)?.name ?? '').fontSize(16)
           .fontColor($r('app.color.ui_text')).width('100%').privacySensitive(true)
-        this.sourceHeader(this.importOrigin(this.retryFiles.get(this.authRow)?.text ?? ''))
+        this.sourceHeader()
         if (this.authRequired) {
           TextInput({ text: this.username, placeholder: '订阅用户名' }).id('hdy-file-user')
             .height(48).maxLength(256).enableAutoFill(false).onChange((text: string): void => { this.username = text; })
@@ -2277,11 +2606,37 @@ struct Index {
   }
 
   @Builder
+  importPeriod() {
+    Row({ space: 8 }) {
+      Text('自动更新').fontSize(15).fontColor($r('app.color.ui_text')).layoutWeight(1)
+      Select([{ value: '跟随订阅' }, { value: '关闭' }, { value: '自定义' }])
+        .id('hdy-add-period').selected(this.period).font({ size: 15 }).height(44)
+        .value(this.period === 0 ? '跟随订阅' : (this.period === 1 ? '关闭' : '自定义'))
+        .onSelect((index: number): void => {
+          this.periodChanged = true;
+          this.period = index;
+          this.issue = '';
+        })
+      if (this.period === 2) {
+        TextInput({ text: this.hours }).type(InputType.Number).maxLength(4).height(44).width(70).padding(8)
+          .id('hdy-add-hours').accessibilityText('更新间隔，小时').onChange((n: string): void => {
+            this.hours = n;
+            this.issue = '';
+          })
+        Text('小时').fontSize(14).fontColor($r('app.color.ui_secondary'))
+      }
+    }.width('100%').constraintSize({ minHeight: 44 })
+  }
+
+  @Builder
   manualContent() {
     Column({ space: 16 }) {
       Scroll() {
         Column({ space: 16 }) {
-          this.sourceHeader(this.importOrigin(this.inputText))
+          this.sourceHeader()
+          if (this.inputOrigin) {
+            this.importPeriod()
+          }
           Row({ space: 10 }) {
             TextInput({ text: this.inputName, placeholder: '名称（可选）' })
               .layoutWeight(1)
@@ -2293,7 +2648,7 @@ struct Index {
                 this.inputName = name;
               })
             if (!this.inputText.trim() && !this.authRequired) {
-              Button('新建节点')
+              Button(this.text('新建配置', 'Create'))
                 .id('hdy-new-node')
                 .height(46).fontSize(15)
                 .padding({ left: 14, right: 14 })
@@ -2303,12 +2658,6 @@ struct Index {
                 .enabled(!this.pasting && !this.saving)
                 .onClick((): void => {
                   this.getUIContext().getFocusController().clearFocus();
-                  if (!this.newNode) {
-                    this.newNode = new ProtocolDraft();
-                  }
-                  if (!this.newNode.name) {
-                    this.newNode.set('tag', this.inputName);
-                  }
                   this.issue = '';
                   this.creatingNode = true;
                 })
@@ -2341,7 +2690,7 @@ struct Index {
       .align(Alignment.Top)
       .width('100%')
       .constraintSize({ maxHeight: (this.authRequired ? 338 : 204) + (this.needsUnlock ? 124 : 0) +
-        (this.importOrigin(this.inputText) ? 74 : 0) })
+          (this.inputOrigin ? 134 : 0) })
       .enabled(!this.saving)
       .layoutWeight(1)
       // A security control must remain fully visible, even above the keyboard.
@@ -2486,17 +2835,20 @@ struct Index {
     }
   }
 
+  // Progress replaces the array on each response. A builder argument would
+  // retain the initial snapshot until the sheet is opened again.
   @Builder
-  resultList(rows: UpdateRow[], importing: boolean) {
-    Text(updateSummary(rows, importing)).fontSize(16).fontColor($r('app.color.ui_text'))
+  resultList(importing: boolean) {
+    Text(updateSummary(importing ? this.importRows : this.batchRows, importing))
+      .fontSize(16).fontColor($r('app.color.ui_text'))
       .id(importing ? 'hdy-import-summary' : 'hdy-update-summary')
     if (!importing) {
-      Progress({ value: rows.filter((item: UpdateRow): boolean => !!item.result).length,
-        total: Math.max(1, rows.length), type: ProgressType.Linear })
+      Progress({ value: this.batchRows.filter((item: UpdateRow): boolean => !!item.result).length,
+        total: Math.max(1, this.batchRows.length), type: ProgressType.Linear })
         .width('100%').color($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_divider'))
     }
     List({ space: 8 }) {
-      ForEach(rows, (item: UpdateRow) => {
+      ForEach(importing ? this.importRows : this.batchRows, (item: UpdateRow) => {
         ListItem() {
           Row({ space: 14 }) {
             Column({ space: 5 }) {
@@ -2563,7 +2915,7 @@ struct Index {
 
   @Builder
   updateReport() {
-    this.resultList(this.batchRows, false)
+    this.resultList(false)
     if (!this.batchRunning && this.staleProfiles().length) {
       Button('清理长期失败的订阅').id('hdy-clear-stale')
         .backgroundColor(Color.Transparent).fontColor($r('app.color.ui_error')).onClick((): void => {
@@ -2574,7 +2926,15 @@ struct Index {
     Row({ space: 10 }) {
       Button(this.batchRunning ? '收起' : '完成')
         .layoutWeight(1).height(48).fontSize(16).id('hdy-update-done').fontColor($r('app.color.ui_accent'))
-        .backgroundColor($r('app.color.ui_container')).onClick((): void => { this.panel = HdyPanel.Profiles; })
+        .backgroundColor($r('app.color.ui_container')).onClick((): void => {
+          if (this.batchRunning) {
+            this.showBatch = true;
+            this.sheetVisible = false;
+          } else {
+            this.showBatch = false;
+            this.panel = HdyPanel.Profiles;
+          }
+        })
       if (!this.batchRunning && this.failedProfiles().length) {
         Button('重试失败项').id('hdy-update-retry').layoutWeight(1).height(48).fontSize(16)
           .padding({ left: 10, right: 10 }).labelStyle({ maxLines: 1, minFontSize: 12, maxFontSize: 16 })
@@ -2606,7 +2966,7 @@ struct Index {
           return '95%';
         }
         return ((this.unlockRefresh ? 290 : 358 + (this.needsUnlock ? 124 : 0)) +
-          bottom + this.keyboard + (this.authRequired ? 128 : 0) + (this.importOrigin(this.inputText) ? 74 : 0) + notice) + 'vp';
+          bottom + this.keyboard + (this.authRequired ? 128 : 0) + (this.inputOrigin ? 134 : 0) + notice) + 'vp';
       }
       return this.freeExpanded ? '65%' : (228 + bottom + notice) + 'vp';
     }
@@ -2625,16 +2985,16 @@ struct Index {
   }
 
   private dismissPanel(action: DismissSheetAction): void {
-    if (this.panel === HdyPanel.Nodes && this.nodesController.back()) {
+    if (this.panel === HdyPanel.Nodes && (this.nodeGroup === 'hop' ? this.hopController : this.nodesController).back()) {
       return;
     }
     if (this.saving && !this.batchRunning) {
       return;
     }
-    if (this.panel === HdyPanel.Details) {
+    if (this.panel === HdyPanel.Details || (this.panel === HdyPanel.Add && this.creatingNode)) {
       this.detailsController.back();
     } else if (this.panel === HdyPanel.Info && this.fromList) {
-      this.showPanel(HdyPanel.Nodes);
+      this.returnToNodes();
     } else if (this.panel === HdyPanel.Updates) {
       if (this.pruning) {
         this.pruning = false;
@@ -2652,6 +3012,16 @@ struct Index {
   private fullPanel(): boolean {
     return USE_FLAT_PANELS || this.panel === HdyPanel.Nodes || this.panel === HdyPanel.Info || this.panel === HdyPanel.Logs ||
       this.panel === HdyPanel.Details;
+  }
+
+  private returnToNodes(): void {
+    const group = this.nodeGroup;
+    this.showPanel(HdyPanel.Nodes);
+    if (group === 'hop' && this.hopProfile()) {
+      this.switchGroup('hop');
+    } else if (group.startsWith('rule:') && routeFilters(this.config).includes(group.slice(5))) {
+      this.switchGroup(group);
+    }
   }
 
   private groupTitle(): string {
@@ -2672,6 +3042,9 @@ struct Index {
       this.nodeGroup = group;
     });
     if (group === 'hop') {
+      if (!this.hopCatalog.types.length) {
+        this.loadHopCatalog();
+      }
       this.updateHop();
     }
   }
@@ -2697,13 +3070,13 @@ struct Index {
   @Builder
   editSheet() {
     Column({ space: 12 }) {
-      if (this.panel !== HdyPanel.Quick && this.panel !== HdyPanel.Details) {
+      if (this.panel !== HdyPanel.Quick && this.panel !== HdyPanel.Details && !this.creatingNode) {
         Row({ space: 10 }) {
           if (this.panel === HdyPanel.Info && this.fromList) {
             Button({ type: ButtonType.Circle }) {
               SymbolGlyph($r('sys.symbol.arrow_left')).fontSize('21vp').fontColor([$r('app.color.ui_text')])
             }.height(44).width(44).backgroundColor(Color.Transparent).id('hdy-info-back').accessibilityText('返回')
-            .onClick((): void => this.showPanel(HdyPanel.Nodes))
+            .onClick((): void => this.returnToNodes())
           }
           if (this.panel === HdyPanel.Add && this.manual) {
             Button({ type: ButtonType.Circle }) {
@@ -2728,7 +3101,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.plus')).fontSize('23vp').fontColor([$r('app.color.ui_accent')])
             }
             .height(44).width(44).backgroundColor(Color.Transparent).id('hdy-profiles-add')
-            .enabled(!this.saving).accessibilityText('添加配置文件')
+            .enabled(!this.saving).accessibilityText(this.text('添加配置文件', 'Add profile'))
             .onClick((): void => this.showPanel(HdyPanel.Add))
           }
           if ((this.saving && !this.refreshingId) || this.picking || this.pasting) {
@@ -2748,6 +3121,9 @@ struct Index {
           })
         }
         .width('100%')
+      }
+      if (this.requestStatus) {
+        this.downloadBar()
       }
       if (this.issue.length > 0) {
         Text(this.issue)
@@ -2770,14 +3146,17 @@ struct Index {
             this.record('重新检查隧道');
             this.controller.recheck();
           },
-          onClear: (): void => { this.events = []; }
+          onClear: (): void => {
+            this.controller.incidents.clear();
+            this.events = [];
+          }
         })
           .layoutWeight(1)
       } else if (this.panel === HdyPanel.Add || (this.profiles.length === 0 && this.panel !== HdyPanel.Quick)) {
         if (this.authRow) {
           this.fileAuthForm()
         } else if (this.importRows.length) {
-          this.resultList(this.importRows, true)
+          this.resultList(true)
           Button('完成').id('hdy-import-done').width('100%').height(48).fontSize(16)
             .fontColor($r('app.color.ui_control')).backgroundColor($r('app.color.ui_accent'))
             .enabled(!this.saving)
@@ -2789,9 +3168,10 @@ struct Index {
         } else {
           HdyImportOptions({
             busy: this.saving || this.pasting || this.picking,
+            region: this.config.routeRegion ?? 'cn',
             onAction: (item: string): void => { this.chooseImport(item); },
             onPaste: (result: PasteButtonOnClickResult, code: number): void => this.pasteClicked(result, code),
-            onFree: (text: string, name: string): void => this.showManual(text, name),
+            onFree: (item: FreeEntry): void => this.addFree(item),
             onExpand: (expanded: boolean): void => { this.freeExpanded = expanded; }
           }).layoutWeight(1)
         }
@@ -2837,17 +3217,30 @@ struct Index {
           request: (op: string, index: number): Promise<InfoReply> => this.inspect(op, index)
         }).layoutWeight(1)
       } else if (this.panel === HdyPanel.Info && this.profiles.length) {
-        HdyNodeInfo({
-          profile: this.profiles[0], index: this.infoIndex, view: this.nodeView, online: this.vpnStatus === VpnState.Connected,
-          foreground: this.visible, label: autoModeLabel(this.config), selectServices: this.leakTest,
-          action: (op: string, index: number, plan?: SpeedPlan): void => { this.nodeAction(op, index, plan); },
-          request: (op: string, index: number, sites: string[]): Promise<InfoReply> => this.inspect(op, index, sites)
-        }).layoutWeight(1)
+        if (this.infoSecondary && this.hopProfile()) {
+          HdyNodeInfo({ profile: this.hopProfile()!, index: this.infoIndex, view: this.secondaryView(),
+            online: this.vpnStatus === VpnState.Connected, foreground: this.visible, label: '最低延迟',
+            secondary: true, isExit: this.isHopExit(),
+            action: (op: string, index: number, plan?: SpeedPlan): void => {
+              this.hopAction(op === 'test' ? 'chainTest' : (op === 'speed' ? 'chainSpeed' : 'chainClearSpeed'), index, plan);
+            },
+            request: (op: string, index: number, sites: string[]): Promise<InfoReply> => this.inspect(op, index, sites, true)
+          }).layoutWeight(1)
+        } else if (!this.infoSecondary) {
+          HdyNodeInfo({
+            profile: this.profiles[0], index: this.infoIndex, view: this.nodeView, online: this.vpnStatus === VpnState.Connected,
+            foreground: this.visible, label: autoModeLabel(this.config), selectServices: this.leakTest,
+            action: (op: string, index: number, plan?: SpeedPlan): void => { this.nodeAction(op, index, plan); },
+            request: (op: string, index: number, sites: string[]): Promise<InfoReply> => this.inspect(op, index, sites)
+          }).layoutWeight(1)
+        }
       } else if (this.panel === HdyPanel.Nodes && this.nodeGroup === 'hop') {
         if (this.hopProfile()) {
-          HdyChainNodes({ profile: this.hopProfile()!, view: this.hopState, selected: this.config.chainNode ?? AUTO_NODE,
+          HdyChainNodes({ controller: this.hopController, onInfo: (index: number): void => this.showInfo(index, true),
+            types: this.hopCatalog.types, warnings: this.hopCatalog.warnings,
+            profile: this.hopProfile()!, view: this.hopState, selected: this.config.chainNode ?? AUTO_NODE,
             online: this.vpnStatus === VpnState.Connected, busy: this.hopBusy || this.nodeView.testing || this.writing,
-            onAction: (op: string, index: number): void => { this.hopAction(op, index); } })
+            onAction: (op: string, index: number, plan?: SpeedPlan): void => { this.hopAction(op, index, plan); } })
             .layoutWeight(1).transition(TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: 12 })))
         } else {
           Text('请选择另一份配置文件').fontColor($r('app.color.ui_secondary')).layoutWeight(1)
@@ -2855,6 +3248,9 @@ struct Index {
       } else if (this.panel === HdyPanel.Nodes && this.nodeGroup.startsWith('rule:')) {
         ForEach([this.nodeGroup.slice(5)], (filter: string) => {
           HdyRuleGroup({ config: this.config, profile: this.profiles[0], filter: filter,
+            view: this.nodeView, warnings: this.catalog.warnings,
+            onInfo: (index: number): void => this.showInfo(index),
+            onTest: (op: string, index: number, plan?: SpeedPlan): void => { this.nodeAction(op, index, plan); },
             onCommit: async (next: AppSettings): Promise<void> => {
               if (await this.persistSettings(next)) {
                 this.switchGroup('');
@@ -2866,10 +3262,11 @@ struct Index {
           controller: this.nodesController, online: this.vpnStatus === VpnState.Connected,
           history: async (p: VpnProfile): Promise<number[]> => this.store ? this.store.nodeHistory(p) : [],
           clearHistory: async (): Promise<void> => { await this.store?.clearNodeHistory(); },
+          onHistoryFailure: (): void => this.toast(this.text('未能清除节点使用记录', 'Could not clear proxy history')),
           onKeep: (profile: VpnProfile, value: KeepTop): Promise<boolean> => this.saveKeep(profile, value),
           profile: this.profiles[0],
           autoLabel: autoModeLabel(this.config), lowest: (this.config.autoMode ?? 'lowest') === 'lowest',
-          protocols: this.protocols,
+          protocols: this.catalog.types, warnings: this.catalog.warnings,
           flags: this.flags, info: (index: number): void => this.showInfo(index),
           view: this.nodeView,
           switching: this.switching,
@@ -2881,7 +3278,7 @@ struct Index {
       } else {
         SettingsPage({
           config: this.config, profiles: this.profiles, quick: true, connected: this.vpnStatus === VpnState.Connected,
-          section: $quickSection, routeLink: this.routeLink,
+          section: $quickSection, motion: this.motion, routeLink: this.routeLink, cardView: this.cardView,
           onClose: (): void => { this.sheetVisible = false; },
           onRulesUpdated: (): void => this.rulesUpdated(),
           onSave: (value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> => this.persistSettings(value, identity),
@@ -2896,7 +3293,7 @@ struct Index {
     .padding({ top: 8, bottom: Math.max(16, this.insetBottom),
       left: this.insetLeft + 20, right: this.insetRight + 20 })
     .alignItems(HorizontalAlign.Start)
-    .backgroundColor($r('app.color.ui_background'))
+    .backgroundColor(this.config.theme === 'black' ? Color.Black : $r('app.color.ui_background'))
   }
 
   @Builder
@@ -2906,11 +3303,12 @@ struct Index {
         Image($r('app.media.hdy_logo'))
           .width(24)
           .height(24)
+          .fillColor(this.config.theme === 'black' ? $r('app.color.ui_accent') : '#455FE9')
           .accessibilityLevel('no')
         Text('Hiddify')
           .fontSize(22)
           .fontWeight(FontWeight.Medium)
-          .fontColor($r('app.color.ui_text'))
+          .fontColor(this.config.theme === 'black' ? Color.White : $r('app.color.ui_text'))
         if (this.versionName.length > 0) {
           Text(this.versionName)
             .padding({ left: 5, right: 5, top: 2, bottom: 2 })
@@ -2921,7 +3319,7 @@ struct Index {
             .maxFontScale(1.3)
         }
       } else {
-        Text('设置')
+        Text(this.text('设置', 'Settings'))
           .fontSize(22)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.ui_text'))
@@ -2931,7 +3329,7 @@ struct Index {
         SymbolGlyph($r('sys.symbol.lock_shield')).fontColor([$r('app.color.ui_accent')]).fontSize('22vp')
       }
       .width(44).height(44).backgroundColor(Color.Transparent)
-      .id('hdy-leak').accessibilityText('泄漏检查')
+      .id('hdy-leak').accessibilityText(this.text('泄漏检查', 'Leak check'))
       .onClick((): void => {
         this.getUIContext().animateTo({ duration: 230, curve: Curve.EaseOut }, (): void => {
           this.networkPage = false;
@@ -2946,7 +3344,7 @@ struct Index {
           }
         }
         .width(46).height(46).backgroundColor(Color.Transparent)
-        .id('hdy-connections').accessibilityText('活动连接')
+        .id('hdy-connections').accessibilityText(this.text('活动连接', 'Connections'))
         .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({ x: 0.8, y: 0.8 })))
         .onClick((): void => { this.connections = true; })
       }
@@ -2972,12 +3370,12 @@ struct Index {
   goalMenu() {
     Menu() {
       ForEach(AUTO_MODES, (mode: string) => {
-        MenuItem({ content: MODE_LABELS[mode] })
+        MenuItem({ content: localizedMode(MODE_LABELS[mode], this.language) })
           .selected(this.profiles[0]?.selected === AUTO_NODE && (this.config.autoMode ?? 'lowest') === mode)
           .selectIcon(true).id('hdy-goal-' + mode)
           .onClick((): void => this.chooseGoal(mode))
       }, (mode: string): string => mode)
-      MenuItem({ content: '自动选择设置' }).id('hdy-goal-settings')
+      MenuItem({ content: this.text('自动选择设置', 'Auto selection settings') }).id('hdy-goal-settings')
         .onClick((): void => this.openSetting('auto'))
     }
   }
@@ -3005,7 +3403,8 @@ struct Index {
           } else {
             SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize('15vp').fontColor([$r('app.color.ui_accent')])
           }
-          Text(this.canRecoverNode() ? '切换到最快节点' : statusDelay(this.homeDelay(), true))
+          Text(this.canRecoverNode() ? this.text('切换到最快节点', 'Switch to fastest') :
+            localizedMode(statusDelay(this.homeDelay(), true), this.language))
             .fontSize(14).fontWeight(FontWeight.Medium).maxLines(1)
             .fontColor(this.homeDelay() === -1 && !this.canRecoverNode() ? $r('app.color.ui_error') : $r('app.color.ui_text'))
         }
@@ -3022,7 +3421,7 @@ struct Index {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: 5 }) {
           SymbolGlyph($r('sys.symbol.network_acceleration')).fontSize('17vp').fontColor([$r('app.color.ui_accent')])
-          Text('连接健康').fontSize(14).fontColor($r('app.color.ui_text'))
+          Text(this.text('连接健康', 'Connection health')).fontSize(14).fontColor($r('app.color.ui_text'))
         }
       }.height(44).padding({ left: 10, right: 10 }).id('hdy-health')
       .backgroundColor(Color.Transparent).onClick((): void => this.showPanel(HdyPanel.Health))
@@ -3034,14 +3433,18 @@ struct Index {
   connection() {
     Column({ space: 12 }) {
       HdyConnectionButton({
+        motion: this.motion && this.tab === 0 && !this.sheetVisible,
         protectedMode: !!this.config.killSwitch && this.vpnStatus !== VpnState.Unconfirmed,
         hold: this.shouldHold(),
         status: this.vpnStatus,
         ready: this.coreStatus !== HdyCoreState.Loading,
         upLight: this.upLight,
         downLight: this.downLight,
-        actionName: this.shouldHold() ? '长按断开并解除保护' : this.vpnStatus === VpnState.Connected ? '断开连接' :
-          (this.vpnStatus === VpnState.Starting ? '取消连接' : this.statusText()),
+        actionName: this.shouldHold() ? this.text('长按断开并解除保护', 'Hold to disconnect and disable protection') :
+          this.vpnStatus === VpnState.Connected ? this.text('断开连接', 'Disconnect') :
+          (this.vpnStatus === VpnState.Starting ? this.text('取消连接', 'Cancel connection') : this.statusText()),
+        onHoldHint: (): void => this.toast(this.text('长按 1.5 秒断开 VPN 并解除保护',
+          'Hold for 1.5 seconds to disconnect and disable the kill switch')),
         onToggle: (): void => {
           this.toggleVpn();
         }
@@ -3056,30 +3459,30 @@ struct Index {
         this.healthControls()
       }
       if (this.config.serviceMode === 'proxy' || this.config.allowConnectionFromLan || this.config.localProxyInVpn) {
-        Button(this.config.serviceMode === 'proxy' ? '手动设置代理' : '代理连接信息')
+        Button(this.config.serviceMode === 'proxy' ? this.text('手动设置代理', 'Set proxy manually') : this.text('代理连接信息', 'Proxy details'))
           .fontSize(15).height(44).fontColor($r('app.color.ui_accent')).id('hdy-home-proxy')
           .backgroundColor($r('app.color.ui_container')).systemMaterial(this.nodeSurface)
           .onClick((): void => this.openSetting(this.config.allowConnectionFromLan ? 'proxyLan' : 'proxyLocal'))
       }
       if (this.profiles.length && failedPool(this.readyDelays(), this.profiles[0].nodes.length,
         this.nodeView.testing)) {
-        Text('没有可用节点，点此重新测速').fontSize(14).fontColor($r('app.color.ui_error'))
+        Text(this.text('没有可用节点，点此重新测速', 'No available proxies. Retest')).fontSize(14).fontColor($r('app.color.ui_error'))
           .constraintSize({ minHeight: 44 }).id('hdy-no-available')
           .onClick((): void => { this.nodeAction('test', -1); })
       }
       if (this.vpnDetail.length > 0 || this.coreStatus === HdyCoreState.Failed) {
-        Text(this.vpnDetail || '核心启动失败')
+        Text(this.vpnDetail || this.text('核心启动失败', 'Could not start the core'))
           .fontSize(14)
           .textAlign(TextAlign.Center)
           .fontColor($r('app.color.ui_error'))
           .padding({ left: 24, right: 24 })
         if (this.allowSeparateStores && this.vpnStatus === VpnState.Idle) {
-          Button('另建加密库').id('hdy-separate-stores').height(46)
+          Button(this.text('另建加密库', 'Create separate databases')).id('hdy-separate-stores').height(46)
             .fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_container'))
             .onClick((): void => this.confirmSeparateStores())
         }
         if (this.vpnStatus === VpnState.Connected) {
-          Button('重新检查')
+          Button(this.text('重新检查', 'Check again'))
             .height(44).fontSize(15).padding({ left: 16, right: 16 })
             .fontColor($r('app.color.ui_accent'))
             .backgroundColor($r('app.color.ui_container'))
@@ -3099,84 +3502,95 @@ struct Index {
   }
 
   @Builder
-  activeNode() {
-    Row({ space: 6 }) {
-      Stack() {
-        if (this.config.chainGroup && this.config.chainStatus === 'extra_security') {
-          HdyNodeIcon({ label: this.hopName(), automatic: this.hopName() === '自动选择' })
-        } else {
-          HdyNodeIcon({ label: this.activeLabel(), automatic: !this.activeLabel(),
-            server: flagFor(this.flags, this.member()).server, exit: flagFor(this.flags, this.member()).exit })
-        }
-      }
-      .width(44).height(44).id('hdy-home-info').accessibilityText('查看节点详情')
-      .onClick((): void => {
-        if (this.config.chainGroup && this.config.chainStatus === 'extra_security') {
-          this.showPanel(HdyPanel.Nodes);
-          this.switchGroup('hop');
-        } else {
-          this.showInfo(this.member());
-        }
-      })
-      Column({ space: 6 }) {
-        Row({ space: 8 }) {
-          Text(this.config.chainGroup && this.config.chainStatus === 'extra_security' ?
-            nodeLabel(this.hopName()) : this.activeName()).id('hdy-node-title')
-            .fontWeight(FontWeight.Medium)
-            .fontSize(16)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .ellipsisMode(EllipsisMode.CENTER)
-            .fontColor($r('app.color.ui_text'))
-            .layoutWeight(1)
-          if (this.nodeView.distributed && this.activeMode()) {
-            Text('最近分配').id('hdy-node-recent')
-              .fontSize(12).fontColor($r('app.color.ui_secondary')).maxLines(1).maxFontScale(1.35)
-          }
-        }
-        .width('100%')
-        if (this.config.chainGroup) {
-          Text(this.config.chainStatus === 'unblocker' ? '前置 · ' + nodeLabel(this.hopName()) :
-            '主节点 · ' + this.activeName()).id('hdy-chain-member')
-            .fontSize(13).fontColor($r('app.color.ui_secondary')).maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        } else if (this.vpnStatus === VpnState.Connected) {
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
-            if (this.activeMode()) {
-              Text(this.activeMode()).id('hdy-node-mode')
-                .fontSize(13).fontColor($r('app.color.ui_secondary')).margin({ right: 12 })
-            }
-            Row({ space: 6 }) {
-              SymbolGlyph($r('sys.symbol.arrow_up')).fontSize('13vp').fontColor([$r('app.color.ui_accent')])
-              Text(displaySize(this.upBytes)).fontSize(13).fontColor($r('app.color.ui_secondary'))
-              SymbolGlyph($r('sys.symbol.arrow_down')).fontSize('13vp').fontColor([$r('app.color.ui_accent')])
-              Text(displaySize(this.downBytes)).fontSize(13).fontColor($r('app.color.ui_secondary'))
-            }
-            .id('hdy-node-traffic')
-          }
-          .width('100%')
-        }
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-      Button({ type: ButtonType.Circle }) {
-        SymbolGlyph($r('sys.symbol.wand_and_stars')).fontSize('20vp').fontColor([$r('app.color.ui_accent')])
-      }
-      .width(44).height(44).backgroundColor(Color.Transparent).id('hdy-home-goal')
-      .accessibilityText('自动选择策略').bindMenu(this.goalMenu)
-      SymbolGlyph($r('sys.symbol.chevron_right'))
-        .fontSize('16vp')
-        .fontColor([$r('app.color.ui_secondary')])
+  homeGoal() {
+    Button({ type: ButtonType.Circle }) {
+      SymbolGlyph($r('sys.symbol.wand_and_stars')).fontSize('20vp').fontColor([$r('app.color.ui_accent')])
     }
-    .width('100%')
-    .padding({ top: 12, bottom: 12, left: 9, right: 14 })
-    .backgroundColor(this.nodeSurface ? Color.Transparent : $r('app.color.ui_surface'))
-    .borderRadius(15)
-    .systemMaterial(this.nodeSurface)
-    .id('hdy-nodes')
-    .accessibilityText(this.activeDescription())
-    .onClick((): void => this.showPanel(HdyPanel.Nodes))
-    .gesture(LongPressGesture().onAction((): void => this.showInfo(this.member())))
+    .width(44).height(44).backgroundColor(Color.Transparent).id('hdy-home-goal')
+    .accessibilityText(this.text('自动选择策略', 'Selection strategy')).bindMenu(this.goalMenu)
+  }
+
+  private isHopExit(): boolean {
+    return !!this.config.chainGroup && this.config.chainStatus === 'extra_security';
+  }
+
+  private displayHop(): string {
+    if (!this.hopProfile()) {
+      return this.text('节点组不可用', 'Group unavailable');
+    }
+    if (this.config.chainNode === AUTO_NODE &&
+      (this.vpnStatus !== VpnState.Connected || this.hopState.active < 0)) {
+      return this.text('自动选择', 'Auto');
+    }
+    return nodeLabel(this.hopName());
+  }
+
+  private homeMember(): number {
+    if (!this.isHopExit()) {
+      return this.member();
+    }
+    const hop = this.hopProfile();
+    if (!hop) {
+      return -1;
+    }
+    return this.vpnStatus === VpnState.Connected && this.hopState.active >= 0 ?
+      this.hopState.active : hop.nodes.indexOf(this.config.chainNode ?? '');
+  }
+
+  private secondaryView(): NodeView {
+    return { active: this.hopState.active, testing: this.hopState.testing || this.hopBusy || this.nodeView.testing,
+      values: { delays: this.hopState.delays, uploads: this.hopState.uploads ?? [], downloads: this.hopState.downloads ?? [] } };
+  }
+
+  private homeNodeAction(speed: boolean): void {
+    const index = this.homeMember();
+    const hop = this.isHopExit();
+    if (speed && index >= 0) {
+      if (hop) {
+        this.hopController.openSpeed = index;
+      } else {
+        this.nodesController.openSpeed = index;
+      }
+      this.showPanel(HdyPanel.Nodes);
+      if (hop) {
+        this.switchGroup('hop');
+      }
+    } else if (!hop || this.hopProfile()) {
+      this.showInfo(index, hop);
+    }
+  }
+
+  @Builder
+  activeNode() {
+    HdyHomeNode({
+      name: this.isHopExit() ? this.displayHop() : this.activeName(),
+      iconLabel: this.isHopExit() ? (this.homeMember() < 0 ? '' : this.hopName()) : this.activeLabel(),
+      flags: flagFor(this.flags, this.isHopExit() ? -1 : this.member()),
+      exitIP: this.observedMember === this.homeMember() ? this.observedExit : '',
+      protocol: (this.isHopExit() ? this.hopCatalog : this.catalog).types[this.homeMember()] ?? '',
+      mode: this.activeMode(),
+      secondary: !this.config.chainGroup ? '' : this.isHopExit() ?
+        this.text('主节点 · ', 'Main · ') + this.activeName() : this.text('前置 · ', 'First hop · ') + this.displayHop(),
+      recent: this.nodeView.distributed && this.activeMode() ? this.text('最近分配', 'Last assigned') : '',
+      description: this.isHopExit() ? this.text('落地节点，', 'Exit, ') + this.displayHop() : this.activeDescription(),
+      infoLabel: this.text('查看节点详情', 'Proxy details'),
+      speedLabel: this.text('带宽测速，长按测延迟', 'Speed test, hold to check latency'),
+      online: this.vpnStatus === VpnState.Connected,
+      canTest: (!this.isHopExit() || this.vpnStatus === VpnState.Connected) && this.homeMember() >= 0 &&
+        !this.nodeView.testing && !this.hopState.testing,
+      up: this.upBytes, down: this.downBytes, goal: (): void => { this.homeGoal(); },
+      onInfo: (): void => this.homeNodeAction(false),
+      onList: (): void => this.showPanel(HdyPanel.Nodes),
+      onTest: (): void => this.homeNodeAction(true),
+      onLatency: (): void => {
+        if (this.isHopExit()) {
+          this.hopAction('chainTest', this.homeMember());
+        } else {
+          this.nodeAction('test', this.member());
+        }
+      },
+      onChain: (): void => this.openSetting('chain')
+    })
   }
 
   @Builder
@@ -3186,7 +3600,7 @@ struct Index {
         .width('100%')
         .height('100%')
         .objectFit(ImageFit.Cover)
-        .opacity(this.darkMode ? 0.024 : 0.125)
+        .opacity(this.config.theme === 'black' ? 0 : this.darkMode ? 0.024 : 0.125)
         .accessibilityLevel('no')
         .hitTestBehavior(HitTestMode.None)
       Scroll() {
@@ -3195,7 +3609,7 @@ struct Index {
             if (this.profiles.length > 0) {
               HdyProfileCard({
                 profile: this.profiles[0],
-                main: true,
+                main: true, upgrades: this.nodeView.upgrades?.length ?? 0,
                 busy: this.saving,
                 refreshing: this.refreshingId === this.profiles[0].id,
                 outcome: this.outcomeId === this.profiles[0].id ? this.outcome : 0,
@@ -3212,7 +3626,7 @@ struct Index {
             if (this.profiles.length > 0) {
               this.activeNode()
               Row({ space: 6 }) {
-                Text('快速设置').fontSize(14).fontColor($r('app.color.ui_text'))
+                Text(this.text('快速设置', 'Quick settings')).fontSize(14).fontColor($r('app.color.ui_text'))
                 SymbolGlyph($r('sys.symbol.chevron_up')).fontSize('12vp').fontColor([$r('app.color.ui_text')])
               }
               .padding({ left: 16, right: 12, top: 9, bottom: 9 })
@@ -3237,7 +3651,7 @@ struct Index {
     }
     .radialGradient({
       center: ['50%', '42.5%'], radius: '100%',
-      colors: [[$r('app.color.ui_sky'), 0], ['#00FFFFFF', 1]]
+      colors: [[this.config.theme === 'black' ? '#00000000' : $r('app.color.ui_sky'), 0], ['#00FFFFFF', 1]]
     })
     .width('100%')
     .layoutWeight(1)
@@ -3247,7 +3661,9 @@ struct Index {
   settings() {
     SettingsPage({
       config: this.config, profiles: this.profiles, quick: false, connected: this.vpnStatus === VpnState.Connected,
-      section: $section,
+      idle: this.vpnStatus === VpnState.Idle || this.vpnStatus === VpnState.Failed,
+      section: $section, motion: this.motion, insetBottom: this.insetBottom,
+      rootFooter: (): void => { this.tabBar(); }, editingCard: this.editingCard,
       showOldStores: this.oldStores && this.storesReady && !this.saving && this.vpnStatus === VpnState.Idle,
       onRemoveOldStores: (): void => this.confirmRemoveOldStores(),
       onLogs: (): void => this.showPanel(HdyPanel.Logs),
@@ -3257,12 +3673,26 @@ struct Index {
       onNodes: (): void => this.showPanel(HdyPanel.Nodes)
     })
       .layoutWeight(1)
-      .padding({ bottom: this.section ? this.insetBottom : 0 })
       .visibility(this.tab === 1 && !this.connections && !this.leakTest ? Visibility.Visible : Visibility.None)
   }
 
   @Builder
-  tabItem(index: number, name: string, icon: Resource) {
+  tabBar() {
+    Row() {
+      this.tabItem(0, $r('sys.symbol.power'))
+      this.tabItem(1, $r('sys.symbol.gearshape_fill'))
+    }
+    .width('100%')
+    .padding({ bottom: this.insetBottom })
+    .backgroundColor(this.config.theme === 'black' ? Color.Black : $r('app.color.ui_surface'))
+  }
+
+  private tabLabel(index: number): string {
+    return index === 0 ? this.text('主页', 'Home') : this.text('设置', 'Settings');
+  }
+
+  @Builder
+  tabItem(index: number, icon: Resource) {
     Column({ space: 4 }) {
       Stack() {
         Row()
@@ -3277,7 +3707,7 @@ struct Index {
           .fontSize('22vp')
           .fontColor([this.tab === index ? $r('app.color.ui_text') : $r('app.color.ui_secondary')])
       }
-      Text(name)
+      Text(this.tabLabel(index))
         .fontSize(12)
         .fontWeight(this.tab === index ? FontWeight.Medium : FontWeight.Regular)
         .fontColor(this.tab === index ? $r('app.color.ui_text') : $r('app.color.ui_secondary'))
@@ -3287,10 +3717,49 @@ struct Index {
     .accessibilityGroup(true)
     .id('hdy-tab-' + index)
     .enabled(index === 0 || this.storesReady)
-    .accessibilityText((this.tab === index ? '已选，' : '') + name)
+    .accessibilityText((this.tab === index ? this.text('已选，', 'Selected, ') : '') + this.tabLabel(index))
     .onClick((): void => {
       this.tab = index;
     })
+  }
+
+  @Builder
+  downloadBar() {
+    Row({ space: 10 }) {
+      LoadingProgress().width(20).height(20).color($r('app.color.ui_accent'))
+      Text(this.requestStatus).layoutWeight(1).fontSize(14).fontColor($r('app.color.ui_text')).maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis }).id('hdy-download-status')
+      Button(this.batchRunning ? this.text('停止更新', 'Stop updates') : '取消').id('hdy-download-stop').enabled(this.canCancel)
+        .height(44).fontColor($r('app.color.ui_accent')).backgroundColor($r('app.color.ui_surface'))
+        .onClick((): void => { this.download?.cancel(); })
+    }.width('100%').padding({ left: 12, right: 4, top: 4, bottom: 4 }).borderRadius(18)
+    .backgroundColor($r('app.color.ui_container')).systemMaterial(this.nodeSurface)
+    .transition(TransitionEffect.OPACITY)
+  }
+
+  @Builder
+  batchBar() {
+    Row({ space: 4 }) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          if (this.batchRunning) {
+            LoadingProgress().width(20).height(20).color($r('app.color.ui_accent'))
+          }
+          Text((this.batchStopped ? '已停止，' : '') + updateSummary(this.batchRows))
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1).fontSize(14)
+            .fontColor($r('app.color.ui_text'))
+          SymbolGlyph($r('sys.symbol.chevron_down')).fontSize('14vp').fontColor([$r('app.color.ui_accent')])
+        }.width('100%')
+      }.backgroundColor(Color.Transparent).layoutWeight(1).height(44).padding({ left: 14, right: 10 })
+      .id('hdy-batch-open').onClick((): void => { this.showPanel(HdyPanel.Updates); })
+      if (!this.batchRunning) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.xmark')).fontSize('15vp').fontColor([$r('app.color.ui_secondary')])
+        }.height(44).width(44).accessibilityText('收起更新结果').backgroundColor(Color.Transparent)
+        .onClick((): void => { this.showBatch = false; })
+      }
+    }.width('100%').height(48).backgroundColor($r('app.color.ui_container')).systemMaterial(this.nodeSurface)
+    .transition(TransitionEffect.OPACITY)
   }
 
   @Builder
@@ -3328,20 +3797,19 @@ struct Index {
       if (this.tab === 1 || this.section.length > 0) {
         this.settings()
       }
-      if (!this.connections && !this.leakTest && (this.tab === 0 || !this.section)) {
-        Row() {
-          this.tabItem(0, '主页', $r('sys.symbol.power'))
-          this.tabItem(1, '设置', $r('sys.symbol.gearshape_fill'))
-        }
-        .width('100%')
-        .padding({ bottom: this.insetBottom })
-        .backgroundColor($r('app.color.ui_surface'))
+      if (!this.sheetVisible && this.saving && !this.batchRunning && this.requestStatus) {
+        this.downloadBar()
+      } else if (!this.sheetVisible && (this.showBatch || this.batchRunning) && this.batchRows.length) {
+        this.batchBar()
+      }
+      if (!this.connections && !this.leakTest && this.tab === 0) {
+        this.tabBar()
       }
     }
     .width('100%')
     .height('100%')
     .padding({ top: this.insetTop, left: this.insetLeft, right: this.insetRight })
-    .backgroundColor($r('app.color.ui_background'))
+    .backgroundColor(this.config.theme === 'black' ? Color.Black : $r('app.color.ui_background'))
     .bindSheet($$this.sheetVisible, this.editSheet, {
       height: this.panelHeight(),
       detents: [this.panelHeight(), SheetSize.LARGE],
@@ -3352,7 +3820,7 @@ struct Index {
       dragBar: !this.fullPanel(),
       showClose: false,
       maskColor: $r('app.color.ui_modal_mask'),
-      backgroundColor: $r('app.color.ui_background'),
+      backgroundColor: this.config.theme === 'black' ? Color.Black : $r('app.color.ui_background'),
       onDisappear: (): void => {
         this.routeLink = '';
         this.clearDraft();
@@ -3368,7 +3836,13 @@ struct Index {
 
   build() {
     Stack() {
-      this.appContent()
+      if (this.welcoming) {
+        HdyWelcome({ onStart: (region: string, language: string): Promise<boolean> => this.finishWelcome(region, language) })
+          .padding({ top: this.insetTop, bottom: this.insetBottom + 16, left: this.insetLeft, right: this.insetRight })
+          .backgroundColor($r('app.color.ui_background'))
+      } else {
+        this.appContent()
+      }
       if (this.vpnPrompt) {
         Scroll() {
           HdyVpnLogin({
@@ -3386,10 +3860,5 @@ struct Index {
         .transition(TransitionEffect.OPACITY)
       }
     }.width('100%').height('100%')
-    .onTouch((event: TouchEvent): void => {
-      if (event.type === TouchType.Down) {
-        desktopSession.cancelReturn();
-      }
-    })
   }
 }

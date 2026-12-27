@@ -424,7 +424,7 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 
 按钮用[卡片后台调用](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/arkts-ui-widget-event-call)唤起单例 `EntryAbility`。即使没有创建窗口，卡片也能复用首页的 VPN 控制器。每个实例单独校验票据，移除卡片时销毁票据。首次 VPN 授权、登录或解除保护请在应用内完成。仅从卡片冷启动时，系统可能没有可供上划的最近任务，此时用卡片或通知断开。
 
-长按菜单的[静态快捷方式](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/application-startup-process)由系统先启动应用。成功后自动返回桌面，遇到错误或用户开始操作则保留当前界面。通过系统提供的[启动原因](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-abilityconstant/)或[桌面调用方](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/faqs-ability-99/)确认来源。公开订阅链接不能携带 VPN 命令。
+长按菜单的[静态快捷方式](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/application-startup-process)会打开 Hiddify 首页，执行「连接」「断开连接」或「切换连接」后停留在应用内。想留在桌面时，点服务卡片上的电源按钮。通过系统提供的[启动原因](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-abilityconstant/)或[桌面调用方](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/faqs-ability-99/)确认来源。公开订阅链接不能携带 VPN 命令。
 
 开启「VPN 状态通知」后，VPN 扩展建立隧道时，UIAbility 按[华为 VPN 保活指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/network-kit-faq-0015)申请 `dataTransfer`，让后台连接有机会完成双栈 HTTPS 验证。系统创建一条长时任务通知。API 26.0.1 起使用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress)更新速率与累计流量，省略百分比。显示「点按断开」时，点通知直接断开。API 26.0.0 使用系统返回的通知 ID 更新下载模板，按钮呈现由系统决定。
 
@@ -446,7 +446,7 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 
 在 API 26 真机上用 HDC 的 `uitest` 定位 Hiddify 的桌面图标，从「卡片」添加 2×4 卡片，保留原 2×2 卡片。通过标题、控件 ID 和区域确认目标，避免依赖固定坐标。只移除 Hiddify 的最近任务。
 
-- 长按菜单连接后自动返回桌面。移除最近任务后，观察到界面销毁、核心停止、长时任务结束，两张卡片均恢复未连接，VPN 进程、网卡与双栈默认路由均已清理。
+- 早期版本曾在长按菜单连接后自动返回桌面，现已取消这一行为。移除最近任务后，观察到界面销毁、核心停止、长时任务结束，两张卡片均恢复未连接，VPN 进程、网卡与双栈默认路由均已清理。
 - 无界面进程时点横卡电源键，系统返回一个与通知 ID 匹配的 `dataTransfer` 任务，隧道内 IPv4 和 IPv6 HTTPS 均返回 204。连接持续超过 12 分钟，期间手机自动锁屏。解锁后应用和 VPN 进程未更换，收发计数增长，仍只有一条速率通知。点按通知后在桌面完成断开。
 - 这些结果来自 USB 调试机。单次测试无法覆盖整夜待机、低电量或内存压力。重载期间的断开、任务释放失败、重复通知移除和旧卡片失效另用模拟事件测试。
 

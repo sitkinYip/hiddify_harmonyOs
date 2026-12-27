@@ -183,6 +183,8 @@ func (r *importReport) recordLinks(skipped *ray2sing.SkippedLinks, nested int, e
 			r.Unsupported++
 		case strings.Contains(skipped.FirstReason, "unknown transport type"):
 			r.Reason = "transport"
+		case strings.Contains(skipped.FirstReason, "parse host key"):
+			r.Reason = "hostKey"
 		default:
 			r.Reason = "invalidLink"
 		}
@@ -213,11 +215,15 @@ func (r *importReport) recordLinks(skipped *ray2sing.SkippedLinks, nested int, e
 		switch {
 		case strings.Contains(rejected.FirstError, "unknown transport type"):
 			r.Reason = "transport"
+		case strings.Contains(rejected.FirstError, "parse host key"):
+			r.Reason = "hostKey"
 		case bad > 0:
 			r.Reason = "invalidLink"
 		case unknown > 0:
 			r.Reason = "unsupportedScheme"
 		}
+	case strings.Contains(err.Error(), "parse host key"):
+		r.Reason = "hostKey"
 	case errors.Is(err, config.ErrHTMLContent):
 		r.Reason = "html"
 	case errors.Is(err, convert.ErrNotSupportType), strings.Contains(err.Error(), "unknown outbound type: "),
@@ -270,7 +276,7 @@ func readLogins(content string, preferred *string, report *importReport, hints *
 	// Sing-box also exports a single endpoint object. Wrap only a document
 	// explicitly typed as a client endpoint, preserving every field verbatim.
 	if strings.HasPrefix(content, "{") && (strings.Contains(content, C.TypeOpenVPNClient) ||
-		strings.Contains(content, C.TypeSSTPClient) || strings.Contains(content, C.TypeWireGuard)) {
+		strings.Contains(content, C.TypeSSTPClient) || strings.Contains(content, C.TypeWireGuard) || strings.Contains(content, C.TypeAwg)) {
 		var single struct {
 			Type string `json:"type"`
 		}
@@ -281,6 +287,9 @@ func readLogins(content string, preferred *string, report *importReport, hints *
 	cfg, err := config.ParseConfig(ctx, &config.ReadOptions{Content: deferSSTPLogin(content)}, false, proxyOptions(), false)
 	if report != nil {
 		report.recordLinks(skipped, int(nested.Load()), err)
+		if err != nil && strings.HasPrefix(content, "ssh://") && !strings.Contains(content, "hk=") {
+			report.Reason = "hostKey"
+		}
 	}
 	if err != nil || cfg == nil {
 		return nil, parseFailed
@@ -301,6 +310,9 @@ func readLogins(content string, preferred *string, report *importReport, hints *
 				switch issue {
 				case malformedNode:
 					report.Invalid++
+					if opts, valid := node.Options.(*option.SSHOutboundOptions); valid && len(opts.HostKey) == 0 && report.Reason == "" {
+						report.Reason = "hostKey"
+					}
 				case unsupportedNode:
 					report.Unsupported++
 				case dependentNode:
@@ -384,26 +396,70 @@ func classifyOutbound(node option.Outbound, detour string) nodeStatus {
 		kind = invalid.OriginalType
 	}
 	switch kind {
-	case C.TypeOpenVPNClient, C.TypeSSTPClient, C.TypeWireGuard:
+	case C.TypeOpenVPNClient, C.TypeSSTPClient, C.TypeWireGuard, C.TypeAwg:
 		if issue := endpointIssue(node); issue != usableNode {
 			return issue
+		}
+	case C.TypeSSH:
+		opts, valid := node.Options.(*option.SSHOutboundOptions)
+		if !valid || opts.PrivateKeyPath != "" {
+			return unsupportedNode
+		}
+		if opts.ServerPort == 0 || len(opts.HostKey) == 0 || (opts.Password == "" && len(opts.PrivateKey) == 0) {
+			return malformedNode
+		}
+		for _, key := range opts.HostKey {
+			if strings.TrimSpace(key) == "" {
+				return malformedNode
+			}
+		}
+	case C.TypeShadowTLS:
+		opts, valid := node.Options.(*option.ShadowTLSOutboundOptions)
+		if !valid || opts.ServerPort == 0 || opts.TLS == nil || !opts.TLS.Enabled || opts.Version < 0 || opts.Version > 3 ||
+			(opts.Version >= 2 && opts.Password == "") {
+			return malformedNode
+		}
+	case C.TypeJuicity:
+		opts, valid := node.Options.(*option.JuicityOutboundOptions)
+		if !valid || opts.ServerPort == 0 || opts.UUID == "" || opts.Password == "" {
+			return malformedNode
+		}
+	case C.TypeTrustTunnel:
+		opts, valid := node.Options.(*option.TrustTunnelOutboundOptions)
+		if !valid || opts.ServerPort == 0 || opts.Username == "" || opts.Password == "" || opts.TLS == nil || !opts.TLS.Enabled {
+			return malformedNode
+		}
+	case C.TypeMieru:
+		opts, valid := node.Options.(*option.MieruOutboundOptions)
+		if !valid || opts.UserName == "" || opts.Password == "" || len(opts.PortBindings) == 0 ||
+			(opts.ServerPort != 0 && (len(opts.PortBindings) != 1 || opts.PortBindings[0].Port != opts.ServerPort)) {
+			return malformedNode
+		}
+		for _, binding := range opts.PortBindings {
+			if (!strings.EqualFold(binding.Protocol, "TCP") && !strings.EqualFold(binding.Protocol, "UDP")) ||
+				(binding.Port == 0) == (binding.PortRange == "") {
+				return malformedNode
+			}
 		}
 	case C.TypeSOCKS, C.TypeHTTP, C.TypeShadowsocks, C.TypeTrojan, C.TypeVLESS, C.TypeVMess,
 		C.TypeHysteria, C.TypeHysteria2, C.TypeTUIC, C.TypeAnyTLS, C.TypeSnell:
 	case C.TypeSelector, C.TypeURLTest, C.TypeBalancer, C.TypeFallback, C.TypeBlock, C.TypeDNS, C.TypeBridge:
 		return helperNode
 	case C.TypeDirect:
-		if opts, ok := node.Options.(*option.DirectOutboundOptions); ok && (opts.FinalMask != nil || opts.TLSFragment.Enabled) {
+		opts, valid := node.Options.(*option.DirectOutboundOptions)
+		if !valid || (!opts.TLSFragment.Enabled && opts.FinalMask.IsEmpty()) {
+			return helperNode
+		}
+		if opts.Detour != "" || detour != "" {
 			return unsupportedNode
 		}
-		return helperNode
 	case "", C.TypeHInvalidConfig:
 		return malformedNode
 	default:
 		return unsupportedNode
 	}
 	server, ok := node.Options.(option.ServerOptionsWrapper)
-	if !isEndpoint(node) && (!ok || strings.TrimSpace(server.TakeServerOptions().Server) == "") {
+	if kind != C.TypeDirect && !isEndpoint(node) && (!ok || strings.TrimSpace(server.TakeServerOptions().Server) == "") {
 		return malformedNode
 	}
 	if dialer, ok := node.Options.(option.DialerOptionsWrapper); ok {

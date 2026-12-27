@@ -22,9 +22,13 @@ type settings struct {
 	MixedPort, LanSharingPort               uint16
 	EnableMixedPort, AllowConnectionFromLAN bool
 	LocalProxyAuth, LocalProxyInVpn         bool
+	MemoryLimit                             bool
 	LanSharingAllowedIPs                    []string
 	KillSwitch                              bool
+	Serverless                              bool
 
+	StrictRoute                            bool
+	CertificateStore, TunImplementation    string
 	MTU                                    int
 	IPv6                                   bool
 	IPv6Mode                               string
@@ -70,6 +74,7 @@ type settings struct {
 }
 
 type routeRule struct {
+	PackageNames                                            []string `json:"packageNames,omitempty"`
 	ID, ProxyFilter                                         string
 	RuleSets                                                []string
 	Enabled                                                 bool
@@ -106,6 +111,18 @@ func readSettings(raw string) (settings, bool) {
 		return settings{}, false
 	}
 	if !s.validListeners() || !s.normalizeAuto() || !s.KeepTop.valid() {
+		return settings{}, false
+	}
+	switch s.CertificateStore {
+	case "", "system", "chrome", "mozilla":
+	default:
+		return settings{}, false
+	}
+	switch s.TunImplementation {
+	case "":
+		s.TunImplementation = "gvisor"
+	case "gvisor", "sing15", "mixed", "system":
+	default:
 		return settings{}, false
 	}
 	switch s.IPv6Mode {
@@ -186,6 +203,16 @@ func routeAction(rule fields, action string) fields {
 
 func (r routeRule) compile() (fields, bool) {
 	rule := fields{}
+	if len(r.PackageNames) > 0 {
+		if !r.validOwnerRule() {
+			return nil, false
+		}
+		names := make([]string, len(r.PackageNames))
+		for i, name := range r.PackageNames {
+			names[i] = ownerToken(name)
+		}
+		rule["inbound"], rule["package_name"] = "vpn", names
+	}
 	if (!validAction(r.Outbound) && r.Outbound != "direct_with_fragment") || len(r.Protocols) > len(sniffers) || len(r.RuleSets) > 21 {
 		return nil, false
 	}
@@ -327,6 +354,10 @@ func (s settings) mixedListeners() ([]option.Inbound, []option.Rule, error) {
 }
 
 func (s settings) platformProfile(ctx context.Context, offline bool, dir string) (*option.Options, int) {
+	owners := !offline && len(s.ownerPackages()) > 0
+	if owners && (!ownerFinderAvailable() || s.ServiceMode != "tun" || s.Serverless) {
+		return nil, badRequest
+	}
 	servers := []fields{dnsServer(s.DNS, "remote"), {"tag": "bootstrap", "type": "local"}}
 	directResolver := "remote"
 	if s.SplitDNS && !offline {
@@ -335,6 +366,12 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 	}
 	dns := fields{"servers": servers, "reverse_mapping": true, "final": "remote"}
 	var rules []fields
+	if owners {
+		// A stale selected identity must never reach the shared DNS handler,
+		// internal probe exemptions or any outbound. A miss is not stale.
+		rules = append(rules, fields{"inbound": "vpn", "network": []string{"tcp", "udp"},
+			"package_name": []string{ownerToken(ownerStale)}, "action": "reject"})
+	}
 	if !s.IPv6 {
 		dns["strategy"] = "ipv4_only"
 		rules = append(rules, fields{"ip_version": 6, "action": "reject", "method": "drop"})
@@ -356,15 +393,22 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		}
 		// Preset resolver destinations, including their IPv6 addresses, must
 		// travel by proxy even when a later region rule would send them direct.
+		var resolverMatch fields
 		if address := s.groupAddress(true); s.DNSFallback && address != "" {
 			if route, exists := config.HarmonyResolverRoute(address, selectedTag); exists {
 				match := route.DefaultOptions
 				protected := routeAction(fields{"domain": match.Domain, "ip_cidr": match.IPCIDR}, "proxy")
+				if owners {
+					resolverMatch = fields{"domain": match.Domain, "ip_cidr": match.IPCIDR}
+				}
 				policy.routes = append([]fields{protected}, policy.routes...)
 			}
 		}
 		if s.BlockQuic {
 			policy.rejectProxyQUIC(s.Final == "proxy")
+		}
+		if resolverMatch != nil {
+			policy.protectOwnerResolvers(resolverMatch)
 		}
 		rules = append(rules, policy.sniffRules()...)
 		rules = append(rules, policy.routes...)
@@ -384,6 +428,9 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 			}
 			rules = append(rules, routeAction(fields{"inbound": tags}, s.Final))
 		}
+		if owners {
+			guardUnknownOwners(rules)
+		}
 	}
 	// v6.2.1 always monitors selected nodes. Empty URLs restore a default
 	// external probe. Reject that URL before any dial and schedule our own
@@ -394,10 +441,18 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		"dns":          dns,
 		"route":        fields{"ipv6_fallback": s.IPv6, "rules": rules, "final": selectedTag},
 	}
+	if s.CertificateStore != "" {
+		profile["certificate"] = fields{"store": s.CertificateStore}
+	}
 	if !offline && s.ServiceMode != "proxy" {
+		stackName := s.TunImplementation
+		if stackName == "sing15" {
+			stackName = "go"
+		}
 		profile["inbounds"] = []fields{{"tag": "vpn", "type": "tun", "interface_name": "hdy0",
 			"address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/64"},
-			"mtu":     s.MTU, "stack": "gvisor", "auto_route": false, "dns_mode": "hijack", "dns_address": []string{"172.19.0.2"}}}
+			"mtu":     s.MTU, "stack": stackName, "strict_route": s.StrictRoute || s.KillSwitch,
+			"auto_route": false, "dns_mode": "hijack", "dns_address": []string{"172.19.0.2"}}}
 	} else if offline {
 		profile["route"] = fields{"final": selectedTag}
 	}

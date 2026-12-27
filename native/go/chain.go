@@ -41,6 +41,12 @@ func (p chainPlan) bindLogin(tag, profile string, vertex *profileVertex) {
 func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, int) {
 	plan := chainPlan{initial: selected, preferred: -1, blocked: make([]bool, len(nodes))}
 	plan.logins = make(map[string]vpnHint)
+	for _, row := range nodes {
+		if (row.Type == C.TypeDirect) != s.Serverless ||
+			(s.Serverless && (s.KillSwitch || s.ChainStatus != config.ChainStatusOff)) {
+			return plan, badChain
+		}
+	}
 	if s.ChainGroup && (s.ChainStatus == config.ChainStatusOff || s.ChainMode != config.ChainModeProfile || !s.ChainKeepTop.valid()) {
 		return plan, badChain
 	}
@@ -50,14 +56,6 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 		if s.usesProvider() {
 			if code := s.validateProvider(); code != ok {
 				return plan, code
-			}
-			if s.fixedProvider() {
-				if selected < 0 {
-					return plan, unsupportedMode
-				}
-				for i := range nodes {
-					plan.blocked[i] = i != selected
-				}
 			}
 			break
 		}
@@ -70,6 +68,11 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 			source, code = parseNodes(s.ChainContent)
 			if code != ok {
 				return plan, badChain
+			}
+			for _, row := range source {
+				if row.Type == C.TypeDirect {
+					return plan, badChain
+				}
 			}
 		}
 		if s.ChainGroup {
@@ -97,7 +100,7 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 	if selected >= len(nodes) {
 		return plan, missingNode
 	}
-	if s.KeepTop != nil && !s.fixedProvider() {
+	if s.KeepTop != nil {
 		plan.keep = s.KeepTop.plan(nodes, plan.blocked)
 		if selected >= 0 && plan.keep.excluded[selected] {
 			return plan, missingNode
@@ -242,7 +245,7 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 	selected.Options = selection
 	selected.Lazy = false
 	result := []option.Outbound{selected}
-	if len(tags) > 1 && s.usesBalancer() && !s.fixedProvider() {
+	if len(tags) > 1 && s.usesBalancer() {
 		// The builder supplies the strategy, pool size and thresholds; only the
 		// complete, verified chains in the manual selector are eligible here.
 		group := normalized[config.OutboundRoundRobinTag]
@@ -274,7 +277,13 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 			return nil, code
 		}
 		result = append(result, provider)
-		if !s.fixedProvider() {
+		if s.fixedProvider() {
+			// DNS, routing, local proxy and health always terminate at the
+			// provider. Only the provider can reach this private selector.
+			result[0].Tag = chainMainTag
+			result = append(result, option.Outbound{Type: C.TypeSelector, Tag: selectedTag,
+				Options: &option.SelectorOutboundOptions{Outbounds: []string{s.providerTag()}, Default: s.providerTag()}})
+		} else {
 			expected, detour = s.providerTag(), s.providerTag()
 		}
 	} else if p.group != nil {

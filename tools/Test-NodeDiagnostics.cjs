@@ -10,6 +10,8 @@ const js = ts.transpileModule(source, {
 }).outputText;
 const api = {};
 new Function('exports', js)(api);
+assert.deepEqual(['plaintext', 'no_cipher', 'weak_cipher', 'tls_insecure', 'unknown', ''].map(api.warningLabel),
+  ['明文传输', '未加密', '加密算法较弱', '已跳过 TLS 证书校验', '安全性较低', '']);
 
 const auto = '#hdy-auto#';
 const names = ['First', 'Second', 'Third'];
