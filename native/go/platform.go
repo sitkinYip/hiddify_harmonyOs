@@ -7,8 +7,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/sagernet/gvisor/pkg/buffer"
-	"github.com/sagernet/gvisor/pkg/tcpip/header"
 	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
 	"github.com/sagernet/sing-box/adapter"
@@ -186,30 +184,7 @@ func (t *vpnTun) Start() error {
 func (t *vpnTun) receive() {
 	defer t.wg.Done()
 	defer t.stats.readerStopped.Store(true)
-	for {
-		frame := make([]byte, t.link.MTU())
-		n, err := t.Read(frame)
-		if err != nil || n <= 0 {
-			return
-		}
-		proto := header.IPv4ProtocolNumber
-		switch {
-		case n >= header.IPv4MinimumSize && header.IPVersion(frame) == header.IPv4Version:
-		case n >= header.IPv6MinimumSize && header.IPVersion(frame) == header.IPv6Version:
-			proto = header.IPv6ProtocolNumber
-		default:
-			continue
-		}
-		if t.memory != nil {
-			if _, err := t.memory.Write(frame[:n]); err != nil {
-				return
-			}
-			continue
-		}
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame[:n])})
-		t.link.InjectInbound(proto, pkt)
-		pkt.DecRef()
-	}
+	receiveTunFrames(t, t.link, t.memory)
 }
 func (*vpnTun) Name() (string, error)           { return "hdy0", nil }
 func (*vpnTun) UpdateOptions(tun.Options) error { return errors.ErrUnsupported }

@@ -211,7 +211,7 @@ func (c *controller) execute(q request) (reply status) {
 		return c.wakeLocked(q.Index)
 	case "status":
 		if c.awaitProvider && c.state.Provider == "ready" && c.job == nil {
-			c.probeReadyLocked()
+			c.probeReadyLocked(triggerProvider)
 		}
 	case "cancel":
 		c.cancelLocked()
@@ -225,6 +225,8 @@ func (c *controller) execute(q request) (reply status) {
 			return c.state.clone().withCode(selectorFailed)
 		}
 		c.state.Selected = c.back.selected
+		c.resetHealthLocked()
+		c.seedHealthLocked()
 		c.back = selection{}
 		c.scheduleLocked()
 	case "network":

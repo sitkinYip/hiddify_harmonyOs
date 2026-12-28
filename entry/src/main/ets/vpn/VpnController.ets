@@ -7,6 +7,7 @@ import { NoticeStyle } from '../notifications/TransferTask';
 import { TunnelNotice } from '../notifications/TunnelNotice';
 import { HttpsProbe, TunnelStats } from './HttpsProbe';
 import { VpnIncidents } from './VpnIncidents';
+import { VpnFaultWatch } from './VpnFaultWatch';
 import { NodeClient } from './NodeCommands';
 import { LocalProxy } from './LocalProxy';
 import { onProxyExit } from './VpnChannel';
@@ -52,6 +53,7 @@ export class VpnController {
   proxyMode?: () => boolean;
   onTraffic?: (up: number, down: number) => void;
   readonly incidents: VpnIncidents = new VpnIncidents();
+  private faultWatch: VpnFaultWatch = new VpnFaultWatch();
   private readonly notice: TunnelNotice = new TunnelNotice();
   private style: NoticeStyle = { speed: true, names: '' };
 
@@ -120,6 +122,7 @@ export class VpnController {
   private lastReply: number = 0;
   private confirmedPeer: boolean = false;
   private retriedExit: boolean = false;
+  private recoveryPending: boolean = false;
 
   constructor(onChange: (state: VpnState, detail: string) => void, onStats?: (up: number, down: number) => void) {
     this.onChange = onChange;
@@ -132,6 +135,7 @@ export class VpnController {
     this.bundle = context.applicationInfo.name;
     this.filesDir = context.filesDir;
     this.incidents.open(this.filesDir);
+    this.faultWatch.start(this.bundle, this.incidents);
     if (this.subscriber) {
       this.query(this.adoption);
       return;
@@ -170,6 +174,7 @@ export class VpnController {
   }
 
   detach(): void {
+    this.faultWatch.stop();
     if (this.local) {
       onProxyExit();
       this.local.close();
@@ -220,6 +225,7 @@ export class VpnController {
     const session = util.generateRandomUUID();
     this.cancelLoginRetry();
     this.session = session;
+    this.recoveryPending = this.retriedExit;
     const fromCard = card !== undefined;
     this.preparing = true;
     this.cardStart = card;
@@ -835,7 +841,11 @@ export class VpnController {
     this.releaseObserver();
     if (!detail) {
       notify(this.bundle, COMMAND, id, Signal.Verified);
+      if (this.recoveryPending) {
+        this.incidents.recovered();
+      }
     }
+    this.recoveryPending = false;
     this.change(VpnState.Connected, detail || partial);
     this.monitorProcess(id);
     this.watchExtension();
@@ -911,12 +921,13 @@ export class VpnController {
   // Background pages have no periodic heartbeat. A peer close can also
   // precede an orderly shutdown, so first check the independent event
   // channel. A response from this session cancels the pending check.
-  private verifyPeer(session: string, retry: boolean = false): void {
+  private verifyPeer(session: string, attempt: number = 0): void {
     if (!session || this.session !== session || this.state === VpnState.Stopping) {
       return;
     }
-    // Kernel peer closure can precede removal from the application process
-    // list. Re-sample during the second challenge as well.
+    // Process removal can lag socket closure by several seconds. Give the
+    // last check at 4.5 s time for its independent 1.3 s confirmation before
+    // the fallback stop, regardless of where the periodic timer happens to be.
     if (this.canRecoverExit(session)) {
       this.checkProcess(session);
     }
@@ -927,13 +938,13 @@ export class VpnController {
       if (session !== this.session || this.state === VpnState.Stopping) {
         return;
       }
-      if (!retry) {
-        this.verifyPeer(session, true);
+      if (attempt === 0 || (attempt === 1 && this.canRecoverExit(session))) {
+        this.verifyPeer(session, attempt + 1);
         return;
       }
       this.unanswered = 3;
       this.requestStop('VPN 扩展连接已中断，请重试');
-    }, 2000);
+    }, attempt === 1 ? 2500 : 2000);
   }
 
   private watchExtension(): void {
@@ -1212,6 +1223,7 @@ export class VpnController {
     }
     clearInterval(this.processWatch);
     this.processWatch = -1;
+    this.recoveryPending = false;
     this.confirmedPeer = false;
     this.lastReply = 0;
     this.onStats?.(0, 0);

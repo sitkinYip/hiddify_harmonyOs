@@ -23,6 +23,8 @@ type rulePool struct {
 	members []int
 	options *option.BalancerOutboundOptions
 	live    *autoOutbound
+	ordinal byte   // sorted rule filter index, at most 128 groups
+	last    uint16 // one-based ordinal of the single selected member, zero until first measurement
 }
 
 // Use the same expression in ArkUI previews and the real selector. The UI
@@ -76,7 +78,7 @@ func (s settings) makeRulePools(nodes []option.Outbound, blocked []bool) map[str
 				break
 			}
 		}
-		p := &rulePool{}
+		p := &rulePool{ordinal: byte(n)}
 		var tags []string
 		for i, node := range nodes {
 			if blocked[i] || !re.MatchString(config.ChainTagDisplay(node.Tag)) {
@@ -114,8 +116,11 @@ func (c *controller) updateRuleGroupsLocked() {
 		if pool.live == nil {
 			continue
 		}
-		if _, err := pool.live.update(c.engine.out, history); err != nil {
+		winner, err := pool.live.update(c.engine.out, history)
+		if err != nil {
 			c.state.Code = selectorFailed
+		} else if c.engine.journal != nil && winner >= 0 && !pool.live.distributed() {
+			c.recordRuleSwitchLocked(pool, uint16(winner+1))
 		}
 	}
 }

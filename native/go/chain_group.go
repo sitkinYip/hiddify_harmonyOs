@@ -318,7 +318,7 @@ func (g *chainGroup) attach(manager adapter.OutboundManager, p *proxySet, s sett
 		return false
 	}
 	second := &proxySet{manager: manager, initial: g.initial, preferred: g.initial, secondary: true, selector: selector,
-		keep: g.keep, router: p.router, dns: p.dns, out: make([]adapter.Outbound, len(g.nodes))}
+		journal: p.journal, keep: g.keep, router: p.router, dns: p.dns, out: make([]adapter.Outbound, len(g.nodes))}
 	for i, blocked := range g.keep.excluded {
 		if blocked {
 			continue

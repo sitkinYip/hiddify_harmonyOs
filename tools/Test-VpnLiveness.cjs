@@ -43,7 +43,7 @@ function instance(process) {
 }
 async function main() {
   const { markVpnLive: mark, clearVpnLive: clear } = instance(vpn);
-  const { inspectVpn: inspect, VpnPresence: { Alive, Absent, Unknown } } = instance(ui);
+  const { inspectVpn: inspect, observedVpnFault, VpnPresence: { Alive, Absent, Unknown } } = instance(ui);
   const expect = async (expected, rows = [ui, vpn], id = session) => {
     appManager.getRunningProcessInformation = async () => rows;
     assert.equal(await inspect(dir, id, bundle), expected);
@@ -54,7 +54,11 @@ async function main() {
   assert.equal(files.size, 0);
   mark(dir, session, vpn.pid);
   await expect(Unknown, [ui]); // The extension has never been visible.
+  assert.equal(observedVpnFault(vpn.pid, Date.now()), false);
   await expect(Alive);
+  assert.equal(observedVpnFault(vpn.pid, Date.now()), true);
+  assert.equal(observedVpnFault(vpn.pid, Date.now() - 60000), false);
+  assert.equal(observedVpnFault(ui.pid, Date.now()), false);
   await expect(Unknown, []);
   await expect(Unknown, [vpn]);
   await expect(Unknown, [{ ...ui, processName: bundle + ':other' }]);

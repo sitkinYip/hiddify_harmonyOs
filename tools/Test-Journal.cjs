@@ -68,3 +68,67 @@ corrupt.open('/private');
 assert.deepEqual(corrupt.rows, []);
 console.log('PASS bounded numeric VPN failure history, reason labels, redaction, malformed storage and clear');
 console.log('PASS sources, levels, search, 1000/2500/5000 rows, clear, last exit and export allowlist');
+
+const faultCode = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/vpn/VpnFaultWatch.ets'), 'utf8');
+const watch = {};
+let active, starts = 0, stops = 0;
+const faultTypes = { APP_KILLED:'killed', APP_CRASH:'crash', APP_FREEZE:'freeze', RESOURCE_OVERLIMIT:'limit' };
+const hiAppEvent = {
+  event:faultTypes, domain:{OS:'os'},
+  addWatcher(w) { active = w; starts++; return {}; },
+  removeWatcher(w) { assert.equal(w, active); stops++; }
+};
+const messages = [];
+const kits = {
+  './VpnIncidents':incidents,
+  './VpnLiveness':{observedVpnFault: pid => pid === 222},
+  '@kit.PerformanceAnalysisKit':{hiAppEvent,hilog:{
+    info(...args) { messages.push(args); }, warn(...args) { messages.push(args); }
+  }}
+};
+new Function('exports', 'require', ts.transpileModule(faultCode, {
+  compilerOptions: {target:ts.ScriptTarget.ES2021, module:ts.ModuleKind.CommonJS}
+}).outputText)(watch, id => kits[id]);
+const monitor = new watch.VpnFaultWatch();
+const bundle = 'test.local';
+const process_name = bundle + ':vpn';
+monitor.start(bundle, reload);
+monitor.start(bundle, reload);
+assert.equal(starts, 1);
+assert.deepEqual(active.appEventFilters, [{domain:'os',names:['killed','crash','freeze','limit']}]);
+const time = Date.now() - 11000;
+const post = (name, props) => active.onReceive('os', [{name,appEventInfos:[
+  {name,params:{time, ...props,hilog:['PRIVATE_TRACE'],external_log:['PRIVATE_FILE']}}
+]}]);
+post('killed', {reason:'LowMemoryKill',calling_process_name:process_name, calling_pid:222});
+post('killed', {reason:'LowMemoryKill',last_exit_detail_info:'bad JSON'});
+post('killed', {reason:'LowMemoryKill',last_exit_detail_info:{process_name:bundle,pid:'222'}});
+post('killed', {reason:'Upgrade',last_exit_detail_info:{process_name}});
+post('killed', {reason:'UserRequest',last_exit_detail_info:{process_name}});
+post('freeze', {process_name,time:-1});
+post('crash', {process_name,bundle_name:'another.app'});
+post('limit', {pid:500,resource_type:'fd'});
+assert.deepEqual(reload.rows, []);
+reload.recovered();
+for (let i = 0; i < 2; i++) {
+  post('killed', {reason:'LowMemoryKill',last_exit_detail_info:JSON.stringify({process_name,exit_msg:'PRIVATE'})});
+}
+post('crash', {time:time+1,process_name,crash_type:'NativeCrash'});
+post('freeze', {time:time+2,process_name});
+post('limit', {time:time+3,pid:222,resource_type:'fd'});
+post('killed', {time:time+4,last_exit_detail_info:{process_name,kill_reason:'signalKill'}});
+post('killed', {time:time+5,reason:'PRIVATE',last_exit_detail_info:{process_name}});
+assert.equal(reload.rows.length, 7);
+for (const [i, re] of [/重连/,/未识别/,/终止信号/,/文件描述符告警/,/卡死/,/原生进程/,/内存不足/].entries()) {
+  assert.match(reload.rows[i].message, re);
+}
+const readback = new incidents.VpnIncidents();
+readback.open('/private');
+assert.deepEqual(readback.rows, reload.rows);
+assert.doesNotMatch(JSON.stringify([reload.rows, messages, ...memory.values()]), /PRIVATE|test\.local/);
+monitor.stop();
+monitor.stop();
+assert.equal(stops, 1);
+post('killed', {reason:'CPUHighload',last_exit_detail_info:{process_name}});
+assert.equal(reload.rows.length, 7);
+console.log('PASS VPN system reports: process identity, deferred delivery, deduplication, stop and privacy');

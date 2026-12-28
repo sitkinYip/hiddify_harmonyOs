@@ -286,6 +286,7 @@ func (c *controller) keepWaitLocked(wait time.Duration) time.Duration {
 }
 
 func (c *controller) parkLocked(kept []bool) {
+	c.activeHealthLocked(kept)
 	c.state.Sleeping = nil
 	for i, out := range c.engine.out {
 		if out != nil && !kept[i] {
@@ -491,9 +492,11 @@ func (c *controller) finishKeep(b *batch, best, guests []string, full bool) {
 		current := s.Active
 		if !live[current] || s.Delays[current] <= 0 || (c.engine.balance == nil &&
 			c.fasterLocked(s.Delays[current], s.Delays[winner]) && c.settings.transferPlan().candidates == 0) {
+			b.pick = reasonKeep
 			if !c.chooseLocked(winner) {
 				s.Code = selectorFailed
 			}
+			b.pick = noDetail
 		}
 	}
 	c.parkLocked(live)

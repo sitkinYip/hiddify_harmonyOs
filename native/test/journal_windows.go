@@ -47,7 +47,12 @@ func testJournal() error {
 	hcore.Log(hcore.LogLevel_ERROR, hcore.LogType_CORE, "dns timeout private-fixture https://example.com/credential")
 	(&hcore.LogInterface{}).WriteDebugMessage("outbound tcp connection private-fixture")
 	(&hcore.LogInterface{}).WriteDebugMessage("found package name: " + ownerToken("org.fixture.private"))
+	if err := testSwitchJournal(w); err != nil {
+		w.stop()
+		return err
+	}
 	time.Sleep(500 * time.Millisecond)
+	w.pushSwitch(switchRecord{scope: chainScope, trigger: triggerManual, from: 1, to: maxNodes})
 	w.stop()
 	page := journalCommand(request{Op: "logGet", Dir: dir}).Journal
 	if len(page.Rows) < 4 {
@@ -57,12 +62,22 @@ func testJournal() error {
 		return fmt.Errorf("duplicate poll")
 	}
 	rows, _ := json.Marshal(page.Rows)
+	for _, line := range []string{"主组 #1 → #2 · 网络变化 · 当前节点复测失败", "主组 #1 → #2 · 定时测速 · 延迟更低",
+		"主组 #1 → #2 · 业务复核未通过", "主组 #1 → #2 · 手动测速 · Keep Top 重新筛选",
+		"第二组 #1 → #4096 · 手选节点", "主组 #1 → 负载均衡", "规则组 2 #1 → #2 · 手动测速 · 规则组选优"} {
+		if !bytes.Contains(rows, []byte(line)) {
+			return fmt.Errorf("missing switch event %q", line)
+		}
+	}
+	if bytes.Contains(rows, []byte("#1 → #1 ")) || bytes.Contains(rows, []byte("负载均衡 → 负载均衡")) {
+		return fmt.Errorf("logged a scheduling reference as a switch")
+	}
 	if bytes.Contains(rows, []byte(ownerPrefix)) || bytes.Contains(rows, []byte("org.fixture.private")) {
 		return fmt.Errorf("application identity in journal")
 	}
 	r = journalCommand(request{Op: "logArchive", Dir: dir,
 		Settings: `{"ipv6":true,"server":"private-fixture","rules":[{"packageNames":["org.fixture.private"]}]}`,
-		Content:  fmt.Sprintf("[{\"at\":%d,\"kind\":2,\"message\":\"private-fixture\"}]", time.Now().UnixMicro())})
+		Content:  fmt.Sprintf(`[{"at":%[1]d,"kind":2},{"at":%[1]d,"kind":102,"message":"private-fixture"}]`, time.Now().UnixMicro())})
 	files, err := zip.NewReader(bytes.NewReader(r.Archive), int64(len(r.Archive)))
 	if err != nil || len(files.File) < 3 {
 		return fmt.Errorf("invalid report")
@@ -78,7 +93,9 @@ func testJournal() error {
 			bytes.Contains(txt, []byte(ownerPrefix)) || bytes.Contains(txt, []byte("org.fixture.private")) {
 			return fmt.Errorf("private data in report")
 		}
-		if f.Name == "events.log" && (!bytes.Contains(txt, []byte("sing-box")) || !bytes.Contains(txt, []byte("App"))) {
+		if f.Name == "events.log" && (!bytes.Contains(txt, []byte("sing-box")) || !bytes.Contains(txt, []byte("App")) ||
+			!bytes.Contains(txt, []byte("VPN 扩展 · 系统内存不足")) ||
+			!bytes.Contains(txt, []byte("节点切换 · 主组 #1 → #2 · 网络变化"))) {
 			return fmt.Errorf("missing source")
 		}
 	}
@@ -90,4 +107,62 @@ func testJournal() error {
 	}
 	fmt.Fprintln(output, "Journal: hcore and sing-box, capacity, trace expiry, crash notice, safe zip and clear passed")
 	return nil
+}
+
+func testSwitchJournal(w *logWriter) error {
+	c := newController(settings{TestURL: "https://example.com/private-fixture", AutoMode: "lowest"}, 2)
+	c.engine = &proxySet{journal: w}
+	c.state.Active = 0
+	c.job = &batch{trigger: triggerNetwork, activeFailure: reasonRetryFailed, previous: c.state.clone()}
+	c.state.Delays = []int{-1, 25}
+	c.recordSwitchLocked(0, false)
+	c.recordSwitchLocked(1, false)
+	c.state.Delays[0] = 100
+	c.job.trigger = triggerSchedule
+	c.recordSwitchLocked(1, false)
+	c.job.trigger, c.job.pick = triggerTest, reasonKeep
+	c.recordSwitchLocked(1, false)
+	c.healthDecision = true
+	c.recordSwitchLocked(1, false)
+	c.healthDecision = false
+	c.recordSwitchLocked(1, true)
+	c.state.Distributed = true
+	c.recordSwitchLocked(1, true)
+	pool := &rulePool{ordinal: 1}
+	c.recordRuleSwitchLocked(pool, 1)
+	c.recordRuleSwitchLocked(pool, 2)
+	bad := (&logWriter{}).encodeSwitch(nil, switchRecord{scope: chainScope, trigger: triggerManual, from: 1, to: 2})
+	for _, offset := range []int{9, 10, 11, 13, 15} {
+		corrupt := bytes.Clone(bad)
+		corrupt[offset] = 255
+		if switchMessage(corrupt) != "" {
+			return fmt.Errorf("accepted corrupt switch record %d", offset)
+		}
+	}
+	return nil
+}
+
+// Keep the real data-plane fixture independent of file rotation and clock timing.
+func watchSwitches(c *controller) (<-chan switchRecord, func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	saved := c.engine.journal
+	events := make(chan switchRecord, 32)
+	c.engine.journal = &logWriter{switches: events}
+	return events, func() {
+		c.mu.Lock()
+		c.engine.journal = saved
+		c.mu.Unlock()
+	}
+}
+
+func requireSwitch(events <-chan switchRecord, expected switchRecord) {
+	select {
+	case event := <-events:
+		if event != expected {
+			panic(fmt.Sprintf("got switch %+v, want %+v", event, expected))
+		}
+	default:
+		panic(fmt.Sprintf("missing switch %+v", expected))
+	}
 }

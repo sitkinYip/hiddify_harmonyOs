@@ -17,6 +17,7 @@ import (
 // IP byte counts include headers, delivery attempts and DNS. Only sing-box's
 // first-answer notification is evidence of a TCP answer via the outbound.
 type traffic struct {
+	health atomic.Pointer[nodeHealth]
 	natCounters
 	totals                       func() (int64, int64)
 	readerStopped                atomic.Bool
@@ -47,7 +48,8 @@ func (t *traffic) hasReply(port int) bool {
 	return t != nil && port > 0 && port <= 65535 && t.replies[port/64].Load()&(1<<(port%64)) != 0
 }
 
-func (t *traffic) ObserveDial(tag, _ string, err error) {
+func (t *traffic) ObserveDial(tag, host string, err error) {
+	t.observeHealth(tag, host, err, false)
 	if tag != selectedTag && !strings.HasPrefix(tag, proxyPrefix) && !strings.HasPrefix(tag, chainMemberPrefix) {
 		return
 	}
@@ -60,13 +62,14 @@ func (t *traffic) ObserveDial(tag, _ string, err error) {
 }
 
 // The upstream callback reports only failed queries via a DNS detour.
-func (t *traffic) ObserveLookupFailure(_, _ string, err error) {
+func (t *traffic) ObserveLookupFailure(tag, host string, err error) {
+	t.observeHealth(tag, host, err, true)
 	t.lookups.Add(1)
 	t.lastError.Store(errorCode(err, true))
 }
 
-// Keep only a category. The message and the lookup or dial target can
-// contain credentials and never leave the callback.
+// Keep only a category for status. The separate health observer uses
+// transient destinations internally; neither names nor errors are exported.
 func errorCode(err error, lookup bool) uint64 {
 	if err != nil {
 		var verify *tls.CertificateVerificationError

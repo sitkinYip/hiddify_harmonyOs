@@ -99,6 +99,7 @@ type logWriter struct {
 	release      func()
 	stopCh, done chan struct{}
 	factory      chan boxlog.Factory
+	switches     chan switchRecord
 	once         sync.Once
 	last         int64
 }
@@ -119,7 +120,8 @@ func startJournal(root string, cfg *option.Options) *logWriter {
 	level := configureJournal(dir, cfg)
 	hcore.HarmonyLogLevel(hcore.LogLevel(level))
 	c, release := hcore.HarmonySubscribeLogs()
-	w := &logWriter{dir: dir, src: c, release: release, stopCh: make(chan struct{}), done: make(chan struct{}), factory: make(chan boxlog.Factory, 1)}
+	w := &logWriter{dir: dir, src: c, release: release, stopCh: make(chan struct{}), done: make(chan struct{}),
+		factory: make(chan boxlog.Factory, 1), switches: make(chan switchRecord, 256)}
 	go w.run()
 	return w
 }
@@ -201,14 +203,29 @@ func (w *logWriter) run() {
 	}()
 	buf = w.encode(buf, 2, 0, 1, 21)
 	flush()
+	appendSwitch := func(change switchRecord) {
+		if activeLevel <= 2 {
+			buf = w.encodeSwitch(buf, change)
+		}
+	}
 	tick := time.NewTicker(400 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		select {
 		case <-w.stopCh:
+			// Controllers have stopped. Keep the final selection even when
+			// the user disconnects before the journal's next flush.
+			for len(w.switches) > 0 {
+				appendSwitch(<-w.switches)
+			}
 			buf = w.encode(buf, 2, 0, 2, 22)
 			flush()
 			return
+		case change := <-w.switches:
+			appendSwitch(change)
+			if change.scope < firstRuleScope || len(buf) >= recordBytes*256 {
+				flush()
+			}
 		case factory = <-w.factory:
 			activeLevel = -1
 			update()
@@ -262,6 +279,12 @@ func readSegment(dir string, n int, since int64, limit int) []logEntry {
 		if t <= since || t > time.Now().Add(time.Hour).UnixMicro() {
 			continue
 		}
+		if b[8] == switchMarker {
+			if message := switchMessage(b); message != "" {
+				rows = append(rows, logEntry{At: t, Level: 2, Source: 0, Message: message})
+			}
+			continue
+		}
 		level, src, a, r := int(b[8]), int(b[9]), int(b[10]), int(b[11])
 		if level >= len(logLevels) || src >= len(sourceNames) || a >= len(logAreas) || r >= len(reasons) {
 			continue
@@ -274,6 +297,14 @@ func readSegment(dir string, n int, since int64, limit int) []logEntry {
 // A fixed codebook is the only app-supplied content written into a report.
 // The on-screen log can still show the precise counts from the UI.
 var appKinds = []string{"应用事件", "连接正常", "网络变化", "启动连接", "正在应用设置", "流量阻断", "正在关闭", "连接失败", "VPN 已断开", "核心自检", "更新节点选择", "测速", "订阅更新", "重新检查", "设置已保存", "操作失败", "上次异常", "收到诊断请求", "配置导入"}
+
+// Codes 100+ match VpnFault in VpnIncidents. Only export a known label,
+// never the system event payload (which can include stacks and paths).
+var vpnFaultKinds = [...]string{
+	"终止原因未知", "终止信号", "系统内存不足", "内存超限", "文件描述符超限", "线程超限", "CPU 超限",
+	"省电清理", "温度过高", "原生崩溃", "脚本异常", "卡死", "生命周期超时", "后台任务管控", "依赖服务退出",
+	"内存告警", "文件描述符告警", "线程数告警", "资源告警",
+}
 
 type appLine struct {
 	At    int64 `json:"at"`
@@ -300,10 +331,19 @@ func archiveLogs(dir string, p logSettings, q request, rows []logEntry) ([]byte,
 		return nil, fmt.Errorf("invalid app logs")
 	}
 	for _, a := range app {
-		if a.At <= p.Since || a.At > time.Now().Add(time.Minute).UnixMicro() || a.Level < 0 || a.Level >= len(logLevels) || a.Kind < 0 || a.Kind >= len(appKinds) {
+		if a.At <= p.Since || a.At > time.Now().Add(time.Minute).UnixMicro() || a.Level < 0 || a.Level >= len(logLevels) {
 			continue
 		}
-		rows = append(rows, logEntry{a.At, a.Level, len(sourceNames), appKinds[a.Kind]})
+		var message string
+		switch {
+		case a.Kind >= 100 && a.Kind < 100+len(vpnFaultKinds):
+			message = "VPN 扩展 · " + vpnFaultKinds[a.Kind-100]
+		case a.Kind >= 0 && a.Kind < len(appKinds):
+			message = appKinds[a.Kind]
+		default:
+			continue
+		}
+		rows = append(rows, logEntry{a.At, a.Level, len(sourceNames), message})
 	}
 	slices.SortStableFunc(rows, func(a, b logEntry) int { return int(b.At - a.At) })
 	var result bytes.Buffer

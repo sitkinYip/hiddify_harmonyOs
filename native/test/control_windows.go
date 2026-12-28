@@ -61,6 +61,10 @@ func testHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func serveProxy(c net.Conn, target string, id byte, delay time.Duration) {
+	servePolicyProxy(c, target, id, delay, nil)
+}
+
+func servePolicyProxy(c net.Conn, target string, id byte, delay time.Duration, fault *policyProxy) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	reader := bufio.NewReader(c)
@@ -70,6 +74,30 @@ func serveProxy(c net.Conn, target string, id byte, delay time.Duration) {
 	}
 	// Never dial the virtual TUN destination. Reply with this proxy's ID.
 	dst, parseErr := netip.ParseAddrPort(r.Host)
+	if fault != nil && parseErr == nil && netip.MustParsePrefix("192.0.2.0/24").Contains(dst.Addr()) {
+		if dst.Port() == 443 {
+			// A TLS alert is an answer. No genuine site or DNS lookup.
+			fault.proofs.Add(1)
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\n\r\n")
+			_, _ = reader.ReadByte()
+			if fault.waitProof.Load() {
+				_, _ = io.Copy(io.Discard, reader)
+				return
+			}
+			if !fault.pingOnly.Load() {
+				_, _ = c.Write([]byte{21, 3, 3, 0, 2, 2, 40})
+			}
+			return
+		}
+		if dst.Port() == 8080 && fault.pingOnly.Load() {
+			fmt.Fprint(c, "HTTP/1.1 200 OK\r\n\r\n")
+			_, _ = reader.ReadByte()
+			// A loopback FIN can outrun the sender's Write callback. Allow
+			// the fork to mark the request sent before closing unanswered.
+			time.Sleep(10 * time.Millisecond)
+			return
+		}
+	}
 	if r.Host == "fake-flow.invalid:8080" || (parseErr == nil && dst.Port() == 8080 &&
 		netip.MustParsePrefix("192.0.2.0/24").Contains(dst.Addr())) {
 		fmt.Fprint(c, "HTTP/1.1 200 OK\r\n\r\n")

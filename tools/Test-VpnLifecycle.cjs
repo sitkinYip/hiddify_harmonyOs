@@ -326,7 +326,15 @@ function simulation(options = {}) {
       return 0;
     },
     hasReply: async port => Number(!options.noReply && (port === 44441 || port === 44442)),
-    stats: async () => JSON.stringify({ ...counters, ...options.stats })
+    stats: async () => {
+      api.statsCount = (api.statsCount ?? 0) + 1;
+      if (options.holdStats && api.statsCount === 1) {
+        return new Promise(resolve => {
+          api.resumeStats = stopped => resolve(JSON.stringify({ ...counters, stopped }));
+        });
+      }
+      return JSON.stringify({ ...counters, ...options.stats });
+    }
   };
   const log = (...args) => queueMicrotask(() => rejectLeak(args));
   const mocks = {
@@ -842,7 +850,7 @@ async function main() {
       app.lostPeer();
       await app.advance(250);
       app.staleSample();
-      await app.advance(9500);
+      await app.advance(10000);
       app.expect('Failed');
       assert.equal(app.destroyed, 1);
       assert.equal(app.noticeClosed, 1);
@@ -1838,16 +1846,21 @@ async function guardTests() {
         assert.equal(app.notifying, false);
       });
   }
-  await check('process list catches up after the kernel closes a socket', {card:true}, async app => {
-    app.killExtension();
-    app.gone = false;
-    app.lostPeer();
-    await app.advance(500);
-    app.gone = true;
-    await app.advance(12000);
-    app.expect('Connected');
-    assert.equal(app.sockets, 2);
-  });
+  for (const lag of [500, 2100, 3900, 4300]) {
+    await check('process list lags socket closure by ' + lag + 'ms', {card:true}, async app => {
+      app.killExtension();
+      app.gone = false;
+      app.lostPeer();
+      await app.advance(lag);
+      app.gone = true;
+      await app.advance(12000);
+      app.expect('Connected');
+      assert.equal(app.sockets, 2);
+      assert.equal(app.probes, 4);
+      assert.equal(app.extensionStops || 0, 0);
+      assert.match(app.ui.incidents.rows[0].message, /重连.*验证通过/);
+    });
+  }
   await check('explicit disconnect during death confirmation wins', {}, async app => {
     app.killExtension();
     await app.advance(4900);
@@ -2045,6 +2058,26 @@ async function guardTests() {
 }
 
 async function reloadTests() {
+  for (const stopped of [1, 0]) {
+    await check('late core sample cannot stop or duplicate sampling after reload ' + stopped,
+      { holdStats: true }, async app => {
+        await app.advance(1000);
+        assert.equal(app.statsCount, 1);
+        app.settings.dns = 'quad9';
+        app.ui.reload();
+        await app.advance(0);
+        app.expect('Connected');
+        assert.equal(app.reloads.length, 1);
+        app.resumeStats(stopped);
+        await app.advance(0);
+        app.expect('Connected');
+        assert.equal(app.samples.length, 0);
+        await app.advance(3100);
+        assert.equal(app.statsCount, 3);
+        assert.equal(app.samples.length, 2);
+        assert.equal(app.stopped, 0);
+      });
+  }
   await check('the visible notification can stop an in-flight reload', {settings:{notify:true}}, async app => {
     app.background();
     await app.advance(0);

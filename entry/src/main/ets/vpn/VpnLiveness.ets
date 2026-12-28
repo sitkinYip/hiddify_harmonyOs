@@ -14,6 +14,14 @@ export enum VpnPresence {
 // overwrite a newer observation, even if it finishes after the next connection.
 let observed: string = '';
 let revision: number = 0;
+let observedAt: number = 0;
+let observedPid: number = 0;
+
+// RESOURCE_OVERLIMIT carries a PID but no process name. Only use a PID
+// already verified for this session, and never match pre-session reports.
+export function observedVpnFault(pid: number, time: number): boolean {
+  return observed !== '' && pid === observedPid && time >= observedAt && time <= Date.now();
+}
 
 function marker(dir: string, session: string): string {
   return dir && validVpnId(session) ? dir + '/hdy-vpn-live-' + session : '';
@@ -23,6 +31,9 @@ export function clearVpnLive(dir: string, session: string): void {
   const path = marker(dir, session);
   if (!path) {
     return;
+  }
+  if (observed.startsWith(path + ':')) {
+    observed = '';
   }
   try {
     fileIo.unlinkSync(path);
@@ -81,6 +92,10 @@ export async function inspectVpn(dir: string, session: string, bundle: string): 
     const key = path + ':' + name + ':' + data;
     const matches = processes.filter((item) => item.pid === pid || item.processName === name);
     if (matches.length === 1 && matches[0].pid === pid && matches[0].processName === name) {
+      if (observed !== key) {
+        observedAt = Date.now();
+        observedPid = pid;
+      }
       observed = key;
       return VpnPresence.Alive;
     }

@@ -764,13 +764,19 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   }
 
   private async sample(): Promise<void> {
+    // A reload keeps the VPN session and TUN but replaces SessionNodes.
+    // An outstanding stats call belongs only to the core that issued it.
+    const activeNodes = this.nodes;
+    if (!activeNodes || this.phase !== Signal.Ready) {
+      return;
+    }
     try {
       const task: Promise<string> = core.stats();
       const data = await task;
-      const counters = JSON.parse(data) as CoreStats;
-      if (this.phase !== Signal.Ready) {
+      if (this.nodes !== activeNodes || this.phase !== Signal.Ready) {
         return;
       }
+      const counters = JSON.parse(data) as CoreStats;
       // Limited to early kernel-stack samples. Never log a tuple, route,
       // node, application name, UID or network identifier.
       if (this.kernelSamples > 0) {
@@ -812,7 +818,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     } catch {
       hilog.warn(0, 'Hiddify', 'VPN counters unavailable');
     } finally {
-      if (this.phase === Signal.Ready) {
+      if (this.phase === Signal.Ready && this.nodes === activeNodes) {
         this.sampleTimer = setTimeout(() => this.sample(), 1800);
       }
     }

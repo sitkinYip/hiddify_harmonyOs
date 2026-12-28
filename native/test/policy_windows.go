@@ -31,10 +31,13 @@ import (
 
 type policyProxy struct {
 	net.Listener
-	delay atomic.Int64
-	mu    sync.Mutex
-	down  bool
-	flows map[net.Conn]bool
+	pingOnly  atomic.Bool
+	waitProof atomic.Bool
+	proofs    atomic.Int32
+	delay     atomic.Int64
+	mu        sync.Mutex
+	down      bool
+	flows     map[net.Conn]bool
 }
 
 func startPolicyProxy(host string, id byte, ms int) *policyProxy {
@@ -59,7 +62,7 @@ func startPolicyProxy(host string, id byte, ms int) *policyProxy {
 			p.flows[conn] = true
 			p.mu.Unlock()
 			go func() {
-				serveProxy(conn, host, id, time.Duration(p.delay.Load())*time.Millisecond)
+				servePolicyProxy(conn, host, id, time.Duration(p.delay.Load())*time.Millisecond, p)
 				p.mu.Lock()
 				delete(p.flows, conn)
 				p.mu.Unlock()
@@ -179,7 +182,7 @@ func (r policyRun) expect(state status, id byte) {
 	}
 }
 
-func withPolicy(target string, mode, strategy string, preferred bool, timings []int, check func(policyRun, status)) {
+func withPolicy(target string, mode, strategy string, preferred bool, timings []int, check func(policyRun, status), overrides ...fields) {
 	r := policyRun{mode: mode, strategy: strategy}
 	var outbounds []map[string]any
 	for i, delay := range timings {
@@ -201,6 +204,11 @@ func withPolicy(target string, mode, strategy string, preferred bool, timings []
 	if mode == "first" || mode == "first-alive" {
 		// A previously fast node must not displace profile order or §default§.
 		settings["bestIndex"] = 1
+	}
+	for _, extra := range overrides {
+		for key, value := range extra {
+			settings[key] = value
+		}
 	}
 	options, _ := json.Marshal(settings)
 	s, code := openWithSettings(1, string(profile), autoTag, os.TempDir(), string(options))
@@ -271,6 +279,8 @@ func testTransientMiss(r policyRun) {
 
 func testLowest(r policyRun, state status) {
 	r.expect(state, 'B')
+	events, restore := watchSwitches(active.nodes)
+	defer restore()
 	testTransientMiss(r)
 	r.proxies[0].delay.Store(35)
 	r.proxies[1].delay.Store(230)
@@ -279,9 +289,17 @@ func testLowest(r policyRun, state status) {
 		panic("lowest test failed to reverse the latency order")
 	}
 	r.expect(state, 'B')
+	if len(events) != 0 {
+		panic("an unconfirmed miss or held selection was reported as a switch")
+	}
 	// A confirmed failure must override the stay and the switch threshold.
 	r.proxies[1].outage(true)
 	r.expect(policyCommand("network", -1), 'A')
+	requireSwitch(events, switchRecord{from: 2, to: 1, trigger: triggerNetwork, reason: reasonRetryFailed})
+	policyCommand("select", 2)
+	requireSwitch(events, switchRecord{from: 1, to: 3, trigger: triggerManual})
+	policyCommand("rollback", -1)
+	requireSwitch(events, switchRecord{from: 3, to: 1, trigger: triggerRollback})
 }
 
 func testFixedFirst(r policyRun, state status) {
@@ -494,6 +512,7 @@ func policyTests() {
 	target := httptest.NewTLSServer(http.HandlerFunc(testHTTP))
 	defer target.Close()
 	ranked := []int{145, 35, 245}
+	healthTests(target.URL, ranked)
 	withPolicy(target.URL, "lowest", "", false, ranked, testLowest)
 	for _, mode := range []string{"gaming", "streaming"} {
 		withPolicy(target.URL, mode, "", false, ranked, func(r policyRun, state status) { r.expect(state, 'B') })

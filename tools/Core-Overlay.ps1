@@ -14,6 +14,65 @@ foreach ($name in 'route','network','log','fetch') {
 }
 $mapping["$Core\hiddify-sing-box\common\monitoring\ohos_keeptop.go"] =
     (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\keeptop_monitoring.go").Path
+# The mobile scheduler supplies the ordinary pings. Hand only priority
+# failure checks to the fork and suppress its unrelated IP/geolocation work.
+$monitor = "$Core\hiddify-sing-box\common\monitoring"
+$mapping["$monitor\ohos_health.go"] =
+    (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\health_monitoring.go").Path
+$monitorSource = [IO.File]::ReadAllText("$monitor\outbound_monitoring.go")
+$hooks = @{
+    'type OutboundMonitoring struct {' = "type OutboundMonitoring struct {`n`tharmony *HarmonyHealth"
+    'go m.executeTask(task)' = "if m.harmony != nil { return m.harmony.dispatch(task) }`n`t`tgo m.executeTask(task)"
+    'm.learnIpInfo(tag, out, known.IpInfo' = "if m.harmony != nil { return his, nil }`n`tm.learnIpInfo(tag, out, known.IpInfo"
+    'done := make(chan struct{})' = "done := make(chan struct{})`n`tm.harmony.childStarted()"
+    'defer close(done)' = "defer m.harmony.childDone()`n`t`tdefer close(done)"
+}
+foreach ($anchor in $hooks.Keys) {
+    if ($monitorSource.IndexOf($anchor) -lt 0 -or $monitorSource.IndexOf($anchor) -ne $monitorSource.LastIndexOf($anchor)) {
+        throw 'Review FailureCheck integration against the pinned monitoring source.'
+    }
+    $monitorSource = $monitorSource.Replace($anchor, $hooks[$anchor])
+}
+$generated = Join-Path $OutDir 'hdy-monitoring.go'
+[IO.File]::WriteAllText($generated, $monitorSource, [Text.UTF8Encoding]::new($false))
+$mapping["$monitor\outbound_monitoring.go"] = $generated
+# A failed domain may only be checked through another node permitted
+# by every application routing group that could have carried the flow.
+$proof = "$monitor\h_failure_proof.go"
+$proofSource = [IO.File]::ReadAllText($proof)
+$anchor = 'if other == state || other.outbound.Type() == C.TypeDirect'
+if ($proofSource.IndexOf($anchor) -lt 0 -or $proofSource.IndexOf($anchor) -ne $proofSource.LastIndexOf($anchor)) {
+    throw 'Review allowed comparison paths against the pinned monitoring source.'
+}
+$insert = "if m.harmony != nil && !m.harmony.allowed(state.outbound.Tag(), tag) { continue }`n`t`t$anchor"
+$proofSource = $proofSource.Replace($anchor, $insert)
+# executeTask returns as soon as the session is cancelled. Join its
+# asynchronous proof dials (including the losing comparison branches)
+# before the platform closes the shared outbound transports.
+foreach ($phase in 'proof','check') {
+    $file = "$monitor\h_failure_$phase.go"
+    $code = if ($phase -eq 'proof') { $proofSource } else { [IO.File]::ReadAllText($file) }
+    if ($phase -eq 'check') {
+        # No eligible peer means the fork will not set failureChecked.
+        # Bound the failure set under its own lock until success or window
+        # expiry. Still admit new known-good sites for independent proof.
+        $anchor = 'failures.hosts[host] = failures.hosts[host] || known'
+        if ($code.IndexOf($anchor) -lt 0 -or $code.IndexOf($anchor) -ne $code.LastIndexOf($anchor)) {
+            throw 'Review the pinned failure window before changing the host limit.'
+        }
+        $guard = 'if m.harmony != nil && len(failures.hosts) >= check.failures && (!known || failures.hosts[host]) { failures.access.Unlock(); return }'
+        $code = $code.Replace($anchor, "$guard`n`t$anchor")
+    }
+    $expected = if ($phase -eq 'proof') { 2 } else { 1 }
+    $anchor = 'go func() {'
+    if ([regex]::Matches($code, [regex]::Escape($anchor)).Count -ne $expected) {
+        throw "Review the pinned monitoring $phase worker lifetime."
+    }
+    $code = $code.Replace($anchor, "m.harmony.childStarted(); go func() { defer m.harmony.childDone(); ")
+    $generated = Join-Path $OutDir "hdy-failure-$phase.go"
+    [IO.File]::WriteAllText($generated, $code, [Text.UTF8Encoding]::new($false))
+    $mapping[$file] = $generated
+}
 # Only the system stack's private TCP forwarders need a route back into
 # the protected process's VPN. The mixed stack shares these two listeners.
 $tun = Join-Path $Core 'hiddify-sing-box\replace\sing-tun'

@@ -35,13 +35,13 @@ Copy-Item -LiteralPath "$PSScriptRoot\provider_windows.go" -Destination "$dest\p
 $files = @("$dest\loopback.go", "$dest\control.go", "$dest\bandwidth.go", "$dest\chain_fixture.go", "$dest\provider_fixture.go")
 Copy-Item -LiteralPath "$native\chain_group.go" -Destination $dest -Force
 $files += "$dest\chain_group.go"
-Copy-Item -LiteralPath "$native\journal.go","$PSScriptRoot\journal_windows.go" -Destination $dest -Force
-$files += "$dest\journal.go", "$dest\journal_windows.go"
-foreach ($name in 'routing','coverage','management','fake_dns','policy','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers','owner') {
+Copy-Item -LiteralPath "$native\journal.go","$native\switch_log.go","$PSScriptRoot\journal_windows.go" -Destination $dest -Force
+$files += "$dest\journal.go", "$dest\switch_log.go", "$dest\journal_windows.go"
+foreach ($name in 'routing','coverage','management','fake_dns','policy','health','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers','owner') {
     Copy-Item -LiteralPath "$PSScriptRoot\${name}_windows.go" -Destination "$dest\${name}_fixture.go" -Force
     $files += "$dest\${name}_fixture.go"
 }
-foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','subscription.go','settings.go','routing.go','rulesets.go','policy_dns.go','management.go','chain.go','provider.go','probes.go','command.go','auto.go','reload.go','metadata.go','connections.go','routeprobe.go','keeptop.go','checks.go') {
+foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','health.go','subscription.go','settings.go','routing.go','rulesets.go','policy_dns.go','management.go','chain.go','provider.go','probes.go','command.go','auto.go','reload.go','metadata.go','connections.go','routeprobe.go','keeptop.go','checks.go') {
     Copy-Item -LiteralPath "$native\$name" -Destination "$dest\$name" -Force
     $files += "$dest\$name"
 }
@@ -76,6 +76,8 @@ try {
     Copy-Item -LiteralPath "$native\nat_test.go" -Destination $dest -Force
     go test -mod=readonly -trimpath -buildvcs=false -count=1 -v "$dest\nat.go" "$dest\nat_test.go"
     if ($LASTEXITCODE) { throw 'Kernel TUN counter tests failed.' }
+    go test -mod=readonly -trimpath -buildvcs=false -ldflags '-checklinkname=0' -count=1 -v "$native\tun_receive.go" "$native\tun_receive_test.go"
+    if ($LASTEXITCODE) { throw 'TUN receive tests failed.' }
     $tags = ((Get-Content Makefile | Where-Object { $_ -match '^CORE_TAGS=' }) -split '=')[1].Trim() + ',with_openvpn,with_sstp,with_masque'
     $overlay = & "$root\tools\Core-Overlay.ps1" -Core $core -OutDir $dest
     # sing-tun normally asks Windows to open a firewall exception at startup.
@@ -97,6 +99,13 @@ func retryableListenError(err error) bool { return errors.Is(err, windows.WSAEAD
     $testOverlay = Get-Content -LiteralPath $overlay -Raw | ConvertFrom-Json -AsHashtable
     $testOverlay.Replace[$winPolicy] = $noPolicy
     [IO.File]::WriteAllText($overlay, ($testOverlay | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    if (!$StacksOnly) {
+        # Run the fork's original local failure fixtures with our hooks compiled
+        # in, then exercise the Harmony-specific path through the virtual TUN.
+        go test -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags `
+            -run '^TestH_FailureCheck' -count=1 -timeout=90s github.com/sagernet/sing-box/common/monitoring
+        if ($LASTEXITCODE) { throw 'Upstream failure checks failed.' }
+    }
     go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags -o "$dest\loopback.exe" @files
     if ($LASTEXITCODE) { throw 'Host test build failed.' }
     # A disposable root for local HTTPS in this one Go process only.

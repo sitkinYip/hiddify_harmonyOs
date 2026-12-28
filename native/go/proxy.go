@@ -9,6 +9,7 @@ import (
 	"github.com/hiddify/hiddify-core/v2/config"
 	"github.com/hiddify/hiddify-core/v2/hcore"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/experimental/libbox"
 	"github.com/sagernet/sing-box/option"
@@ -85,6 +86,7 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 	s.nodes = newController(options, len(nodes))
 	s.nodes.state.Selected, s.nodes.state.Active = selected, s.proxies.initial
 	s.nodes.engine = s.proxies
+	s.nodes.healthTarget = &s.stats.health
 	for i, out := range s.proxies.out {
 		if out == nil {
 			s.nodes.state.Delays[i] = -1
@@ -95,6 +97,8 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 }
 
 type proxySet struct {
+	healthFlows *trafficcontrol.Manager
+	journal     *logWriter
 	manager     adapter.OutboundManager
 	owner       *ownerBinding
 	chain       *controller
@@ -247,6 +251,8 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 	}
 	p := &proxySet{initial: initial, preferred: plan.preferred, selector: selector, router: instance.Router(), dns: resolver, out: make([]adapter.Outbound, len(plan.blocked))}
 	p.manager = manager
+	p.healthFlows = running.Instance().TrafficManager()
+	p.journal = s.journal
 	p.keep = plan.keep
 	p.rulePools = options.pools
 	if group, found := manager.Outbound(balanceTag); found {
@@ -296,6 +302,10 @@ func launchProxy(ctx context.Context, s *session, cfg *option.Options, options s
 	if plan.group != nil {
 		if !plan.group.attach(manager, p, options) {
 			return nil, badChain
+		}
+		if len(cfg.Inbounds) > 0 {
+			p.chain.engine.healthFlows = p.healthFlows
+			p.chain.healthTarget = &s.stats.health
 		}
 		p.chain.run()
 	}
