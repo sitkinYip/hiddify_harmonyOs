@@ -37,6 +37,22 @@ npm.cmd install --global --prefix "$env:LOCALAPPDATA\HarmonyOS\DevEcoCLI" '@deve
 
 在 DevEco Studio 的 Signing Configs 中配置目标设备的调试签名。调试包名为 `com.sitkinyip.hiddify`。脚本只在根目录缺少 `build-profile.json5` 时创建该文件。需要共享产品配置时，请同步修改[无签名模板](../build-profile.template.json5)，将证书、签名参数和生成的库留在本机。
 
+## 手机发布包
+
+完成上面的环境准备和核心编译后，在仓库根目录运行以下命令。只构建手机核心时可给 `Build-Core.ps1` 加 `-Target arm64`。
+
+```powershell
+& .\tools\harmonyos-windows\scripts\Use-DevEco.ps1
+ohpm.bat install --all
+pwsh -NoProfile -File .\tools\Build-PhoneHap.ps1
+```
+
+脚本输出 `entry/build/default/outputs/default/entry-default-unsigned.hap` 的大小和 SHA-256。对外分发时选这份未签名文件。已经配置本机签名时，同目录下的 `entry-default-signed.hap` 仅供本机验证。用 `-VerifyOnly <HAP 路径>` 可单独复查包内架构和压缩状态。
+
+[发布配置](../entry/build-profile.json5)用 `abiFilters` 指定 ARM64，再通过 `nativeLib.filter.excludes` 排除预编译的 x86_64 库。只设第一项仍会打进模拟器的 Go 核心。普通调试构建继续支持 ARM64 手机和 x86_64 模拟器。
+
+GitHub 手机包使用 [Hvigor 压缩选项](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/ide-hvigor-set-options)压缩原生库。安装时由系统解压，安装占用大于下载体积。将来上架时可按[华为包体积优化建议](https://developer.huawei.com/consumer/cn/doc/best-practices/bpta-decrease-pakage-size/)保留默认的原生库打包方式。切换构建参数后若校验失败，请先清理编译产物，再重新构建。
+
 ## 发行渠道
 
 正常运行 `devecocli build` 或安装脚本即可。[分发逻辑](../entry/src/main/ets/settings/Distribution.ets)读取包内构建标记和[本应用签名的分发类型](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-bundlemanager-applicationinfo/)。调试和发布编译模式与发行渠道独立。
