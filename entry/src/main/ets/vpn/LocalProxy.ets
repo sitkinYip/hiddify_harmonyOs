@@ -37,9 +37,9 @@ export class LocalProxy {
   onStats: (up: number, down: number) => void = (): void => {};
   private context: common.UIAbilityContext;
   private session: string;
-  private network: NetworkWatch = new NetworkWatch((online: boolean): void => {
+  private network: NetworkWatch = new NetworkWatch((online: boolean, reason: number): void => {
     if (online && this.nodes && !this.closed) {
-      this.networkChanged();
+      this.networkChanged(reason);
     }
   });
   private watching: boolean = false;
@@ -118,9 +118,9 @@ export class LocalProxy {
     }
   }
 
-  private async networkChanged(): Promise<void> {
+  private async networkChanged(reason: number): Promise<void> {
     try {
-      const task: Promise<string> = core.command('{"op":"network"}');
+      const task: Promise<string> = core.command(JSON.stringify({ op: 'network', index: reason }));
       await task;
     } catch {
       // Network notifications can race an explicit stop.

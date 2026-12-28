@@ -252,6 +252,13 @@ func (c *controller) healthResult(source *nodeHealth, i, delay int) {
 	if c.state.Selected >= 0 || c.settings.AutoMode == config.DefaultProxyFirst {
 		return // automatic rule members are independent of the pinned route
 	}
+	if c.state.Active == i && !c.state.Distributed && c.job == nil && (c.keep == nil || c.keep.settled) &&
+		len(c.engine.rulePools) == 0 && !c.regionBlocked {
+		// The upstream comparison proved this member failed the real
+		// sites. Do not replace it with a pre-handoff latency sample.
+		c.beginProbeLocked("auto", -1, nil, triggerHealth, c.startPathLocked(pathBusiness))
+		return
+	}
 	if c.engine.balance != nil {
 		c.updateBalanceLocked(nil)
 	} else if c.state.Active == i {

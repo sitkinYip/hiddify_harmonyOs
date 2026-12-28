@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import core from 'libhiddify.so';
 import { copyProfileText, saveTextFile } from '../profiles/ProfileOutput';
-import { appReport, combinedLogs, defaultLogs, exitLabel, filterLogs, eventTime, logLine, normalizeLog,
+import { appReport, combinedLogs, defaultLogs, exitDetails, exitTitle, filterLogs, eventTime, logLine, normalizeLog,
   LEVELS, SOURCES, SIZES, LogOptions, LogReply, LogPage, SessionEvent } from '../profiles/Journal';
 import { nodeMaterial } from './Material';
 
@@ -413,10 +413,14 @@ export struct HdyLog {
           .fontColor($r('app.color.ui_secondary')).layoutWeight(1).textAlign(TextAlign.End).id('hdy-log-count')
       }.width('100%').enabled(!this.busy)
       List({ space: 6 }) {
-        if (this.prefs.previous && exitLabel(this.prefs.previous)) {
+        if (this.prefs.previous && exitDetails(this.prefs)) {
           ListItem() {
             Row() {
-              Text(exitLabel(this.prefs.previous)).fontSize(15).fontColor($r('app.color.ui_text')).layoutWeight(1)
+              Column({ space: 4 }) {
+                Text(exitTitle(this.prefs.previous)).fontSize(15).fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.ui_text'))
+                Text(exitDetails(this.prefs)).fontSize(14).fontColor($r('app.color.ui_secondary'))
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
               Button('知道了').fontSize(14).height(44).backgroundColor(Color.Transparent)
                 .fontColor($r('app.color.ui_accent')).onClick((): void => { this.set('dismiss'); })
             }.width('100%').padding(8).backgroundColor($r('app.color.ui_surface')).borderRadius(16)

@@ -251,6 +251,8 @@ function simulation(options = {}) {
     })
   };
   const counters = { up: 120, down: 190, answered: 1, unrelated: 'PRIVATE_STATS' };
+  api.counters = counters;
+  api.pathChecks = [];
   function checkOptions(cfg) {
     const parsed = JSON.parse(cfg);
     const expected = { ...store.effectiveSettings(settings), bestIndex: 1 };
@@ -282,6 +284,7 @@ function simulation(options = {}) {
       const { op, index, settings: cfg, speed } = JSON.parse(data);
       if (op === 'speed') api.plan = speed;
       api.commands.push(op);
+      if (op === 'network') api.pathChecks.push(index);
       if (op === 'memoryPressure') {
         assert.ok([1,2].includes(index));
         if (options.holdTrim) await new Promise(resolve => { api.resumeTrim = resolve; });
@@ -1503,6 +1506,22 @@ async function main() {
     assert.equal(app.detail, '');
     assert.equal(app.sockets, 1);
     assert.equal(app.stopped, 0);
+    app.expect('Connected');
+  });
+  await check('sustained no-route failures in background recheck the path without a fake handoff', {}, async app => {
+    app.background();
+    app.counters.failures = 0;
+    await app.advance(2000);
+    app.counters.lastError = 6;
+    app.counters.failures++;
+    await app.advance(2000);
+    assert.deepEqual(app.pathChecks, []);
+    app.counters.failures++;
+    await app.advance(2000);
+    assert.deepEqual(app.pathChecks, [5]);
+    assert.equal(app.detail, '');
+    assert.equal(app.stopped, 0);
+    assert.equal(app.probes, 2);
     app.expect('Connected');
   });
   await check('suspended UI receives no checks, resumes in place', {}, async app => {

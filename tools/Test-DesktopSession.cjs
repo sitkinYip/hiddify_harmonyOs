@@ -28,6 +28,7 @@ const card = source('SwitchCard');
 const editor = source('HdyCardEditor');
 const modules = {
   ProfileQuota: compile(read('ets/profiles/ProfileQuota.ets')),
+  Journal: compile(read('ets/profiles/Journal.ets')),
   SystemActions: compile(source('SystemActions')),
   CardPreferences: compile(source('CardPreferences')),
   SwitchFormAbility: compile(source('SwitchFormAbility')),
@@ -130,10 +131,11 @@ function fixture() {
   storage.setOrCreate = storage.set;
   for (const [name, run] of Object.entries(modules)) {
     const exports = {};
-    run(exports, id => api[id], {now:() => f.now}, (_, params) => f.posts.push(params), storage,
+    run(exports, id => api[id], class extends Date { static now() { return f.now; } }, (_, params) => f.posts.push(params), storage,
       schedule, id => timers.delete(id));
     api['../switchform/' + name] = exports;
     if (name === 'ProfileQuota') api['../profiles/ProfileQuota'] = exports;
+    if (name === 'Journal') api['../profiles/Journal'] = exports;
     api['./' + name] = exports;
     if (name === 'EntryAbility') f.EntryAbility = exports.default;
     else if (name === 'SwitchFormAbility') f.SwitchFormAbility = exports.default;

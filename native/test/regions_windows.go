@@ -178,9 +178,11 @@ func regionKnownExit(r policyRun, state status) {
 		panic("health comparison escaped the latest known exit regions")
 	}
 	r.proxies[1].pingOnly.Store(false)
-	// Network changes drop the lookup, making label hints authoritative.
+	// A handoff invalidates the lookup, but the existing JP exit still
+	// works. Only an explicit rerank should pick the faster JP label.
 	regionStay(31 * time.Second)
-	r.expect(policyCommand("network", -1), 'A')
+	r.expect(policyCommand("network", -1), 'C')
+	r.expect(policyCommand("test", -1), 'A')
 }
 
 func regionLostExit(r policyRun, state status) {

@@ -510,7 +510,9 @@ func (c *controller) finishKeep(b *batch, best, guests []string, full bool) {
 	if s.Active >= 0 && s.Selected < 0 && c.settings.AutoMode != config.DefaultProxyFirst && len(best) > 0 {
 		winner := p.indices[best[0]]
 		current := s.Active
-		if !live[current] || s.Delays[current] <= 0 || (c.engine.balance == nil &&
+		if c.holdMemberLocked(b) && k.valid(current, s.Delays[current]) {
+			live[current] = true
+		} else if !live[current] || s.Delays[current] <= 0 || (c.engine.balance == nil &&
 			c.fasterLocked(s.Delays[current], s.Delays[winner]) && c.settings.transferPlan().candidates == 0) {
 			b.pick = reasonKeep
 			if !c.chooseLocked(winner) {

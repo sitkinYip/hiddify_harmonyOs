@@ -20,6 +20,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { stopVpnOnExit } from '../vpn/VpnChannel';
 import { CatalogStore } from '../settings/AppCatalog';
+import { ExitRecord, mainExit } from '../profiles/Journal';
 import { receiveProfileWant } from '../profiles/ProfileInputs';
 import { receiveSystemAction } from '../switchform/SystemActions';
 import { cardCommand, desktopSession } from '../switchform/DesktopSession';
@@ -78,7 +79,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(want: Want, launch: AbilityConstant.LaunchParam): void {
-    AppStorage.setOrCreate<number>('hdyLastExit', launch.lastExitReason);
+    AppStorage.setOrCreate<ExitRecord>('hdyLastExit', mainExit(launch, this.context.applicationInfo.name));
     desktopSession.init(this.context);
     try {
       this.callee.on('hdySwitch', (data: rpc.MessageSequence): rpc.Parcelable => {

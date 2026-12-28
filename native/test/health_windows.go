@@ -31,6 +31,9 @@ func failSites(r policyRun, sites ...byte) {
 
 func testHealthFailure(r policyRun, initial status) {
 	r.expect(initial, 'B')
+	// A handoff must retain eligible peers for the upstream comparison,
+	// even when we just measured the healthy active path in isolation.
+	r.expect(policyCommand("network", 2), 'B')
 	events, restore := watchSwitches(active.nodes)
 	defer restore()
 	held := policyDial(r.client, 9)

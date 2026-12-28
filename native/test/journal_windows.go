@@ -28,6 +28,28 @@ func testJournal() error {
 	if journalCommand(q).Journal.Prompt {
 		return fmt.Errorf("duplicate exit offer")
 	}
+	last := time.Now().Add(-time.Hour).UnixMilli()
+	resource := request{Op: "logOpen", Dir: dir, Index: 7,
+		Settings: fmt.Sprintf(`{"previous":7,"previousAt":%d,"previousKind":1,"exitMsg":"private-fixture"}`, last)}
+	history := journalCommand(resource).Journal
+	if !history.Prompt || history.Settings.PreviousAt != last || history.Settings.PreviousKind != 1 || journalCommand(resource).Journal.Prompt {
+		return fmt.Errorf("incorrect historical exit time, classification or re-prompt")
+	}
+	previous := history.Settings
+	previous.noteExit(11, resource.Settings, time.Now())
+	if previous.Previous != 11 || previous.PreviousAt != 0 || previous.PreviousKind != 0 {
+		return fmt.Errorf("main process exit confused with VPN exit")
+	}
+	invalid := request{Op: "logOpen", Dir: dir, Index: 7,
+		Settings: `{"previous":7,"previousAt":9999999999999,"previousKind":999}`}
+	if p := journalCommand(invalid).Journal.Settings; p.PreviousAt != 0 || p.PreviousKind != 0 {
+		return fmt.Errorf("invalid exit metadata accepted")
+	}
+	journalCommand(resource)
+	if p := journalCommand(request{Op: "logDismiss", Dir: dir}).Journal.Settings; p.Previous != 0 || p.PreviousAt != 0 || p.PreviousKind != 0 {
+		return fmt.Errorf("dismiss left exit metadata")
+	}
+	journalCommand(resource)
 	prefs := first.Journal.Settings
 	if prefs.Capacity != 1000 {
 		return fmt.Errorf("wrong capacity")
@@ -102,7 +124,8 @@ func testJournal() error {
 	if journalCommand(request{Op: "logSet", Dir: dir, Query: "stop", Settings: string(data)}).Journal.Settings.Until != 0 {
 		return fmt.Errorf("trace active")
 	}
-	if len(journalCommand(request{Op: "logClear", Dir: dir}).Journal.Rows) > 0 {
+	cleared := journalCommand(request{Op: "logClear", Dir: dir}).Journal
+	if len(cleared.Rows) > 0 || cleared.Settings.Previous != 0 || cleared.Settings.PreviousAt != 0 || cleared.Settings.PreviousKind != 0 || journalCommand(resource).Journal.Prompt {
 		return fmt.Errorf("log clear failed")
 	}
 	fmt.Fprintln(output, "Journal: hcore and sing-box, capacity, trace expiry, crash notice, safe zip and clear passed")

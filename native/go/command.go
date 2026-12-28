@@ -323,7 +323,10 @@ func (c *controller) execute(q request) (reply status) {
 		c.back = selection{}
 		c.scheduleLocked()
 	case "network":
-		c.networkLocked()
+		if index < -1 || index > pathStall {
+			return c.state.clone().withCode(badRequest)
+		}
+		c.networkLocked(max(0, index))
 	case "select", "test", "speed":
 		if q.Op == "select" && index < 0 {
 			c.refreshRegionsLocked()

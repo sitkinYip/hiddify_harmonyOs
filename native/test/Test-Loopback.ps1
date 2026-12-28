@@ -39,11 +39,11 @@ Copy-Item -LiteralPath "$native\chain_group.go" -Destination $dest -Force
 $files += "$dest\chain_group.go"
 Copy-Item -LiteralPath "$native\journal.go","$native\switch_log.go","$PSScriptRoot\journal_windows.go" -Destination $dest -Force
 $files += "$dest\journal.go", "$dest\switch_log.go", "$dest\journal_windows.go"
-foreach ($name in 'routing','coverage','management','fake_dns','policy','health','regions','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers','owner','memory') {
+foreach ($name in 'routing','coverage','management','fake_dns','policy','health','regions','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers','owner','memory','path_log') {
     Copy-Item -LiteralPath "$PSScriptRoot\${name}_windows.go" -Destination "$dest\${name}_fixture.go" -Force
     $files += "$dest\${name}_fixture.go"
 }
-foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','health.go','regions.go','subscription.go','settings.go','routing.go','rulesets.go','policy_dns.go','management.go','chain.go','provider.go','probes.go','command.go','auto.go','reload.go','metadata.go','connections.go','routeprobe.go','keeptop.go','checks.go') {
+foreach ($name in 'engine.go','echo.go','proxy.go','stats.go','health.go','regions.go','subscription.go','settings.go','routing.go','rulesets.go','policy_dns.go','management.go','chain.go','provider.go','probes.go','path_check.go','command.go','auto.go','reload.go','metadata.go','connections.go','routeprobe.go','keeptop.go','checks.go') {
     Copy-Item -LiteralPath "$native\$name" -Destination "$dest\$name" -Force
     $files += "$dest\$name"
 }

@@ -593,9 +593,9 @@ export class ProfileStore {
     }
     options.serverless = profile.serverless === true ? true : undefined;
     const keep: KeepRuntime = keepSettings(profile.keepTop, profile.keepTop?.count);
-    if (keep.countries.length || options.autoRegions?.length || options.preferSameRegion) {
-      keep.regions = profile.nodes.map((name: string): string => nodeRegion(name).toUpperCase());
-    }
+    // Recovery can prefer a nearby replacement even without an explicit
+    // country filter. These are local label hints, never an IP lookup.
+    keep.regions = profile.nodes.map((name: string): string => nodeRegion(name).toUpperCase());
     if ((options.bestIndex ?? -1) >= 0 || profile.keepTop?.delays) {
       if (!profile.bestKey || profile.bestKey !== await this.measurementKey(settings, refs)) {
         options.bestIndex = -1;

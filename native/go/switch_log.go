@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 
 	"github.com/hiddify/hiddify-core/v2/config"
 )
@@ -11,6 +12,7 @@ import (
 // log level. Append codes only; old segments survive updates. No proxy tag,
 // rule filter, endpoint or arbitrary text crosses the logging boundary.
 const switchMarker = 0xff
+const pathMarker = 0xfe
 const (
 	mainScope byte = iota
 	chainScope
@@ -75,6 +77,70 @@ type switchRecord struct {
 	trigger  switchTrigger
 	reason   switchReason
 	from, to uint16 // one-based original profile ordinals, zero for a distributed group
+}
+
+// Keep the network reason numbers in sync with the ArkTS observer. The
+// legacy command (0) and an explicit handoff (1) share a display label.
+var pathReasons = [...]string{
+	"网络切换", "网络切换", "同网重连", "链路变化", "网络重新验证", "持续断流", "多站点访问失败",
+}
+
+// Indexes are persisted. Do not reuse or reorder them.
+var pathOutcomes = [...]struct{ key, label string }{
+	{"start", "开始复核"},
+	{"retry", "重试原线路"},
+	{"retained", "保留原线路"},
+	{"switched", "已切换线路"},
+	{"unavailable", "未测通"},
+	{"pinned", "保留手动选择"},
+	{"balanced", "保持负载均衡"},
+}
+
+type pathRecord struct {
+	scope, reason, outcome byte
+	elapsedMS              uint32
+}
+
+// A path check is not a switch. Keep its queue separate and never pass
+// caller text, a network identifier, or even a profile ordinal to the writer.
+func (c *controller) logPathLocked(reason int, outcome string, elapsed time.Duration) {
+	if c.engine == nil || c.engine.journal == nil || reason < 0 || reason >= len(pathReasons) ||
+		elapsed < 0 || elapsed.Milliseconds() > 1<<32-1 {
+		return
+	}
+	for i, result := range pathOutcomes {
+		if result.key == outcome {
+			event := pathRecord{c.switchScope(), byte(reason), byte(i), uint32(elapsed.Milliseconds())}
+			select {
+			case c.engine.journal.paths <- event:
+			default:
+			}
+			return
+		}
+	}
+}
+
+func (w *logWriter) encodePath(buf []byte, event pathRecord) []byte {
+	start := len(buf)
+	buf = w.encode(buf, pathMarker, int(event.scope), int(event.reason), int(event.outcome))
+	binary.LittleEndian.PutUint32(buf[start+12:], event.elapsedMS)
+	return buf
+}
+
+func pathMessage(b []byte) string {
+	if len(b) != recordBytes || b[8] != pathMarker || b[9] > chainScope ||
+		int(b[10]) >= len(pathReasons) || int(b[11]) >= len(pathOutcomes) {
+		return ""
+	}
+	group := "主组"
+	if b[9] == chainScope {
+		group = "第二组"
+	}
+	message := group + " · " + pathReasons[b[10]] + " · " + pathOutcomes[b[11]].label
+	if ms := binary.LittleEndian.Uint32(b[12:]); ms > 0 {
+		message += fmt.Sprintf(" · %d ms", ms)
+	}
+	return message
 }
 
 func (w *logWriter) pushSwitch(event switchRecord) {

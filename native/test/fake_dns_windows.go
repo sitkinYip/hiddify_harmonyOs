@@ -289,7 +289,7 @@ func (f *dnsFixture) checkFake(previous []netip.Addr) ([]netip.Addr, error) {
 		current = append(current, ip)
 	}
 	s.nodes.mu.Lock()
-	s.nodes.networkLocked()
+	s.nodes.networkLocked(1)
 	s.nodes.mu.Unlock()
 	for _, ip := range current {
 		if err = checkMappedFlow(client, ip); err != nil {

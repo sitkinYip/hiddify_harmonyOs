@@ -3,7 +3,7 @@ import { vibrator } from '@kit.SensorServiceKit';
 import { NodeCatalog } from '../profiles/ProfileStore';
 import { tunnelRouteKey } from '../settings/TunnelOptions';
 import { HdyLog } from '../components/HdyLog';
-import { appKind, exitLabel, LogReply, SessionEvent } from '../profiles/Journal';
+import { appKind, exitDetails, ExitRecord, exitTitle, LogReply, SessionEvent } from '../profiles/Journal';
 import { uiMaterial } from '@kit.ArkUI';
 import { nodeMaterial, USE_FLAT_PANELS } from '../components/Material';
 import { pasteError, profileText } from '../profiles/ProfilePaste';
@@ -351,26 +351,24 @@ struct Index {
 
   private async openJournal(): Promise<void> {
     try {
-      const last = AppStorage.get<number>('hdyLastExit') ?? 0;
-      AppStorage.setOrCreate<number>('hdyLastExit', 0);
+      const last = AppStorage.get<ExitRecord>('hdyLastExit');
+      AppStorage.setOrCreate<ExitRecord>('hdyLastExit', { previous: 0 });
       const task: Promise<string> = core.command(JSON.stringify({
-        op: 'logOpen', dir: this.inputContext().filesDir, index: last
+        op: 'logOpen', dir: this.inputContext().filesDir, index: last?.previous ?? 0, settings: JSON.stringify(last)
       }));
       const result = JSON.parse(await task) as LogReply;
       if (!this.active || !result.journal) {
         return;
       }
       this.logCapacity = result.journal.settings.capacity;
-      const title = exitLabel(result.journal.settings.previous);
-      if (title && result.journal.prompt) {
-        this.record(title, true, true);
-        if (this.visible && !this.sheetVisible) {
-          this.getUIContext().showAlertDialog({
-            title: title, message: '可在日志中查看详情并保存脱敏诊断包。',
-            primaryButton: { value: '关闭', action: (): void => {} },
-            secondaryButton: { value: '查看日志', action: (): void => this.showPanel(HdyPanel.Logs) }
-          });
-        }
+      // Launch metadata is historical. Recording it now would create a false live incident.
+      const details = exitDetails(result.journal.settings);
+      if (details && result.journal.prompt && this.visible && !this.sheetVisible) {
+        this.getUIContext().showAlertDialog({
+          title: exitTitle(result.journal.settings.previous), message: details,
+          primaryButton: { value: '关闭', action: (): void => {} },
+          secondaryButton: { value: '查看日志', action: (): void => this.showPanel(HdyPanel.Logs) }
+        });
       }
     } catch {
       this.record('诊断记录暂不可用', true, true);

@@ -510,7 +510,7 @@ func main() {
 		fmt.Fprintln(output, err)
 		os.Exit(1)
 	}
-	for _, check := range []func() error{testMetadata, testConnections, testRouteProbe, testChecks, testProfileGraph, testJournal, func() error { return testKeepTop(os.TempDir(), output) }} {
+	for _, check := range []func() error{testMetadata, testConnections, testRouteProbe, testChecks, testProfileGraph, testJournal, testPathJournal, func() error { return testKeepTop(os.TempDir(), output) }} {
 		if err := check(); err != nil {
 			fmt.Fprintln(output, err)
 			os.Exit(1)

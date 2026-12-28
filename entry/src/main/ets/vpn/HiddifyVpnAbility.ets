@@ -1,7 +1,7 @@
 import { Want } from '@kit.AbilityKit';
 import { process, util } from '@kit.ArkTS';
 import { clearVpnLive, markVpnLive } from './VpnLiveness';
-import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
+import { BusinessError, commonEventManager, systemDateTime } from '@kit.BasicServicesKit';
 import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import core from 'libhiddify.so';
@@ -11,6 +11,7 @@ import { excludedRoutes } from '../settings/TunnelOptions';
 import { TunnelStats } from './HttpsProbe';
 import { SessionNodes } from './NodeCommands';
 import { NetworkWatch } from './NetworkWatch';
+import { RouteStall } from './RouteStall';
 import { GoMemory, VpnMemory } from './VpnMemory';
 import { ruleApplications, SourceRules } from './SourceRules';
 import { OwnerWatch } from './VpnOwner';
@@ -147,7 +148,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private wakeProvider?: () => void;
   private nodes?: SessionNodes;
   private memory: VpnMemory = new VpnMemory();
-  private network: NetworkWatch = new NetworkWatch((online: boolean) => this.uplink(online));
+  private network: NetworkWatch = new NetworkWatch((online: boolean, reason: number) => this.uplink(online, reason));
+  private stall: RouteStall = new RouteStall();
   private netRevision: number = 0;
   private ipv6: boolean = true;
   private systemDns: boolean = false;
@@ -373,21 +375,27 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
   }
 
-  private async uplink(online: boolean): Promise<void> {
+  private async recheckPath(reason: number): Promise<void> {
+    try {
+      hilog.info(0, 'Hiddify', 'Path check reason=%{public}d', reason);
+      const task: Promise<string> = core.command(JSON.stringify({ op: 'network', index: reason }));
+      await task;
+    } catch {
+      hilog.warn(0, 'Hiddify', 'Uplink refresh failed');
+    }
+  }
+
+  private async uplink(online: boolean, reason: number): Promise<void> {
     if (this.phase !== Signal.Ready) {
       return;
     }
+    this.stall.reset();
     const next = Math.abs(this.netRevision) + 1;
     this.netRevision = online ? next : -next;
     if (online) {
-      // Go refreshes the current path and re-tests automatic choices in place.
-      // The existing TUN and established streams are not destroyed here.
-      try {
-        const task: Promise<string> = core.command('{"op":"network"}');
-        await task;
-      } catch {
-        hilog.warn(0, 'Hiddify', 'Uplink refresh failed');
-      }
+      await this.recheckPath(reason);
+    } else {
+      hilog.info(0, 'Hiddify', 'Uplink offline');
     }
     if (Math.abs(this.netRevision) === next) {
       this.reportNetwork();
@@ -717,6 +725,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       this.lastLogin = '';
       this.checkLogin = !!profile.hasVpnLogin;
       markVpnLive(this.context.filesDir, this.session, process.pid);
+      this.stall.reset();
       this.phase = Signal.Ready;
       if (!this.watching) {
         this.network.start();
@@ -832,6 +841,12 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       }
       this.totalUp = stats.up;
       this.totalDown = stats.down;
+      // A stalled path can keep the same network ID. Do not signal a
+      // handoff to the UI or open a second VPN for this check.
+      if (this.netRevision >= 0 && this.stall.sample(systemDateTime.getUptime(systemDateTime.TimeType.STARTUP),
+        stats.answered, counters.failures, counters.lastError)) {
+        this.recheckPath(5);
+      }
       if (!this.hasReply && stats.answered > 0) {
         this.hasReply = true;
         hilog.info(0, 'Hiddify', 'Proxy TCP reply confirmed');

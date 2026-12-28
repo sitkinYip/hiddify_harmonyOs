@@ -217,6 +217,7 @@ func (c *controller) manualTransfer(b *batch, i int, download bool) {
 }
 
 type batch struct {
+	path                   *pathCheck
 	health                 *nodeHealth
 	regular                bool
 	trigger                switchTrigger
@@ -262,7 +263,8 @@ type controller struct {
 	closed         bool
 	refresh        []bool
 	revision       uint64
-	networkPending bool
+	pendingPath    *pathCheck
+	recoveryRound  int
 	awaitProvider  bool
 	nextTransfer   time.Time
 	transferURL    string
@@ -289,7 +291,7 @@ func (c *controller) run() {
 // Provider initialization runs in the upstream service. The UI polls status
 // while it is pending and can always stop without waiting for a test cycle.
 func (c *controller) probeReadyLocked(trigger switchTrigger) {
-	if c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst && !c.regionBlocked {
+	if c.pendingPath == nil && c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst && !c.regionBlocked {
 		return
 	}
 	// The shared exit can be waiting on an unreachable primary. Test only
@@ -300,7 +302,20 @@ func (c *controller) probeReadyLocked(trigger switchTrigger) {
 		if c.keep != nil || len(c.engine.rulePools) > 0 {
 			index = -1
 		}
-		c.beginLocked("auto", index).trigger = trigger
+		path := c.pendingPath
+		c.pendingPath = nil
+		if path != nil {
+			trigger = triggerNetwork
+			if c.settings.AutoMode == config.DefaultProxyFirst && !c.regionBlocked && c.keep == nil && len(c.engine.rulePools) == 0 {
+				index = c.state.Active
+			}
+		} else if trigger == triggerSchedule && c.state.Active >= 0 && c.state.Delays[c.state.Active] < 0 &&
+			!c.state.Distributed && !c.regionBlocked && c.state.Selected < 0 {
+			// All routes failed and Wi-Fi returned without a second callback.
+			// A quick answer elsewhere is not proof against the old member.
+			path = c.startPathLocked(pathStall)
+		}
+		c.beginProbeLocked("auto", index, nil, trigger, path)
 	}
 }
 
@@ -313,8 +328,11 @@ func (c *controller) shutdown() {
 	c.wg.Wait()
 }
 
-func (c *controller) networkLocked() {
-	if c.inspection != nil {
+func (c *controller) networkLocked(reason int) {
+	if reason == pathStall && c.job != nil && (c.job.path != nil || c.job.manual || c.job.speed) {
+		return
+	}
+	if reason != pathStall && c.inspection != nil {
 		// A roaming provider may change egress even with the same proxy tag.
 		c.inspection.close()
 	}
@@ -330,20 +348,19 @@ func (c *controller) networkLocked() {
 	if child := c.engine.chain; child != nil {
 		child.mu.Lock()
 		if !child.closed {
-			child.networkLocked()
+			child.networkLocked(reason)
 		}
 		child.mu.Unlock()
 	}
-	if service, ok := c.engine.provider.(adapter.InterfaceUpdateListener); ok {
+	if service, ok := c.engine.provider.(adapter.InterfaceUpdateListener); ok && reason != pathStall {
 		service.InterfaceUpdated(context.Background())
 	}
-	c.revision++
+	if reason != pathStall {
+		c.revision++
+	}
 	c.refreshRegionsLocked()
-	c.resetHealthLocked()
-	if c.keep != nil {
-		c.keep.settled = false
-		c.keep.next = time.Time{}
-		c.keep.misses, c.keep.round = 0, 0
+	if reason != pathStall {
+		c.resetHealthLocked()
 	}
 	c.refresh = make([]bool, len(c.engine.out))
 	for i, out := range c.engine.out {
@@ -352,8 +369,8 @@ func (c *controller) networkLocked() {
 	}
 	// A user selection in progress owns its result. Follow it with a fresh
 	// test on the new network, without changing manual mode or closing TUN.
+	c.pendingPath = c.startPathLocked(reason)
 	if c.job != nil && c.job.manual && !c.job.applied {
-		c.networkPending = true
 		return
 	}
 	c.cancelLocked()
@@ -364,8 +381,7 @@ func (c *controller) scheduleLocked() {
 	if c.closed || c.state.Active < 0 || c.job != nil {
 		return
 	}
-	if c.networkPending {
-		c.networkPending = false
+	if c.pendingPath != nil {
 		c.probeReadyLocked(triggerNetwork)
 		return
 	}
@@ -421,6 +437,10 @@ func (c *controller) beginLocked(op string, index int) *batch {
 }
 
 func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *batch {
+	return c.beginProbeLocked(op, index, plan, commandTrigger(op, index), nil)
+}
+
+func (c *controller) beginProbeLocked(op string, index int, plan *speedPlan, trigger switchTrigger, path *pathCheck) *batch {
 	c.cancelLocked()
 	c.refreshRegionsLocked()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -435,13 +455,25 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 		b.health = nil
 	}
 	b.regular = op == "auto" && (c.keep == nil || !c.keep.settled)
-	b.trigger = commandTrigger(op, index)
+	b.trigger = trigger
+	b.path = path
 	// In addition to the fork's live carriers, keep the old guarantee for
 	// a working but idle selection. A settled Keep Top pick retries failed
 	// members before committing the pick.
 	b.confirmActive = op == "auto" && index < 0 && b.previous.Active >= 0 &&
 		b.previous.Selected < 0 && !b.previous.Distributed && b.previous.Delays[b.previous.Active] > 0 &&
 		c.settings.AutoMode != config.DefaultProxyFirst && (c.keep == nil || !c.keep.settled)
+	if path != nil && c.state.Active >= 0 && !c.state.Distributed && !c.regionBlocked {
+		b.confirmActive = true
+		path.local = c.recoveryRegionLocked()
+		path.single = (c.keep == nil || c.keep.settled) && len(c.engine.rulePools) == 0
+		if path.single && path.reason < pathStall {
+			// The monitoring fork needs comparison candidates to confirm
+			// business failures, even after a healthy single-member check.
+			// Selection still requires fresh measurements in recoverMember.
+			c.seedHealthLocked()
+		}
+	}
 	if op == "select" && index < 0 && c.settings.AutoMode == config.DefaultProxyFirst {
 		// Switching back to the fixed profile default tests just that path.
 		index = c.engine.preferred
@@ -485,6 +517,10 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 				c.state.Uploads[i] = -3
 			}
 		}
+	} else if path != nil && path.single {
+		if path.reason != pathBusiness {
+			c.state.Delays[c.state.Active] = -2
+		}
 	} else if c.keep == nil {
 		if index < 0 && c.state.Active >= 0 {
 			jobs = append(jobs, c.state.Active)
@@ -502,7 +538,9 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		if c.keep != nil && !b.speed {
+		if path != nil && path.single {
+			c.recoverMember(b, measureJitter)
+		} else if c.keep != nil && !b.speed {
 			c.runKeep(b, index, op, measureJitter)
 		} else {
 			c.probeList(b, jobs, measureJitter)
@@ -515,7 +553,7 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 			c.mu.Unlock()
 		}
 		var samples map[int]transferSample
-		if index < 0 && (op == "auto" || op == "select") {
+		if path == nil && index < 0 && (op == "auto" || op == "select") {
 			samples = c.checkTransfers(b)
 		}
 		c.mu.Lock()
@@ -527,7 +565,7 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 			if b.manual && b.applied && b.health != c.health {
 				c.seedHealthLocked()
 			}
-			if (b.trigger == triggerHealth || c.regions != nil) && c.state.Delays[c.state.Active] < 0 && c.engine.balance == nil {
+			if (b.trigger == triggerHealth || c.regions != nil || path != nil) && c.state.Delays[c.state.Active] < 0 && c.engine.balance == nil {
 				c.chooseHealthyLocked()
 			}
 			c.updateRuleGroupsLocked()
@@ -545,8 +583,11 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 			}
 		}
 		if !b.speed && b.revision == c.revision && c.state.Active >= 0 && c.state.Selected < 0 &&
-			c.engine.balance != nil && (!b.manual || b.applied) {
+			c.engine.balance != nil && (!b.manual || b.applied) && !c.holdMemberLocked(b) {
 			c.updateBalanceLocked(samples)
+		}
+		if path != nil {
+			c.finishPathLocked(b)
 		}
 		if b.manual && !b.applied {
 			b.done <- unreachable
@@ -610,6 +651,13 @@ func (c *controller) probeList(b *batch, indices []int, measureJitter bool) {
 				attempts := 0
 				ping := func() int {
 					attempts++
+					if attempts == 2 && b.path != nil && i == b.previous.Active {
+						c.mu.Lock()
+						if c.job == b {
+							c.logPathLocked(b.path.reason, "retry", time.Since(b.path.start))
+						}
+						c.mu.Unlock()
+					}
 					r = probe(b.ctx, out, c.settings, refresh, measureJitter)
 					refresh = false
 					return r.delay
@@ -732,7 +780,7 @@ func (c *controller) record(b *batch, i int, r result, failure switchReason) {
 		return
 	}
 	state := &c.state
-	if i == state.Active {
+	if i == state.Active && (r.delay > 0 || failure != noDetail) {
 		b.activeFailure = failure
 	}
 	state.Delays[i] = r.delay
@@ -775,6 +823,9 @@ func (c *controller) record(b *batch, i int, r result, failure switchReason) {
 		}
 	}
 	if state.Selected >= 0 || b.index >= 0 || c.settings.AutoMode == config.DefaultProxyFirst {
+		return
+	}
+	if b.path != nil || c.holdMemberLocked(b) {
 		return
 	}
 	if c.regions != nil && (c.keep != nil || c.engine.balance != nil) {

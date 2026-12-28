@@ -169,7 +169,7 @@ func (c *controller) regionAvailableLocked() bool {
 // Pending same-region tests count only while deciding whether to wait for
 // them. Once the whole region fails the next successful member is eligible.
 func (c *controller) regionDelaysLocked(values []int, wait bool) []int {
-	r := c.regions
+	r := c.rankingRegionLocked()
 	if r == nil {
 		return values
 	}
@@ -202,7 +202,7 @@ func (c *controller) rankedDelaysLocked() []int {
 // A Keep Top slot must not be consumed by an out-of-region guest. Start
 // with a local pick. Reuse its measurements if a wider pick becomes necessary.
 func (c *controller) regionTagsLocked(tags []string, local bool) []string {
-	r := c.regions
+	r := c.rankingRegionLocked()
 	if r == nil {
 		return tags
 	}

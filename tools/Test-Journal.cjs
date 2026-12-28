@@ -27,6 +27,30 @@ assert.deepEqual(journal.combinedLogs([event],logs,{...setup,since:5201}),[]);
 assert.equal(journal.exitLabel(9),'');
 assert.equal(journal.exitLabel(8),'');
 assert.ok(journal.exitLabel(3) && journal.exitLabel(4) && journal.exitLabel(5) && journal.exitLabel(11));
+const exitAt = new Date(2025, 6, 9, 15, 2, 4).getTime();
+const launch = (timestamp, reason = 'LowMemoryKill', code = 7, name = 'org.fixture') => journal.mainExit({
+  lastExitReason: code, launchUTCTime: exitAt + 5000, lastExitMessage: 'private-fixture',
+  lastExitDetailInfo: { processName:name, timestamp, killReason: reason, exitMsg:'private-fixture', pid:345, uid:678 }
+}, 'org.fixture');
+const historical = { previous:7, previousAt:exitAt, previousKind:1 };
+for (const value of [exitAt / 1000, exitAt, exitAt * 1000]) {
+  assert.deepEqual(launch(value), historical);
+  assert.equal(journal.exitDetails(launch(value)), '2025-07-09 15:02:04\n系统内存不足');
+}
+assert.equal(journal.exitTitle(7), '主应用退出记录');
+assert.equal(journal.exitTitle(11), 'VPN 扩展退出记录');
+assert.equal(journal.exitDetails({previous:7}), '系统资源管控 · 退出时间未知');
+assert.match(journal.exitDetails({...historical, previous:11}), /退出时间未知/);
+for (const invalid of [-1, 42000, undefined, 'private-fixture', NaN, 1e20, exitAt + 6000]) {
+  assert.equal(launch(invalid).previousAt, 0);
+  assert.match(journal.exitDetails(launch(invalid)), /退出时间未知/);
+}
+assert.equal(launch(exitAt, 'private-fixture').previousKind, 0);
+assert.match(journal.exitDetails(launch(exitAt,'RssThresholdKiller')), /应用内存超限/);
+assert.equal(launch(exitAt,'LowMemoryKill',3).previousKind, 0);
+assert.equal(launch(exitAt,'LowMemoryKill',7,'org.fixture:vpn').previous, 0);
+assert.equal(journal.mainExit({lastExitReason:7,lastExitMessage:'CPU_EXT Highload'}, 'org.fixture').previousKind,3);
+for (const code of [0,2,8,9,11,101]) assert.equal(launch(exitAt,'LowMemoryKill',code).previous,0);
 assert.equal(journal.appKind('VPN 连接失败'),7);
 assert.deepEqual(JSON.parse(journal.appReport([event])),[{at:5201,level:4,kind:7}]);
 assert.ok(!journal.appReport([event]).includes('private-fixture'));
@@ -186,3 +210,33 @@ assert.equal(upgraded.rows[0].level, 3);
 assert.doesNotMatch(upgraded.rows[0].message, /PSS/);
 monitor.stop();
 console.log('PASS VPN memory reports: legacy codes, OS pressure vs process limits, safe KB fields and ZIP labels');
+
+async function checkLaunch() {
+  const index = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
+  const method = index.match(/  private async openJournal\(\)[\s\S]*?\n  \}/)[0];
+  const js = ts.transpileModule('class Page { ' + method + ' }', {
+    compilerOptions: {target:ts.ScriptTarget.ES2021}
+  }).outputText;
+  const storage = new Map([['hdyLastExit', launch(exitAt)]]);
+  storage.setOrCreate = storage.set;
+  const requests = [], dialogs = [], events = [];
+  const core = { command: async input => {
+    const request = JSON.parse(input);
+    requests.push(request);
+    return JSON.stringify({journal:{prompt:!!request.index, settings:{...setup,...historical}}});
+  }};
+  const page = new Function('AppStorage','core','exitTitle','exitDetails', js + '\nreturn new Page();')(
+    storage, core, journal.exitTitle, journal.exitDetails);
+  Object.assign(page, {active:true,visible:true, inputContext: () => ({filesDir:'/private'}),
+    getUIContext: () => ({showAlertDialog: dialog => dialogs.push(dialog)}), record: text => events.push(text)});
+  await page.openJournal();
+  await page.openJournal();
+  assert.deepEqual(requests.map(r => r.index), [7,0]);
+  assert.deepEqual(JSON.parse(requests[0].settings), historical);
+  assert.equal(dialogs.length, 1);
+  assert.equal(dialogs[0].title, '主应用退出记录');
+  assert.equal(dialogs[0].message, journal.exitDetails(historical));
+  assert.deepEqual(events, [], 'history must not create a new live failure event');
+  console.log('PASS main exit time, classification, privacy, launch dialog and no false live incident');
+}
+checkLaunch().catch(error => { console.error(error); process.exitCode = 1; });

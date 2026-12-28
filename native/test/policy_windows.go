@@ -239,6 +239,11 @@ func testPriority(r policyRun, state status) {
 	r.expect(state, 'A')
 	r.proxies[2].outage(false)
 	state = policyCommand("network", -1)
+	if state.Delays[2] > 0 {
+		panic("a healthy first-alive path triggered an unrelated scan")
+	}
+	r.expect(state, 'A')
+	state = policyCommand("test", -1)
 	if state.Delays[2] <= 0 {
 		panic("preferred proxy did not recover")
 	}
@@ -250,7 +255,10 @@ func testStable(r policyRun, state status) {
 	testTransientMiss(r)
 	r.proxies[0].delay.Store(35)
 	r.proxies[1].delay.Store(230)
+	regionStay(31 * time.Second)
 	state = policyCommand("network", -1)
+	r.expect(state, 'B')
+	state = policyCommand("test", -1)
 	if state.Delays[0] <= 0 || state.Delays[0] >= state.Delays[1] {
 		panic(fmt.Sprintf("stable test failed to reverse the latency order: %+v", state))
 	}
@@ -284,7 +292,13 @@ func testLowest(r policyRun, state status) {
 	testTransientMiss(r)
 	r.proxies[0].delay.Store(35)
 	r.proxies[1].delay.Store(230)
-	state = policyCommand("network", -1)
+	regionStay(31 * time.Second)
+	state = policyCommand("network", 2)
+	r.expect(state, 'B')
+	active.nodes.mu.Lock()
+	active.nodes.probeReadyLocked(triggerSchedule)
+	active.nodes.mu.Unlock()
+	state = policyWait()
 	if state.Delays[0] <= 0 || state.Delays[0] >= state.Delays[1] {
 		panic("lowest test failed to reverse the latency order")
 	}
@@ -300,6 +314,65 @@ func testLowest(r policyRun, state status) {
 	requireSwitch(events, switchRecord{from: 1, to: 3, trigger: triggerManual})
 	policyCommand("rollback", -1)
 	requireSwitch(events, switchRecord{from: 3, to: 1, trigger: triggerRollback})
+}
+
+func testRejoin(r policyRun, state status) {
+	r.expect(state, 'B')
+	regionStay(31 * time.Second)
+	r.proxies[0].delay.Store(10)
+	r.proxies[1].delay.Store(200)
+	for reason := 1; reason <= 5; reason++ {
+		next := policyCommand("network", reason)
+		if next.Delays[0] != state.Delays[0] || next.Delays[1] < 150 || next.Delays[2] != state.Delays[2] {
+			panic("healthy exit was not rechecked in isolation")
+		}
+		r.expect(next, 'B')
+	}
+	// A is fastest, but C shares the previous region. A stale success
+	// on B must not be resurrected when the whole access network is down.
+	r.proxies[1].outage(true)
+	r.expect(policyCommand("network", 5), 'C')
+	r.proxies[0].outage(true)
+	r.proxies[2].outage(true)
+	next := policyCommand("network", 3)
+	if next.Active != 2 || next.Selected != -1 || next.Delays[2] >= 0 {
+		panic("access outage lost the last route")
+	}
+	r.proxies[2].outage(false)
+	r.proxies[0].outage(false)
+	active.nodes.mu.Lock()
+	active.nodes.probeReadyLocked(triggerSchedule)
+	active.nodes.mu.Unlock()
+	r.expect(policyWait(), 'C')
+	r.proxies[2].outage(true)
+	r.expect(policyCommand("network", 1), 'A')
+}
+
+func testKeepRecovery(r policyRun, state status) {
+	r.expect(state, 'B')
+	if active.nodes.keep == nil {
+		panic("recovery fixture must exercise Keep Top")
+	}
+	regionStay(31 * time.Second)
+	r.proxies[0].delay.Store(5)
+	r.proxies[1].delay.Store(210)
+	r.expect(policyCommand("network", 2), 'B')
+	r.proxies[1].outage(true)
+	r.expect(policyCommand("network", 5), 'C')
+}
+
+func testLateRejoin(r policyRun, state status) {
+	r.expect(state, 'B')
+	r.proxies[1].outage(true)
+	r.proxies[0].delay.Store(700)
+	r.proxies[2].delay.Store(600)
+	command(`{"op":"network","index":3}`)
+	waitHealth("standby checks", func() bool {
+		s := command(`{"op":"status"}`)
+		return s.Testing && s.Delays[1] == -1 && s.Delays[0] == -2
+	})
+	r.proxies[1].outage(false)
+	r.expect(policyWait(), 'B')
 }
 
 func testFixedFirst(r policyRun, state status) {
@@ -561,6 +634,12 @@ func policyTests() {
 	regionTests(target.URL)
 	healthTests(target.URL, ranked)
 	withPolicy(target.URL, "lowest", "", false, ranked, testLowest)
+	withPolicy(target.URL, "lowest", "", false, ranked, testRejoin,
+		fields{"keepTop": fields{"count": 0, "regions": []string{"DE", "JP", "JP"}}})
+	withPolicy(target.URL, "lowest", "", false, ranked, testLateRejoin)
+	withPolicy(target.URL, "lowest", "", false, []int{145, 35, 245, 175, 190, 160, 215}, testKeepRecovery,
+		fields{"keepTop": fields{"count": 5, "quick": true, "regions": []string{"DE", "JP", "JP", "US", "SG", "FR", "UK"}}})
+	fmt.Fprintln(output, "Current path first: roaming, late rejoin, all down without callback, Keep Top 5 and same-country replacement passed")
 	for _, mode := range []string{"gaming", "streaming"} {
 		withPolicy(target.URL, mode, "", false, ranked, func(r policyRun, state status) { r.expect(state, 'B') })
 	}

@@ -35,14 +35,16 @@ const logLimit = 5000
 const logTrace = 10 * time.Minute
 
 type logSettings struct {
-	Capacity int   `json:"capacity"`
-	Level    int   `json:"level"`
-	Source   int   `json:"source"`
-	Collect  int   `json:"collect"`
-	Until    int64 `json:"until"`
-	Since    int64 `json:"since"`
-	Previous int   `json:"previous"`
-	Notified bool  `json:"notified"`
+	Capacity     int   `json:"capacity"`
+	Level        int   `json:"level"`
+	Source       int   `json:"source"`
+	Collect      int   `json:"collect"`
+	Until        int64 `json:"until"`
+	Since        int64 `json:"since"`
+	Previous     int   `json:"previous"`
+	PreviousAt   int64 `json:"previousAt,omitempty"`
+	PreviousKind int   `json:"previousKind,omitempty"`
+	Notified     bool  `json:"notified"`
 }
 
 type logEntry struct {
@@ -56,6 +58,27 @@ type logPage struct {
 	Rows     []logEntry  `json:"rows,omitempty"`
 	Version  string      `json:"version"`
 	Prompt   bool        `json:"prompt"`
+}
+
+// A stale VPN marker (11) has neither a timestamp nor an OS exit reason.
+// Never carry main-process metadata across to a different incident.
+func (p *logSettings) noteExit(code int, settings string, now time.Time) {
+	var detail logSettings
+	var at int64
+	var kind int
+	if code != 11 && len(settings) <= 128 && json.Unmarshal([]byte(settings), &detail) == nil && detail.Previous == code {
+		if detail.PreviousAt >= 946684800000 && detail.PreviousAt <= now.UnixMilli() {
+			at = detail.PreviousAt
+			if at*1000 <= p.Since || at == p.PreviousAt && code == p.Previous {
+				return
+			}
+		}
+		if (code == 6 || code == 7) && detail.PreviousKind > 0 && detail.PreviousKind <= 8 {
+			kind = detail.PreviousKind
+		}
+	}
+	p.Previous, p.PreviousAt, p.PreviousKind = code, at, kind
+	p.Notified = false
 }
 
 func (p logSettings) valid() bool {
@@ -100,6 +123,7 @@ type logWriter struct {
 	stopCh, done chan struct{}
 	factory      chan boxlog.Factory
 	switches     chan switchRecord
+	paths        chan pathRecord
 	once         sync.Once
 	last         int64
 }
@@ -121,7 +145,7 @@ func startJournal(root string, cfg *option.Options) *logWriter {
 	hcore.HarmonyLogLevel(hcore.LogLevel(level))
 	c, release := hcore.HarmonySubscribeLogs()
 	w := &logWriter{dir: dir, src: c, release: release, stopCh: make(chan struct{}), done: make(chan struct{}),
-		factory: make(chan boxlog.Factory, 1), switches: make(chan switchRecord, 256)}
+		factory: make(chan boxlog.Factory, 1), switches: make(chan switchRecord, 256), paths: make(chan pathRecord, 32)}
 	go w.run()
 	return w
 }
@@ -208,6 +232,11 @@ func (w *logWriter) run() {
 			buf = w.encodeSwitch(buf, change)
 		}
 	}
+	appendPath := func(event pathRecord) {
+		if activeLevel <= 2 {
+			buf = w.encodePath(buf, event)
+		}
+	}
 	tick := time.NewTicker(400 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -218,6 +247,9 @@ func (w *logWriter) run() {
 			for len(w.switches) > 0 {
 				appendSwitch(<-w.switches)
 			}
+			for len(w.paths) > 0 {
+				appendPath(<-w.paths)
+			}
 			buf = w.encode(buf, 2, 0, 2, 22)
 			flush()
 			return
@@ -226,6 +258,9 @@ func (w *logWriter) run() {
 			if change.scope < firstRuleScope || len(buf) >= recordBytes*256 {
 				flush()
 			}
+		case event := <-w.paths:
+			appendPath(event)
+			flush()
 		case factory = <-w.factory:
 			activeLevel = -1
 			update()
@@ -281,6 +316,12 @@ func readSegment(dir string, n int, since int64, limit int) []logEntry {
 		}
 		if b[8] == switchMarker {
 			if message := switchMessage(b); message != "" {
+				rows = append(rows, logEntry{At: t, Level: 2, Source: 0, Message: message})
+			}
+			continue
+		}
+		if b[8] == pathMarker {
+			if message := pathMessage(b); message != "" {
 				rows = append(rows, logEntry{At: t, Level: 2, Source: 0, Message: message})
 			}
 			continue
@@ -440,14 +481,15 @@ func journalCommand(q request) status {
 			}
 		}
 		if abnormal != 0 {
-			prefs.Previous = abnormal
-			prefs.Notified = false
+			prefs.noteExit(abnormal, q.Settings, now)
 		}
 		page.Prompt = prefs.Previous != 0 && !prefs.Notified
 		prefs.Notified = true
-	case "logDismiss":
-		prefs.Previous = 0
-	case "logClear":
+	case "logDismiss", "logClear":
+		prefs.Previous, prefs.PreviousAt, prefs.PreviousKind = 0, 0, 0
+		if q.Op == "logDismiss" {
+			break
+		}
 		prefs.Since = now.UnixMicro()
 		for i := 0; i <= 3; i++ {
 			_ = os.Remove(segment(dir, i))
