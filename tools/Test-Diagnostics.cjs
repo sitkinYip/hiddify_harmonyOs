@@ -36,7 +36,7 @@ function info(index = 1) {
     authorization: sentry, services: [{ id: 'chatgpt', category: 1, status: 1, detail: 'HTTP 200', url: sentry }] } };
 }
 
-function fixture() {
+function fixture(chain = {}) {
   const modules = new Map();
   const timers = new Map();
   const received = [], dispatched = [], requests = [], calls = [], names = [];
@@ -114,12 +114,43 @@ function fixture() {
   const { NodeClient, SessionNodes } = load('./NodeCommands');
   f.client = new NodeClient();
   f.nodes = new SessionNodes({}, {
-    protectedConfig: true, id: sentry, content: sentry, nodes: [sentry, sentry, sentry]
+    protectedConfig: true, id: sentry, content: sentry, nodes: [sentry, sentry, sentry], ...chain
   }, () => assert.fail('failure callback should never run for diagnostics'));
   f.send = req => f.client.request(bundle, session, 'diagnostic', -1, JSON.stringify(req)).then(JSON.parse);
   f.route = request => f.nodes.execute(bundle, session, JSON.stringify(request));
   f.deliver = part => f.client.receive(JSON.stringify(part));
   return f;
+}
+
+async function cardSamples() {
+  const f = fixture({chainCount:2, chainRevision:123});
+  const table = Array(4096).fill(43);
+  f.respond = req => ({code:0, selected:-1, active:2, delay:44, recent:1, distributed:req.op === 'chainCardStatus',
+    delays:table, downloads:table, uploads:table, usage:table, secret:sentry});
+  const roundTrip = async (op, detail = '') => {
+    const response = f.client.request(bundle, session, op, -1, detail);
+    const offset = f.received.length;
+    await f.route(f.dispatched.at(-1));
+    const parts = f.received.slice(offset);
+    if (op !== 'status') {
+      assert.equal(parts.length,1);
+      assert.ok(parts[0].data.length < 192);
+    }
+    for (const part of parts) f.deliver(part);
+    return JSON.parse(await response);
+  };
+  const main = {code:0, selected:-1, active:2, distributed:false, recent:-1, delay:44};
+  assert.deepEqual(await roundTrip('cardStatus'),main);
+  assert.equal((await roundTrip('chainCardStatus','122')).code,26);
+  assert.equal(f.requests.length,1,'stale chain revision reached native code');
+  assert.deepEqual(await roundTrip('chainCardStatus','123'),{...main, active:-1, distributed:true, recent:1});
+  assert.deepEqual(JSON.parse(await f.nodes.local('cardStatus',-1,'')),main);
+  assert.equal(JSON.parse(await f.client.request(bundle,session,'cardStatus',0)).code,20);
+  const page = await roundTrip('status');
+  assert.deepEqual(page.usage,table);
+  assert.deepEqual(page.delays,table);
+  assert.equal(f.timers.size,0);
+  console.log('PASS compact card IPC, chain revision, local proxy and full 4096-member foreground status');
 }
 
 async function addresses() {
@@ -347,6 +378,7 @@ async function fragments() {
 }
 
 (async () => {
+  await cardSamples();
   await addresses();
   await identities();
   await concurrent();

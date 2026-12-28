@@ -132,3 +132,51 @@ assert.equal(stops, 1);
 post('killed', {reason:'CPUHighload',last_exit_detail_info:{process_name}});
 assert.equal(reload.rows.length, 7);
 console.log('PASS VPN system reports: process identity, deferred delivery, deduplication, stop and privacy');
+
+// v0.1.2 stored only two broad buckets. Preserve their severity and meaning.
+memory.set(filename, JSON.stringify([
+  {code:102,at:20,pssKB:'PRIVATE',rssKB:{raw:'PRIVATE'}},
+  {code:103,at:19}, {code:115,at:18}, {code:118,at:17}
+]));
+const upgraded = new incidents.VpnIncidents();
+upgraded.open('/private');
+assert.deepEqual(upgraded.rows.map(r => [r.kind,r.level]), [[102,4],[103,4],[115,3],[118,3]]);
+assert.match(upgraded.rows[0].message, /系统内存压力.*旧记录/);
+assert.match(upgraded.rows[1].message, /内存超限.*旧记录/);
+assert.doesNotMatch(upgraded.rows[0].message, /PSS|RSS/);
+monitor.start(bundle, upgraded);
+const goCode = fs.readFileSync(path.join(__dirname, '../native/go/journal.go'), 'utf8');
+const labels = goCode.match(/var vpnFaultKinds = \[\.\.\.\]string\{([^}]+)\}/)[1].match(/"[^"]+"/g);
+const reasons = [
+  ['LowMemoryKill', /按优先级/], ['SwapFull', /交换空间/], ['OomKiller', /内核.*OOM/],
+  ['ResourceLeak(PSSLeak)', /PSS 超限/], ['ResourceLeak(PSSSoftLeak)', /PSS 超过.*两倍/],
+  ['RssThresholdKiller', /RSS 超限/], ['ResourceLeak(VMALeak)', /VMA/], ['JsHeapSleepCleanKill', /JS 堆超限/]
+];
+for (const [i,[reason,label]] of reasons.entries()) {
+  const data = {process_name,kill_reason:reason,pss:'123456',rss:234567,exit_msg:'PRIVATE'};
+  const details = i % 2 ? JSON.stringify(data) : data;
+  post('killed', {time:time+i, last_exit_detail_info:details});
+  const row = upgraded.rows[0];
+  assert.equal(row.kind, 119+i);
+  assert.equal(row.level, 4);
+  assert.match(row.message, label);
+  assert.match(row.message, /PSS 123456 KB · RSS 234567 KB$/);
+  assert.match(labels[row.kind-100], label, 'exported diagnosis must match the local event');
+}
+const saved = new incidents.VpnIncidents();
+saved.open('/private');
+assert.deepEqual(saved.rows, upgraded.rows);
+assert.deepEqual(Object.keys(JSON.parse(memory.get(filename))[0]).sort(), ['at','code','pssKB','rssKB']);
+assert.doesNotMatch(JSON.stringify([upgraded.rows, messages, ...memory.values()]), /PRIVATE|test\.local/);
+assert.deepEqual(JSON.parse(journal.appReport(upgraded.rows)),
+  upgraded.rows.map(({at,level,kind}) => ({at,level,kind})));
+for (const [i,bad] of [0, -1, 1.5, 2147483648, '123 KB','1e3','-12','private',{},true,null].entries()) {
+  post('killed', {time:time+20+i, reason:'SwapFull', last_exit_detail_info:{process_name,pss:bad,rss:'42'}});
+  assert.doesNotMatch(upgraded.rows[0].message, /PSS/);
+  assert.match(upgraded.rows[0].message, /RSS 42 KB$/);
+}
+post('limit', {time:time+40,pid:222,resource_type:'pss_memory',last_exit_detail_info:{pss:'123456'}});
+assert.equal(upgraded.rows[0].level, 3);
+assert.doesNotMatch(upgraded.rows[0].message, /PSS/);
+monitor.stop();
+console.log('PASS VPN memory reports: legacy codes, OS pressure vs process limits, safe KB fields and ZIP labels');

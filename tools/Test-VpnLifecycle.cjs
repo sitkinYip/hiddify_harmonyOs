@@ -16,11 +16,19 @@ const routeKey = Buffer.alloc(32, 29).toString('base64');
 
 function simulation(options = {}) {
   const lifecycle = new Set();
+  const memory = new Map();
+  let memoryId = 0;
   const app = {
     applicationInfo: { name: 'test.local' }, filesDir: '/private',
     getApplicationContext: () => ({
-      on: (_type, listener) => lifecycle.add(listener),
-      off: (_type, listener) => lifecycle.delete(listener)
+      on: (type, listener) => {
+        if (type !== 'environment') return lifecycle.add(listener);
+        if (options.noMemoryObserver) throw Error('not available');
+        const id = memoryId++;
+        memory.set(id, listener);
+        return id;
+      },
+      off: async (type, listener) => type === 'environment' ? memory.delete(listener) : lifecycle.delete(listener)
     })
   };
   const modules = new Map();
@@ -32,6 +40,9 @@ function simulation(options = {}) {
     starts: [], reloads: [], signals: [], key: routeKey, content: 'PRIVATE_CONTENT',
     selected: options.auto ? -1 : 0, saved: '', commands: [], resultParts: 0, uplink: 11,
     notifying: false, notices: 0, noticeOpens: 0, noticeClosed: 0, duplicateNotices: 0 };
+  api.memory = memory;
+  api.pressure = level => memory.forEach(listener => listener.onMemoryLevel(level));
+  api.evictions = 0;
   const nodeCount = options.count ?? 3;
   const names = Array.from({ length: nodeCount }, (_, index) => 'PRIVATE_NODE' + index);
   const network = {};
@@ -271,6 +282,11 @@ function simulation(options = {}) {
       const { op, index, settings: cfg, speed } = JSON.parse(data);
       if (op === 'speed') api.plan = speed;
       api.commands.push(op);
+      if (op === 'memoryPressure') {
+        assert.ok([1,2].includes(index));
+        if (options.holdTrim) await new Promise(resolve => { api.resumeTrim = resolve; });
+        return JSON.stringify({code: 0, memory: {before: { mapped: 100 }, after: { mapped: 80 }}});
+      }
       if (op.startsWith('chain')) {
         if (op === 'chainSelect') api.hop = index;
         return JSON.stringify({ code:0, selected:api.hop ?? -1, active:api.hop ?? 1, testing:op === 'chainTest',
@@ -344,7 +360,15 @@ function simulation(options = {}) {
       clearVpnLive: (_, session) => { if (api.live === session) api.live = ''; },
       inspectVpn: async (_, session) => api.live === session ? (api.gone ? 2 : 1) : 0
     },
-    '@kit.AbilityKit': { appManager: {
+    '@kit.AbilityKit': {
+      AbilityConstant: { MemoryLevel: { MEMORY_LEVEL_LOW:1, MEMORY_LEVEL_CRITICAL:2,
+        MEMORY_LEVEL_BACKGROUND_LOW:5, MEMORY_LEVEL_BACKGROUND_CRITICAL:6 } },
+      appMemoryOptimizer: { evictFilePages: async files => {
+        assert.deepEqual(files, ['libhdygo.so']);
+        api.evictions++;
+        if (options.noEviction) throw Error('unavailable');
+      } },
+      appManager: {
       getRunningProcessInformation: async () => api.alive ? [{ pid: 123 }] : [{ pid: 456 }]
     } },
     '@kit.ArkTS': { util: { generateRandomUUID: () => crypto.randomUUID() }, process: { pid: 123 } },
@@ -511,6 +535,45 @@ async function check(name, options, test) {
 }
 
 async function main() {
+  await check('memory: ignore visibility, coalesce signals and unhook callback id zero', {}, async app => {
+    app.expect('Connected');
+    assert.equal(app.memory.size, 1);
+    const old = app.memory.get(0);
+    const trims = () => app.commands.filter(op => op === 'memoryPressure').length;
+    for (const level of [0, 3, 4, 7]) app.pressure(level);
+    assert.equal(trims(), 0);
+    app.pressure(1);
+    await app.advance(100);
+    app.pressure(2);
+    app.pressure(5);
+    app.pressure(6);
+    assert.equal(trims(), 1);
+    assert.equal(app.evictions, 1);
+    await app.advance(31000);
+    app.pressure(5);
+    await app.advance(0);
+    assert.equal(trims(), 2);
+    app.expect('Connected');
+    await app.ui.disconnect();
+    await app.advance(0);
+    assert.equal(app.memory.size, 0);
+    old.onMemoryLevel(2);
+    assert.equal(trims(), 2);
+  });
+  await check('memory: pressure during teardown cannot restart VPN', {holdTrim:true,noEviction:true}, async app => {
+    app.pressure(6);
+    app.revoke();
+    await app.advance(0);
+    assert.equal(app.memory.size, 0);
+    app.resumeTrim();
+    await app.advance(0);
+    app.expect('Idle');
+    assert.equal(app.starts.length, 1);
+  });
+  await check('memory: unsupported listener is optional', {noMemoryObserver:true}, async app => {
+    app.expect('Connected');
+    assert.equal(app.memory.size, 0);
+  });
   await check('proxy-only: no VPN, same private selection, live updates, notice, exit', {
     settings: { serviceMode: 'proxy', notify: true, localProxyAuth: true, lanSharingPassword: 'PRIVATE_SECRET' }
   }, async app => {

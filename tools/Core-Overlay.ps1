@@ -73,6 +73,45 @@ foreach ($phase in 'proof','check') {
     [IO.File]::WriteAllText($generated, $code, [Text.UTF8Encoding]::new($false))
     $mapping[$file] = $generated
 }
+# The upstream first-byte deadline keeps the entire connection context
+# reachable for 6s, even on a successful short request. Retire it when
+# observation ends. Read, write and termination may race on separate copies.
+$observer = "$Core\hiddify-sing-box\route\h_dial_observer.go"
+$observerSource = [IO.File]::ReadAllText($observer)
+$startTimer = @'
+if !w.answered.Load() && !w.over.Load() {
+				w.answerTimer.Store(time.AfterFunc(hAnswerWait, w.stillSilent))
+				// The reply or EOF may have won just before Store.
+				if w.answered.Load() || w.over.Load() {
+					w.stopAnswerTimer()
+				}
+			}
+'@
+$stopTimer = @'
+func (w *hAnswerWatch) stopAnswerTimer() {
+	if timer := w.answerTimer.Swap(nil); timer != nil {
+		timer.Stop()
+	}
+}
+
+'@
+$observerHooks = @{
+    'type hAnswerWatch struct {' = "type hAnswerWatch struct {`n`tanswerTimer atomic.Pointer[time.Timer]"
+    'time.AfterFunc(hAnswerWait, w.stillSilent)' = $startTimer
+    'w.m.hObserveDial(w.this, w.metadata, nil)' = "w.stopAnswerTimer()`n`t`tw.m.hObserveDial(w.this, w.metadata, nil)"
+    'func (w *hAnswerWatch) stillSilent() {' = "$stopTimer`nfunc (w *hAnswerWatch) stillSilent() {`n`tw.answerTimer.Store(nil)"
+    'func (w *hAnswerWatch) downloadEnded(err error, appEnded bool) {' =
+        "func (w *hAnswerWatch) downloadEnded(err error, appEnded bool) {`n`tif w != nil {`n`t`tdefer w.stopAnswerTimer()`n`t}"
+}
+foreach ($anchor in $observerHooks.Keys) {
+    if ($observerSource.IndexOf($anchor) -lt 0 -or $observerSource.IndexOf($anchor) -ne $observerSource.LastIndexOf($anchor)) {
+        throw 'Review the pinned first-byte observer before adjusting timer ownership.'
+    }
+    $observerSource = $observerSource.Replace($anchor, $observerHooks[$anchor])
+}
+$generated = Join-Path $OutDir 'hdy-dial-observer.go'
+[IO.File]::WriteAllText($generated, $observerSource, [Text.UTF8Encoding]::new($false))
+$mapping[$observer] = $generated
 # Only the system stack's private TCP forwarders need a route back into
 # the protected process's VPN. The mixed stack shares these two listeners.
 $tun = Join-Path $Core 'hiddify-sing-box\replace\sing-tun'

@@ -11,6 +11,7 @@ import { excludedRoutes } from '../settings/TunnelOptions';
 import { TunnelStats } from './HttpsProbe';
 import { SessionNodes } from './NodeCommands';
 import { NetworkWatch } from './NetworkWatch';
+import { GoMemory, traceMemory, VpnMemory } from './VpnMemory';
 import { ruleApplications, SourceRules } from './SourceRules';
 import { OwnerWatch } from './VpnOwner';
 import { COMMAND, Signal, STATUS, TUN_ADDRESS, TUN_ADDRESS6, VPN_DNS, listen, notify, unlisten, validVpnId,
@@ -35,7 +36,7 @@ interface LoginFailure {
   changed?: boolean;
 }
 
-interface CoreStats extends TunnelStats {
+interface CoreStats extends TunnelStats, GoMemory {
   stopped?: number;
   failures: number;
   lookups: number;
@@ -145,6 +146,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private retryAnyRegion: boolean = false;
   private wakeProvider?: () => void;
   private nodes?: SessionNodes;
+  private memory: VpnMemory = new VpnMemory();
   private network: NetworkWatch = new NetworkWatch((online: boolean) => this.uplink(online));
   private netRevision: number = 0;
   private ipv6: boolean = true;
@@ -213,6 +215,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     if (!this.session || !this.ownerPid) {
       this.challenge = util.generateRandomUUID();
     }
+    this.memory.start(this.context.getApplicationContext());
     this.pending = this.subscribe();
   }
 
@@ -801,6 +804,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       const counters = JSON.parse(data) as CoreStats;
+      traceMemory(counters);
       // Limited to early kernel-stack samples. Never log a tuple, route,
       // node, application name, UID or network identifier.
       if (this.kernelSamples > 0) {
@@ -951,6 +955,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       }
       return;
     }
+    this.memory.stop();
     clearVpnLive(this.context.filesDir, this.session);
     this.network.stop();
     this.phase = Signal.Closing;

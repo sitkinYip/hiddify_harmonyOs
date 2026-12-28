@@ -37,10 +37,11 @@ interface Result {
   active: number;
   distributed?: boolean;
   recent?: number;
-  delays: number[];
-  uploads: number[];
-  downloads: number[];
-  testing: boolean;
+  delay?: number;
+  delays?: number[];
+  uploads?: number[];
+  downloads?: number[];
+  testing?: boolean;
 }
 
 interface Pending {
@@ -60,31 +61,43 @@ function validIndex(index: number): boolean {
 }
 
 function chainCommand(op: string): boolean {
-  return ['chainSelect', 'chainStatus', 'chainTest', 'chainSpeed', 'chainClearSpeed', 'chainCancel', 'chainRollback'].includes(op);
+  return ['chainSelect', 'chainStatus', 'chainCardStatus', 'chainTest', 'chainSpeed', 'chainClearSpeed',
+    'chainCancel', 'chainRollback'].includes(op);
+}
+
+function cardStatus(op: string): boolean {
+  return op === 'cardStatus' || op === 'chainCardStatus';
 }
 
 function allowed(op: string, index: number): boolean {
-  if (op === 'providerSearch') {
+  if (op === 'providerSearch' || cardStatus(op)) {
     return index === -1;
   }
   return (chainCommand(op) || ['test', 'speed', 'clearSpeed', 'cancel', 'status', 'select', 'wake'].includes(op)) &&
     validIndex(index);
 }
 
-function numbers(values: number[]): number[] {
+function numbers(values?: number[]): number[] {
   if (!Array.isArray(values) || values.length > LIMIT || !values.every((n: number) => Number.isFinite(n))) {
     return [];
   }
   return values;
 }
 
-function parseResult(data: string): Result {
+function parseResult(data: string, op: string): Result {
   const raw = JSON.parse(data) as Result;
   if (!Number.isInteger(raw.code) || !validIndex(raw.selected) || !validIndex(raw.active)) {
     return failure(20);
   }
   const distributed = raw.selected === -1 && raw.distributed === true;
   const recent = raw.recent ?? -1;
+  if (cardStatus(op)) {
+    const delay = raw.delay ?? 0;
+    return {
+      code: raw.code, selected: raw.selected, active: distributed ? -1 : raw.active, distributed: distributed,
+      recent: distributed && validIndex(recent) ? recent : -1, delay: Number.isSafeInteger(delay) && delay > 0 ? delay : 0
+    };
+  }
   return {
     code: raw.code, selected: raw.selected, active: distributed ? -1 : raw.active, testing: raw.testing === true,
     distributed: distributed, recent: distributed && validIndex(recent) ? recent : -1,
@@ -150,7 +163,7 @@ export class NodeClient {
           clearTimeout(entry.timer);
           entry.resolve(body);
         } else {
-          this.finish(part.id, parseResult(body));
+          this.finish(part.id, parseResult(body, entry.op));
         }
       }
     } catch {
@@ -186,7 +199,7 @@ async function invoke(op: string, index: number, detail: string = ''): Promise<R
     speed = { direction: parsed.direction, size: parsed.size, mask: parsed.mask, fastest: parsed.fastest };
   }
   const task: Promise<string> = core.command(JSON.stringify({ op: op, index: index, speed: speed }));
-  return parseResult(await task);
+  return parseResult(await task, op);
 }
 
 // Owned by one running extension. Only the store ID and node ordering are

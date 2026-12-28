@@ -25,6 +25,15 @@ const (
 	proxyOnlyFD = -2
 )
 
+// The relay buffer policy is process-global, not safe to toggle mid-copy.
+// Configure it once, before creating either online or offline services.
+func init() {
+	info, _ := os.ReadFile("/proc/meminfo")
+	if ram := physicalRAM(string(info)); ram > 0 {
+		hcore.SetDeviceMemory(ram/4, smallDevice(ram))
+	}
+}
+
 func nodeTag(i int) string { return proxyPrefix + strconv.Itoa(i) }
 
 func validDir(dir string) bool {

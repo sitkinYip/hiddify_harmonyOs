@@ -12,13 +12,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // IP byte counts include headers, delivery attempts and DNS. Only sing-box's
 // first-answer notification is evidence of a TCP answer via the outbound.
 type traffic struct {
-	regionHint func() (uint64, uint64)
-	health     atomic.Pointer[nodeHealth]
+	nextMemorySample atomic.Int64
+	regionHint       func() (uint64, uint64)
+	health           atomic.Pointer[nodeHealth]
 	natCounters
 	totals                       func() (int64, int64)
 	readerStopped                atomic.Bool
@@ -101,6 +103,18 @@ func errorCode(err error, lookup bool) uint64 {
 	return 4
 }
 
+var memoryEpoch = time.Now()
+
+func (t *traffic) sampleMemory(values map[string]uint64, now int64) {
+	next := t.nextMemorySample.Load()
+	if now < next || !t.nextMemorySample.CompareAndSwap(next, now+60) {
+		return
+	}
+	m := memoryCounters()
+	values["live"], values["objects"], values["free"] = m.Live, m.Objects, m.Free
+	values["mapped"], values["gc"], values["routines"] = m.Mapped, m.GC, m.Routines
+}
+
 func snapshot() string {
 	s := currentTraffic.Load()
 	var stopped uint64
@@ -119,7 +133,7 @@ func snapshot() string {
 	if s.regionHint != nil {
 		member, country = s.regionHint()
 	}
-	data, _ := json.Marshal(map[string]uint64{
+	values := map[string]uint64{
 		"autoMember": member, "autoCountry": country,
 		"stopped": stopped,
 		"up":      up, "down": down, "answered": s.answered.Load(),
@@ -129,6 +143,10 @@ func snapshot() string {
 		"natSyn": s.natSyn.Load(), "natWrite": s.natWrite.Load(), "natAck": s.natAck.Load(),
 		"natBack": s.natBack.Load(), "natRst": s.natRst.Load(),
 		"dnsReq": s.dnsReq.Load(), "dnsReply": s.dnsReply.Load(),
-	})
+	}
+	if stopped == 0 {
+		s.sampleMemory(values, int64(time.Since(memoryEpoch)/time.Second))
+	}
+	data, _ := json.Marshal(values)
 	return string(data)
 }

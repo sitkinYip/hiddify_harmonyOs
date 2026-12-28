@@ -301,9 +301,11 @@ var appKinds = []string{"应用事件", "连接正常", "网络变化", "启动�
 // Codes 100+ match VpnFault in VpnIncidents. Only export a known label,
 // never the system event payload (which can include stacks and paths).
 var vpnFaultKinds = [...]string{
-	"终止原因未知", "终止信号", "系统内存不足", "内存超限", "文件描述符超限", "线程超限", "CPU 超限",
+	"终止原因未知", "终止信号", "系统内存不足类（旧记录）", "内存超限（旧记录）", "文件描述符超限", "线程超限", "CPU 超限",
 	"省电清理", "温度过高", "原生崩溃", "脚本异常", "卡死", "生命周期超时", "后台任务管控", "依赖服务退出",
 	"内存告警", "文件描述符告警", "线程数告警", "资源告警",
+	"整机内存不足，按优先级回收", "交换空间接近耗尽", "内核 OOM 终止", "PSS 超限",
+	"PSS 超过后台检测阈值的两倍", "RSS 超限", "虚拟内存区域异常（VMA）", "休眠时 JS 堆超限",
 }
 
 type appLine struct {

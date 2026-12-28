@@ -1,16 +1,18 @@
 # Windows-only data-plane integration test. No physical NIC, Internet or
 # device is required. All host listeners bind temporary loopback ports.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='All')]
 param(
     [string]$GoRoot = "$env:LOCALAPPDATA\HarmonyOS\Hiddify\go",
     [string]$GeoComparisonDirectory = '',
-    [switch]$StacksOnly
+    [Parameter(ParameterSetName='Memory')][switch]$MemoryOnly,
+    [Parameter(ParameterSetName='Stacks')][switch]$StacksOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $core = "$root\upstream\hiddify-core-v6.2.1"
 $dest = "$root\.research\go-agent\loopback"
 if ($StacksOnly) { $dest += '-stacks' }
+if ($MemoryOnly) { $dest += '-memory' }
 $env:GOROOT = $GoRoot
 $env:Path = "$GoRoot\bin;$env:Path"
 $env:GOENV = 'off'
@@ -37,7 +39,7 @@ Copy-Item -LiteralPath "$native\chain_group.go" -Destination $dest -Force
 $files += "$dest\chain_group.go"
 Copy-Item -LiteralPath "$native\journal.go","$native\switch_log.go","$PSScriptRoot\journal_windows.go" -Destination $dest -Force
 $files += "$dest\journal.go", "$dest\switch_log.go", "$dest\journal_windows.go"
-foreach ($name in 'routing','coverage','management','fake_dns','policy','health','regions','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers','owner') {
+foreach ($name in 'routing','coverage','management','fake_dns','policy','health','regions','udp','metadata','connections','routeprobe','keeptop','checks','vpn_peers','owner','memory') {
     Copy-Item -LiteralPath "$PSScriptRoot\${name}_windows.go" -Destination "$dest\${name}_fixture.go" -Force
     $files += "$dest\${name}_fixture.go"
 }
@@ -62,6 +64,8 @@ try {
     if ((git rev-parse HEAD) -ne 'bb574df75ae6f703420e1748657eecc2e9fff9ce') {
         throw 'Expected hiddify-core v6.2.1'
     }
+    go test -mod=readonly -trimpath -buildvcs=false -count=1 -v "$native\budget.go" "$native\budget_test.go"
+    if ($LASTEXITCODE) { throw 'Go runtime memory tests failed.' }
     # Run the pure-Go helpers as a separate test package. Neither the test
     # fixture nor the test runner is linked into the loopback or device binary.
     Copy-Item -LiteralPath "$native\identity.go","$PSScriptRoot\identity_windows_test.go" -Destination $dest -Force
@@ -99,12 +103,22 @@ func retryableListenError(err error) bool { return errors.Is(err, windows.WSAEAD
     $testOverlay = Get-Content -LiteralPath $overlay -Raw | ConvertFrom-Json -AsHashtable
     $testOverlay.Replace[$winPolicy] = $noPolicy
     [IO.File]::WriteAllText($overlay, ($testOverlay | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
-    if (!$StacksOnly) {
+    if (!$StacksOnly -and !$MemoryOnly) {
         # Run the fork's original local failure fixtures with our hooks compiled
         # in, then exercise the Harmony-specific path through the virtual TUN.
         go test -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags `
             -run '^TestH_FailureCheck' -count=1 -timeout=90s github.com/sagernet/sing-box/common/monitoring
         if ($LASTEXITCODE) { throw 'Upstream failure checks failed.' }
+        # Only the route tests need this additional overlay. The fork's
+        # unrelated wake-pace fixture calls Unix Recvfrom(int) on Windows.
+        $route = "$core\hiddify-sing-box\route"
+        $testOverlay.Replace["$route\h_wake_pace_test.go"] = ''
+        $testOverlay.Replace["$route\ohos_observer_test.go"] = "$PSScriptRoot\answerwatch\observer_test.go"
+        $routeOverlay = "$dest\route-test-overlay.json"
+        [IO.File]::WriteAllText($routeOverlay, ($testOverlay | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+        go test -overlay $routeOverlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags `
+            -run '^(TestH_DialObserver|TestHarmonyAnswerWatch)' -count=1 -timeout=60s github.com/sagernet/sing-box/route
+        if ($LASTEXITCODE) { throw 'First-byte observer checks failed.' }
     }
     go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags -o "$dest\loopback.exe" @files
     if ($LASTEXITCODE) { throw 'Host test build failed.' }
@@ -112,7 +126,9 @@ func retryableListenError(err error) bool { return errors.Is(err, windows.WSAEAD
     $env:GODEBUG = 'x509usefallbackroots=1'
     $env:HIDDIFY_TEST_RULES = "$root\entry\src\main\resources\rawfile\hdy-rules"
     $env:HIDDIFY_TEST_COMPARE_RULES = $GeoComparisonDirectory
-    if ($StacksOnly) { & "$dest\loopback.exe" '-stacks' } else { & "$dest\loopback.exe" }
+    if ($MemoryOnly) { & "$dest\loopback.exe" '-memory' }
+    elseif ($StacksOnly) { & "$dest\loopback.exe" '-stacks' }
+    else { & "$dest\loopback.exe" }
     if ($LASTEXITCODE) { throw "Loopback test failed ($LASTEXITCODE)." }
 } finally {
     Pop-Location

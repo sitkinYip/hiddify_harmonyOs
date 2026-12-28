@@ -6,6 +6,12 @@ import (
 )
 
 func TestRuntimeBudget(t *testing.T) {
+	if smallDevice(0) || !smallDevice(2<<30) || smallDevice(2560<<20) || smallDevice(16<<30) {
+		t.Fatal("unexpected relay buffer policy")
+	}
+	if sample := memoryCounters(); sample.Routines == 0 || sample.Mapped == 0 || sample.Objects > sample.Mapped {
+		t.Fatalf("bad Go memory sample: %+v", sample)
+	}
 	if n := runtimeBudget("MemTotal:       8388608 kB\nMemFree: 1234 kB\n"); n != 1536<<20 {
 		t.Fatalf("expected 3/16 of RAM, got %d", n)
 	}

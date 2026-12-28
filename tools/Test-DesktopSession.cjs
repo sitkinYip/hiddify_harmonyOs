@@ -537,7 +537,7 @@ async function traffic() {
   c.onTraffic(10, 20);
   f.now += 2000;
   c.onTraffic(20, 40);
-  assert.deepEqual(f.polls, [['status',-1]]);
+  assert.deepEqual(f.polls, [['cardStatus',-1]]);
   c.emit(VpnState.Connected, 'replacement');
   gate.resolve(JSON.stringify({code:0, active:1}));
   await tick();
@@ -949,15 +949,25 @@ async function exitGroupCard() {
   assert.equal(f.last().node, 'Exit A');
   assert.equal(f.last().ping, '13 ms');
   assert.equal(JSON.stringify(f.last()).includes('Exit B'), false);
-  f.result = JSON.stringify({code:0,active:1,delays:[13,29]});
+  f.result = JSON.stringify({code:0,active:1,delay:29});
   c.onTraffic(1024,1024);
   await tick();
-  assert.deepEqual(f.polls.at(-1),['chainStatus',-1,'123']);
+  assert.deepEqual(f.polls.at(-1),['chainCardStatus',-1,'123']);
   assert.equal(f.last().node,'Exit B');
   assert.equal(f.last().ping,'29 ms');
-  s.setProfile({...f.profiles[0],protectedConfig:true},false,'Hidden');
+  f.now += 4000;
+  f.result = JSON.stringify({code:0,distributed:true,active:-1,recent:0,delay:46});
+  c.onTraffic(2048,4096);
+  await tick();
+  assert.equal(f.last().node,'Exit A');
+  assert.equal(f.last().ping,'46 ms');
+  const calls = f.polls.length;
+  s.setProfile({...f.profiles[0],protectedConfig:true,selected:AUTO_NODE},false,'Hidden');
+  f.now += 4000;
+  c.onTraffic(4096,8192);
   await tick();
   assert.equal(f.last().node,'');
+  assert.equal(f.polls.length,calls, 'a protected group has no public node labels to refresh');
 }
 
 (async () => {

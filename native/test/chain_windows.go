@@ -170,6 +170,7 @@ func checkChainGroup(mode, target string) error {
 		for i := 0; i < 200; i++ {
 			r := command(`{"op":"chainStatus"}`)
 			if !r.Testing {
+				expectCardMember("chainCardStatus", r)
 				return r
 			}
 			time.Sleep(25 * time.Millisecond)

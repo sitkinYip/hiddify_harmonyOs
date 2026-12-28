@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"github.com/v7lthronyx1/filternet/pkg/filternet"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ type request struct {
 }
 
 type status struct {
+	Memory      *trimReport     `json:"memory,omitempty"`
 	Observed    []string        `json:"observed,omitempty"`
 	Report      *reportProgress `json:"report,omitempty"`
 	Share       *shareReply     `json:"share,omitempty"`
@@ -54,6 +56,7 @@ type status struct {
 	Downloads   []int           `json:"downloads"`
 	Uploads     []int           `json:"uploads"`
 	Testing     bool            `json:"testing"`
+	Delay       int             `json:"delay,omitempty"`
 }
 
 func emptyStatus(n int) status {
@@ -70,6 +73,40 @@ func (s status) clone() status {
 }
 func (s status) withCode(code int) status { s.Code = code; return s }
 
+type trimReport struct {
+	Before goMemory `json:"before"`
+	After  goMemory `json:"after"`
+}
+
+// This private command runs on the NAPI worker, never on the ArkTS main
+// thread. Only idle transports may be closed. In particular, the upstream
+// network.ReleaseMemory path resets active connections and the default route.
+func trimForPressure(level int) status {
+	if level != 1 && level != 2 {
+		return status{Code: badRequest}
+	}
+	if !lifecycle.TryLock() {
+		return status{Code: busy}
+	}
+	report := new(trimReport)
+	if !func() bool {
+		defer lifecycle.Unlock()
+		if active == nil || active.running == nil {
+			return false
+		}
+		report.Before = memoryCounters()
+		active.running.Instance().Box().CloseIdleConnections()
+		return true
+	}() {
+		return status{Code: notConnected}
+	}
+	// Never hold the session lock over a collection. The Go runtime is
+	// process-wide, and this portion needs no references to the session.
+	debug.FreeOSMemory()
+	report.After = memoryCounters()
+	return status{Memory: report}
+}
+
 // Set by Build-Core.ps1 only after checking the upstream checkout.
 var coreRevision string
 
@@ -84,6 +121,8 @@ func command(raw string) (response status) {
 		return emptyStatus(0).withCode(badRequest)
 	}
 	switch q.Op {
+	case "memoryPressure":
+		return trimForPressure(q.Index)
 	case "reportStart":
 		if networkReports.start(q.ID, q.Query, q.Dir, filternet.Run) {
 			return status{}
@@ -132,6 +171,9 @@ func command(raw string) (response status) {
 	var live *controller
 	chainOp := false
 	switch q.Op {
+	case "chainCardStatus":
+		chainOp = true
+		q.Op = "cardStatus"
 	case "chainStatus", "chainSelect", "chainTest", "chainSpeed", "chainClearSpeed", "chainCancel", "chainRollback":
 		chainOp = true
 		q.Op = map[string]string{"chainStatus": "status", "chainSelect": "select", "chainTest": "test", "chainSpeed": "speed", "chainClearSpeed": "clearSpeed", "chainCancel": "cancel", "chainRollback": "rollback"}[q.Op]
@@ -153,7 +195,11 @@ func command(raw string) (response status) {
 			live = active.nodes
 		}
 		if live == nil {
-			response = offlineCommand(q)
+			if q.Op == "cardStatus" {
+				response = emptyStatus(0).withCode(notConnected)
+			} else {
+				response = offlineCommand(q)
+			}
 		}
 	}()
 	if live != nil {
@@ -162,9 +208,49 @@ func command(raw string) (response status) {
 	return
 }
 
+// Resolve the same displayed member for the full node page and the launcher.
+// A distributed group has no single active member before traffic is routed.
+func (c *controller) displayMemberLocked(reply *status, delays []int) int {
+	if !reply.Distributed {
+		return reply.Active
+	}
+	reply.Active, reply.Recent = -1, -1
+	if !c.closed && reply.Selected < 0 && c.engine != nil && c.engine.balance != nil {
+		recent := c.engine.balance.recent()
+		if recent >= 0 && recent < len(delays) && delays[recent] != -1 {
+			reply.Recent = recent
+		}
+	}
+	return reply.Recent
+}
+
+// Background card updates must not clone the subscription's measurement
+// tables, copy closed trackers or trigger a pending provider probe.
+func (c *controller) cardStatusLocked(q request) status {
+	if c.closed || c.engine == nil {
+		return emptyStatus(0).withCode(notConnected)
+	}
+	if q.Index != -1 || q.Content != "" {
+		return emptyStatus(0).withCode(badRequest)
+	}
+	reply := status{Code: c.state.Code, Selected: c.state.Selected, Active: c.state.Active,
+		Recent: -1, Distributed: c.state.Distributed}
+	if c.regionBlocked && !c.state.Testing {
+		reply.Code = regionUnavailable
+	}
+	i := c.displayMemberLocked(&reply, c.state.Delays)
+	if i >= 0 && i < len(c.state.Delays) {
+		reply.Delay = max(0, c.state.Delays[i])
+	}
+	return reply
+}
+
 func (c *controller) execute(q request) (reply status) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if q.Op == "cardStatus" {
+		return c.cardStatusLocked(q)
+	}
 	defer func() {
 		if q.Op == "status" && !c.closed && c.engine != nil {
 			if c.regionBlocked && !reply.Testing {
@@ -174,15 +260,7 @@ func (c *controller) execute(q request) (reply status) {
 			reply.Invalid = invalidNodes(c.engine)
 			reply.Upgrades = c.upgrades()
 		}
-		if reply.Distributed {
-			reply.Active = -1
-			if !c.closed && reply.Selected < 0 {
-				recent := c.engine.balance.recent()
-				if recent >= 0 && recent < len(reply.Delays) && reply.Delays[recent] != -1 {
-					reply.Recent = recent
-				}
-			}
-		}
+		c.displayMemberLocked(&reply, reply.Delays)
 	}()
 	if c.closed {
 		return c.state.clone().withCode(notConnected)

@@ -12,7 +12,7 @@ interface LiveSelection {
   active: number;
   distributed?: boolean;
   recent?: number;
-  delays?: number[];
+  delay?: number;
 }
 
 function statusName(state: VpnState): string {
@@ -186,7 +186,7 @@ class DesktopSession {
     this.up = up;
     this.down = down;
     this.render();
-    if (!this.visible && !this.polling && this.selected === AUTO_NODE) {
+    if (!this.visible && !this.polling && this.selected === AUTO_NODE && this.nodes.length > 0) {
       this.refreshNode();
     }
   }
@@ -198,14 +198,14 @@ class DesktopSession {
     const previous = this.node;
     try {
       const hop = this.extras?.exit;
-      const result = JSON.parse(hop ? await this.controller.nodeCommand('chainStatus', -1, String(hop.version)) :
-        await this.controller.nodeCommand('status', -1)) as LiveSelection;
+      const result = JSON.parse(hop ? await this.controller.nodeCommand('chainCardStatus', -1, String(hop.version)) :
+        await this.controller.nodeCommand('cardStatus', -1)) as LiveSelection;
       const index = result.distributed ? result.recent ?? -1 : result.active;
       if (!this.visible && previous === this.node && session &&
         this.controller.connectedSession() === session && nodes === this.nodes &&
         result.code === 0 && this.selected === AUTO_NODE && Number.isInteger(index)) {
         const name = nodes[index] ?? '';
-        const delay = name ? (result.delays?.[index] ?? 0) : 0;
+        const delay = name ? (result.delay ?? 0) : 0;
         const ping = delay > 0 ? Math.round(delay) + ' ms' : '';
         if (this.node !== name || (this.extras && this.extras.ping !== ping)) {
           this.node = name;

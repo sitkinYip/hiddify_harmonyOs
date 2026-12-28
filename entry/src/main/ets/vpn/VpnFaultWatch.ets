@@ -6,6 +6,8 @@ interface ExitInfo {
   process_name?: string;
   kill_reason?: string;
   pid?: string;
+  pss?: string | number;
+  rss?: string | number;
 }
 
 interface FaultParams {
@@ -39,9 +41,14 @@ function classifyExit(reason: string): VpnFault | undefined {
     case 'PermissionUpdate': case 'KillProcess': case 'KillApplication':
     case 'Logout': case 'aaForceStop': case 'signalExit':
       return undefined;
-    case 'LowMemoryKill': case 'SwapFull': case 'OomKiller': return VpnFault.LowMemory;
-    case 'ResourceLeak(PSSLeak)': case 'ResourceLeak(PSSSoftLeak)': case 'ResourceLeak(VMALeak)':
-    case 'RssThresholdKiller': case 'JsHeapSleepCleanKill': return VpnFault.MemoryLimit;
+    case 'LowMemoryKill': return VpnFault.LowMemoryKill;
+    case 'SwapFull': return VpnFault.SwapFull;
+    case 'OomKiller': return VpnFault.OomKiller;
+    case 'ResourceLeak(PSSLeak)': return VpnFault.PssLimit;
+    case 'ResourceLeak(PSSSoftLeak)': return VpnFault.PssSoftLimit;
+    case 'RssThresholdKiller': return VpnFault.RssLimit;
+    case 'ResourceLeak(VMALeak)': return VpnFault.VmaLimit;
+    case 'JsHeapSleepCleanKill': return VpnFault.JsHeapLimit;
     case 'ResourceLeak(FDLeak)': return VpnFault.FdLimit;
     case 'ResourceLeak(ThreadLeak)': case 'ThreadKiller': case 'TooManyReadyThreads': return VpnFault.ThreadLimit;
     case 'CPUHighload': return VpnFault.CpuLimit;
@@ -60,12 +67,11 @@ function classifyExit(reason: string): VpnFault | undefined {
 
 // System events can be delivered after a new connection or at the next launch.
 // They are evidence for the local journal only, never a signal to reconnect.
-function classify(info: hiAppEvent.AppEventInfo, bundle: string): VpnFault | undefined {
+function classify(info: hiAppEvent.AppEventInfo, bundle: string, data?: ExitInfo): VpnFault | undefined {
   const params = info.params as FaultParams;
   if (!params || (params.bundle_name && params.bundle_name !== bundle)) {
     return undefined;
   }
-  const data = info.name === hiAppEvent.event.APP_KILLED ? exitInfo(params.last_exit_detail_info) : undefined;
   // calling_process_name and calling_pid refer to the sender of the signal.
   const name = data?.process_name || params.process_name;
   if (name ? name !== bundle + ':vpn' : !observedVpnFault(Number(data?.pid ?? params.pid), params.time)) {
@@ -108,9 +114,11 @@ export class VpnFaultWatch {
           }
           for (const group of groups) {
             for (const info of group.appEventInfos) {
-              const fault = classify(info, bundle);
+              const params = info.params as FaultParams;
+              const data = info.name === hiAppEvent.event.APP_KILLED ? exitInfo(params?.last_exit_detail_info) : undefined;
+              const fault = classify(info, bundle, data);
               if (fault !== undefined) {
-                history.systemFault(fault, (info.params as FaultParams).time);
+                history.systemFault(fault, params.time, data?.pss, data?.rss);
               }
             }
           }

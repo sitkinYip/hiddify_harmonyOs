@@ -340,6 +340,51 @@ func expectRecent(index int) {
 	if state.Recent != index {
 		panic(fmt.Sprintf("expected recent member %d, got %+v", index, state))
 	}
+	expectCardMember("cardStatus", state)
+}
+
+func expectCardMember(op string, full status) {
+	reply := command(`{"op":"` + op + `","index":-1}`)
+	payload, err := json.Marshal(reply)
+	i := full.Active
+	if full.Distributed {
+		i = full.Recent
+	}
+	delay := 0
+	if i >= 0 {
+		delay = max(0, full.Delays[i])
+	}
+	if err != nil || len(payload) > 192 || reply.Code != full.Code || reply.Active != full.Active ||
+		reply.Selected != full.Selected || reply.Distributed != full.Distributed || reply.Recent != full.Recent ||
+		reply.Delay != delay || len(reply.Usage)+len(reply.Delays)+len(reply.Uploads)+len(reply.Downloads) != 0 {
+		panic(fmt.Sprintf("%s differs from the node page or returned a table, size=%d", op, len(payload)))
+	}
+}
+
+func cardStatusTests() {
+	c := newController(settings{}, 4096)
+	c.engine = &proxySet{balance: &autoOutbound{lastMember: 4096}}
+	c.state.Active, c.state.Delays[4095] = 4095, 84
+	c.state.Observed = []string{"private"}
+	c.state.Usage = make([]int64, 4096)
+	q := request{Op: "cardStatus", Index: -1}
+	read := func() status { return c.execute(q) }
+	if s := read(); s.Code != ok || s.Active != 4095 || s.Delay != 84 || len(s.Delays)+len(s.Usage)+len(s.Observed) > 0 {
+		panic("large profile did not return a scalar card status")
+	}
+	c.state.Distributed = true
+	c.state.Delays[4095] = -1
+	if s := read(); s.Active != -1 || s.Recent != -1 || s.Delay != 0 || c.state.Active != 4095 {
+		panic("card exposed a failed recent member or mutated the controller")
+	}
+	c.regionBlocked = true
+	if read().Code != regionUnavailable {
+		panic("card reported a disallowed region")
+	}
+	c.closed = true
+	if read().Code != notConnected {
+		panic("card reported a closed controller")
+	}
 }
 
 func (r policyRun) rotation() {
@@ -498,6 +543,7 @@ func policyScores() {
 
 func policyTests() {
 	policyScores()
+	cardStatusTests()
 	s, valid := readSettings("{}")
 	c := newController(s, 2)
 	if !valid || s.ToleranceMs != 30 || c.fasterLocked(100, 70) || !c.fasterLocked(100, 69) ||

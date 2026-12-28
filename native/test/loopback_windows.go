@@ -260,6 +260,12 @@ func proxyReply(ln net.Listener, expected netip.Addr, port uint16) error {
 	if _, err = io.ReadFull(c, data[:]); err != nil || string(data[:]) != "ping" {
 		return errors.New("missing TCP payload")
 	}
+	// Exercise the pressure callback between the client's request and our
+	// reply. A forced network reset would lose this already-open stream.
+	report := command(`{"op":"memoryPressure","index":1}`)
+	if report.Code != 0 || report.Memory == nil || report.Memory.After.GC <= report.Memory.Before.GC {
+		return fmt.Errorf("runtime failed to trim: %d", report.Code)
+	}
 	_, err = c.Write([]byte("pong"))
 	return err
 }
@@ -405,6 +411,25 @@ func run(stackName string) error {
 		return fmt.Errorf("start error %d", code)
 	}
 	defer s.close()
+	active = s
+	defer func() { active = nil }()
+	if command(`{"op":"memoryPressure","index":3}`).Code != badRequest {
+		return errors.New("unrecognized memory level accepted")
+	}
+	read := map[string]uint64{}
+	s.stats.sampleMemory(read, 0)
+	if read["mapped"] == 0 || read["routines"] == 0 {
+		return errors.New("missing Go counters")
+	}
+	next := map[string]uint64{}
+	s.stats.sampleMemory(next, 59)
+	if len(next) != 0 {
+		return errors.New("sample rate limit ignored")
+	}
+	s.stats.sampleMemory(next, 60)
+	if next["mapped"] == 0 {
+		return errors.New("sample rate limit did not reset")
+	}
 	client, err := tun.NewGVisorStack(link.client)
 	if err != nil {
 		return err
@@ -415,6 +440,7 @@ func run(stackName string) error {
 			return err
 		}
 		fmt.Fprintln(output, "Virtual TCP through loopback SOCKS5 passed for", pair[1])
+
 	}
 	if err = testDNS(ln, client, s.stats); err != nil {
 		return err
@@ -452,6 +478,13 @@ func main() {
 	// Fail the build if the Windows test-only overlay is missing.
 	if !tun.LoopbackWithoutFirewall {
 		panic("missing loopback firewall stub")
+	}
+	if len(os.Args) == 2 && os.Args[1] == "-memory" {
+		if err := memoryRun(); err != nil {
+			fmt.Fprintln(output, err)
+			os.Exit(1)
+		}
+		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "-stacks" {
 		checkStacks()
