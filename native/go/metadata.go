@@ -528,7 +528,12 @@ func metadataCommand(q request) status {
 	state.entries[index] = job
 	ctx, cancel := context.WithTimeout(s.running.Instance().Context(), 75*time.Second)
 	state.cancel = cancel
-	go state.run(ctx, state.generation, q.Op, q.Sites, target, job)
+	go func(gen uint64) {
+		state.run(ctx, gen, q.Op, q.Sites, target, job)
+		if checksExit(q.Op, q.Sites) {
+			c.refreshInspectedRegion()
+		}
+	}(state.generation)
 	return response
 }
 

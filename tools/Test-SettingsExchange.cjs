@@ -55,6 +55,24 @@ assert.equal(JSON.stringify(custom), snapshot);
 assert.doesNotMatch(exportPreferences({ ...custom, dns: 'https://private.example/abc',
   directDns: 'udp://192.0.2.2' }, true), /private|192\.0\.2/);
 console.log('PASS anonymous and full settings, no profile references or grants, custom DNS redaction');
+const limited = {...defaultSettings(), autoRegions:['JP','HK'], preferSameRegion:true,
+  observedExit:'private-exit', flags:[{index:0,server:'private-server',exit:'private-exit'}]};
+for (const anonymous of [false,true]) {
+  const text = exportPreferences(limited, anonymous);
+  assert.doesNotMatch(text, /private-exit|private-server/);
+  const restored = read(text).value;
+  assert.deepEqual(restored.autoRegions, ['JP','HK']);
+  assert.equal(restored.preferSameRegion, true);
+}
+assert.deepEqual(read('{"mtu":1350}', limited).value.autoRegions, ['JP','HK']);
+assert.deepEqual(read('{"harmony":{"auto-regions":[" Jp ","hk","JP"]}}').value.autoRegions, ['JP','HK']);
+assert.match(read('{"harmony.auto-regions":[]}', limited).warning, /不再限制地区/);
+for (const invalid of ['JP', null, ['DE','XX'], [''], [false], ['ß']]) {
+  assert.throws(() => read(JSON.stringify({'harmony.auto-regions':invalid}), limited));
+}
+assert.throws(() => read('{"harmony":{"prefer-same-region":"false"}}', limited));
+assert.deepEqual(limited.autoRegions, ['JP','HK']);
+console.log('PASS region policy migration, normalization and invalid region rejection');
 const sourceRule = {id:'rule1',enabled:true,name:'example',outbound:'block',network:'all',
   domains:[],domainSuffixes:[],domainKeywords:[],ipCidrs:[],ports:[],packageNames:['org.example.local']};
 for (const anonymous of [true,false]) {

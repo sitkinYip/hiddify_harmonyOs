@@ -130,7 +130,8 @@ type autoOutbound struct {
 	outbound.Adapter
 	connection adapter.ConnectionManager
 	options    option.BalancerOutboundOptions
-	choice     atomic.Value // balancer.Strategy, published once, safe to update concurrently
+	choice     atomic.Value // one concrete strategy type for the lifetime of this group
+	regionTags []string     // updated only while the controller mutex is held
 	recentMu   sync.Mutex   // order concurrent TUN assignments and resets, never held across a dial
 	lastMember int          // original node index + 1, zero until a flow is assigned
 	assigned   sync.Map     // live traffic manager UUID -> selected member tag
@@ -165,15 +166,15 @@ func (a *autoOutbound) distributed() bool {
 
 // Construct only after the first scan: Lazy.Network reports TCP+UDP for
 // every protocol until the first dial. Only complete chains appear in out.
-func (a *autoOutbound) strategy(out []adapter.Outbound, history map[string]*adapter.URLTestHistory) (balancer.Strategy, error) {
+func (a *autoOutbound) strategy(out []adapter.Outbound, history map[string]*adapter.URLTestHistory, tags []string) (balancer.Strategy, error) {
 	members := make(map[string]adapter.Outbound, len(out))
 	for _, member := range out {
 		if member != nil {
 			members[member.Tag()] = member
 		}
 	}
-	ordered := make([]adapter.Outbound, 0, len(a.options.Outbounds))
-	for _, tag := range a.options.Outbounds {
+	ordered := make([]adapter.Outbound, 0, len(tags))
+	for _, tag := range tags {
 		member := members[tag]
 		if member == nil {
 			return nil, errors.New("incomplete automatic group")
@@ -201,12 +202,37 @@ func (a *autoOutbound) strategy(out []adapter.Outbound, history map[string]*adap
 }
 
 func (a *autoOutbound) update(out []adapter.Outbound, history map[string]*adapter.URLTestHistory) (int, error) {
+	return a.updateRegional(out, history, false)
+}
+
+func (a *autoOutbound) updateRegional(out []adapter.Outbound, history map[string]*adapter.URLTestHistory, regional bool) (int, error) {
 	strategy, _ := a.choice.Load().(balancer.Strategy)
+	tags := a.options.Outbounds
+	if regional {
+		// A strategy may fall back to an untested member when no healthy
+		// member supports UDP. Keep excluded transports out of its ring.
+		tags = make([]string, 0, len(a.options.Outbounds))
+		for _, tag := range a.options.Outbounds {
+			if h := history[tag]; h != nil && h.Delay > 0 && h.Delay < monitoring.TimeoutDelay {
+				tags = append(tags, tag)
+			}
+		}
+		if len(tags) == 0 {
+			return -1, nil
+		}
+		if !slices.Equal(tags, a.regionTags) {
+			strategy = nil
+		}
+	}
 	if strategy == nil {
 		var err error
-		strategy, err = a.strategy(out, history)
+		strategy, err = a.strategy(out, history, tags)
 		if err != nil {
 			return -1, err
+		}
+		if regional {
+			a.regionTags = tags
+			a.forgetRecent(-1)
 		}
 	}
 	strategy.UpdateOutboundsInfo(history)

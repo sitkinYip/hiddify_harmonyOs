@@ -512,6 +512,7 @@ func policyTests() {
 	target := httptest.NewTLSServer(http.HandlerFunc(testHTTP))
 	defer target.Close()
 	ranked := []int{145, 35, 245}
+	regionTests(target.URL)
 	healthTests(target.URL, ranked)
 	withPolicy(target.URL, "lowest", "", false, ranked, testLowest)
 	for _, mode := range []string{"gaming", "streaming"} {

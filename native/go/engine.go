@@ -61,6 +61,7 @@ const (
 	chainLoop         = 27
 	consentRequired   = 28
 	unsupportedMode   = 29
+	regionUnavailable = 31
 )
 
 type session struct {

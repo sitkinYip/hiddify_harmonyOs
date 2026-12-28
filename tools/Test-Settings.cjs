@@ -15,6 +15,21 @@ const body = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
 }).outputText;
 const load = new Function('exports', 'require', body);
+function loadRegionModule(file, dependencies = {}) {
+  const text = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', file + '.ets'), 'utf8');
+  const js = ts.transpileModule(text, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText;
+  const result = {};
+  new Function('exports', 'require', js)(result, id => dependencies[id]);
+  return result;
+}
+const nodeRegion = loadRegionModule('components/NodeRegion');
+const regions = loadRegionModule('settings/AutoRegions', {
+  '../components/NodeRegion': nodeRegion,
+  '@kit.LocalizationKit': { i18n: { System: { getDisplayCountry: (code, locale) =>
+    new Intl.DisplayNames([locale], {type:'region'}).of(code) } } }
+});
 const provider = {};
 const providerSource = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/settings/ProviderOptions.ets'), 'utf8');
 new Function('exports', 'require', ts.transpileModule(providerSource, {
@@ -62,6 +77,7 @@ function fixture() {
   };
   const kits = {
     './ProviderOptions': provider,
+    '../components/NodeRegion': nodeRegion,
     '@kit.CoreFileKit': {fileIo: {access: async name => state.files.has(name)}},
     '@kit.AbilityKit': {},
     '@kit.ArkTS': {
@@ -198,6 +214,7 @@ const addedFields = {
   killSwitchHold: true, killSwitchInQuickSettings: false,
   fakeDns: false, dnsStrategy: 'auto', directDnsStrategy: 'auto', ruleUpdateHours: 120,
   autoMode: 'lowest', balancerStrategy: '', intervalCustom: false,
+  autoRegions: [], preferSameRegion: false,
   transferCheck: false, uploadBytes: 0, downloadBytes: 0,
   chainStatus: 'off', chainMode: 'profile', chainConsent: '', psiphonRegion: '',
   chainProfileId: '', chainNode: '',
@@ -437,6 +454,55 @@ function testDnsEditor(store) {
   console.log('PASS independent DNS strategy pairs, Fake DNS, IPv6 and split preference retention, rule intervals');
 }
 
+function testRegionPicker() {
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/settings/AutoRegionPicker.ets'), 'utf8');
+  const logic = source.slice(0, source.indexOf('  @Builder'))
+    .replace('@Component', '').replace('export struct', 'export class').replace(/@(State|Prop) /g, '') + '\n}';
+  const js = ts.transpileModule(logic, {
+    compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
+  }).outputText;
+  const mod = {};
+  class Scroller { scrollToIndex(index) { assert.equal(index, 0); } }
+  new Function('exports', 'require', 'Scroller', js)(mod, id => id === './AutoRegions' ? regions : {}, Scroller);
+  const initial = ['HK'];
+  const open = () => {
+    const form = Object.assign(new mod.HdyAutoRegionPicker(), {
+      english:true, initial, nodes:['🇯🇵 Tokyo','DE Berlin'], flags:[], excluded:[1]
+    });
+    form.aboutToAppear();
+    return form;
+  };
+  const form = open();
+  assert.equal(form.rows.getData(0).code, 'JP');
+  form.search('Berlin');
+  assert.equal(form.rows.totalCount(), 1);
+  assert.equal(form.rows.getData(0).count, 0, 'a filtered region can still be preselected');
+  form.toggle('DE');
+  form.search('nothing matches this');
+  assert.equal(form.empty, true);
+  form.search('日本');
+  assert.equal(form.empty, false);
+  form.toggle('JP');
+  form.toggle('HK');
+  assert.deepEqual(form.selected, ['DE','JP']);
+  assert.deepEqual(initial, ['HK']);
+  assert.deepEqual(open().selected, initial, 'closing the sheet without Done leaves the draft unchanged');
+  // Exercise the same handlers used by the two header buttons.
+  const actions = [...source.matchAll(/\.onClick\(\(\): void => (.*)\)$/gm)].map(match => match[1]);
+  const clear = actions.find(action => action.includes('this.selected = []'));
+  const done = actions.find(action => action.includes('this.onDone('));
+  assert.ok(clear && done);
+  form.onDone = value => { form.saved = value; };
+  new Function(done).call(form);
+  assert.deepEqual(form.saved, ['DE','JP']);
+  assert.notEqual(form.saved, form.selected);
+  new Function(clear).call(form);
+  assert.deepEqual(form.selected, []);
+  assert.deepEqual(initial, ['HK']);
+  assert.deepEqual(form.saved, ['DE','JP']);
+  console.log('PASS region picker search, preselection, draft isolation, clear and Done');
+}
+
 function testAutoEditor(store) {
   const { AUTO_MODES, BALANCER_STRATEGIES, defaultSettings, validateSettings,
     autoModeLabel, transferBudget, copySettings, needsTransferConsent } = store;
@@ -450,6 +516,39 @@ function testAutoEditor(store) {
   assert.deepEqual(BALANCER_STRATEGIES, ['', 'pool', 'round-robin', 'consistent-hashing',
     'sticky-sessions', 'lowest-delay']);
   assert.equal(valid({ autoMode: 'balance' }), '');
+  assert.equal(valid({autoRegions: ['JP', 'HK'], preferSameRegion: true}), '');
+  for (const autoRegions of [null, true, 'JP', ['jp'], ['JP', 'JP'], ['JP', 'XX'], [''], [1], ['🇯🇵']]) {
+    assert.match(valid({ autoRegions }), /地区/);
+  }
+  for (const preferSameRegion of [null, 'false', 0]) {
+    assert.match(valid({preferSameRegion}), /地区/);
+  }
+  const limited = {...plain, autoRegions:['JP','DE'], preferSameRegion:true};
+  const runtime = store.effectiveSettings(limited);
+  assert.deepEqual(runtime.autoRegions, limited.autoRegions);
+  assert.equal(runtime.preferSameRegion, true);
+  runtime.autoRegions.pop();
+  assert.deepEqual(limited.autoRegions, ['JP','DE']);
+  const names = ['🇯🇵 Tokyo', '香港 → 日本', '德国', 'Unknown'];
+  const flags = [{index: 0, server: 'GB', exit: 'de'}, {index: 3, server:'US', exit:''}];
+  const choices = regions.regionChoices(names, flags, ['GB'], false);
+  assert.equal(choices.length, 249);
+  assert.deepEqual(choices.slice(0, 3).map(row => [row.code, row.count]), [['DE', 2], ['JP', 1], ['GB', 0]]);
+  for (const term of ['日本', ' jp ', 'Tokyo', '🇯🇵', 'Japan']) {
+    assert.deepEqual(regions.searchRegions(choices, term).map(row => row.code), ['JP']);
+  }
+  assert.equal(regions.matchesAutoRegions(names.slice(0,1), flags, ['JP']), false);
+  assert.equal(regions.matchesAutoRegions(names, flags, ['GB','US']), false);
+  assert.equal(regions.matchesAutoRegions(names, flags, ['SG','DE']), true);
+  assert.equal(regions.matchesAutoRegions(names, flags, ['DE'], [0,2]), false);
+  const filtered = regions.regionChoices(names, flags, [], true, [0,2]);
+  assert.equal(filtered[0].code, 'JP');
+  assert.equal(filtered[1].count, 0);
+  assert.deepEqual(regions.searchRegions(choices, 'us').map(row => row.code), ['US']);
+  assert.equal(regions.matchesAutoRegions([], [], []), true);
+  assert.equal(regions.regionSummary(['JP'], true), 'Japan');
+  assert.equal(regions.regionSummary(['JP','DE','FR'], false), '日本、德国等 3 个地区');
+  assert.equal(regions.regionSummary([], false), '不限地区');
   assert.equal(copySettings({ ...plain, autoMode: 'balance' }).autoMode, 'spread');
   assert.equal(autoModeLabel({ ...plain, autoMode: 'balance' }), autoModeLabel({ ...plain, autoMode: 'spread' }));
   assert.equal(new Set(AUTO_MODES.map(autoMode => autoModeLabel({ ...plain, autoMode }))).size, AUTO_MODES.length);
@@ -469,7 +568,8 @@ function testAutoEditor(store) {
     compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS }
   }).outputText;
   const mod = {};
-  new Function('exports', 'require', js)(mod, name => name === './SettingsStore' ? store : {});
+  new Function('exports', 'require', js)(mod, name => name === './SettingsStore' ? store :
+    name === './AutoRegions' ? regions : {});
   const open = (config = plain, connected = true) => {
     const form = new mod.HdyAutoEditor();
     Object.assign(form, { config, connected, hasProfile: true, selfBundle: self,
@@ -479,6 +579,27 @@ function testAutoEditor(store) {
     form.aboutToAppear();
     return form;
   };
+  const constrained = open(limited);
+  constrained.nodes = ['🇩🇪 Berlin'];
+  constrained.regions = ['JP'];
+  constrained.commit();
+  assert.match(constrained.errorText, /没有符合地区限制/);
+  assert.equal(constrained.saved, undefined);
+  constrained.manual = true;
+  constrained.commit();
+  assert.equal(constrained.changingMode(), false);
+  assert.deepEqual(constrained.saved.autoRegions, ['JP']);
+  assert.match(constrained.saveHint(), /手选/);
+  constrained.saved = undefined;
+  constrained.chooseMode('first');
+  constrained.commit();
+  assert.equal(constrained.saved, undefined, 'changing mode returns to automatic selection, recheck regions');
+  constrained.hasProfile = false;
+  constrained.commit();
+  assert.deepEqual(constrained.saved.autoRegions, ['JP']);
+  assert.equal(constrained.saved.preferSameRegion, true);
+  assert.deepEqual(limited.autoRegions, ['JP','DE']);
+  console.log('PASS automatic region names, search, measured exits, constraints and manual selection');
   for (const key of AUTO_MODES) {
     const form = open();
     form.chooseMode(key);
@@ -577,7 +698,7 @@ function testAutoEditor(store) {
 function testNetworkOptions(store) {
   const { defaultSettings, validateSettings, validateChainSelection, transferBudget, needsTransferConsent } = store;
   const plain = defaultSettings();
-  for (const [field, expected] of Object.entries(addedFields)) assert.equal(plain[field], expected, field);
+  for (const [field, expected] of Object.entries(addedFields)) assert.deepEqual(plain[field], expected, field);
   const validate = patch => validateSettings({ ...plain, ...patch }, self);
   for (const patch of [
     { autoMode: 'fast' }, { uploadBytes: -1 }, { downloadBytes: 1536 }, { uploadBytes: 262144 },
@@ -870,7 +991,8 @@ async function testStorage(state) {
   Object.assign(first, {
     killSwitch: true, killSwitchAllowLan: false, killSwitchCustomRouting: true,
     killSwitchHold: false, killSwitchInQuickSettings: true,
-    autoMode: 'speed', transferCheck: true, uploadBytes: 8192, downloadBytes: 4096,
+    autoMode: 'speed', autoRegions: ['DE','JP'], preferSameRegion: true,
+    transferCheck: true, uploadBytes: 8192, downloadBytes: 4096,
     chainStatus: 'unblocker', chainProfileId: 'one', chainNode: 'b', tlsFragment: true,
     tlsFragmentPackets: '1-3', tlsFragmentSize: '3-12', tlsFragmentSleep: '0',
     tlsMixedSniCase: true, tlsPadding: true, tlsPaddingSize: '128'
@@ -1039,6 +1161,7 @@ async function main() {
     testValidation(state.process());
     testKillSwitch(state.process());
     testDnsEditor(state.process());
+    testRegionPicker();
     testAutoEditor(state.process());
     testNetworkOptions(state.process());
     testProviders(state.process());

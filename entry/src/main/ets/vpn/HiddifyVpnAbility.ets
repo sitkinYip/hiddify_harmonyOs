@@ -108,6 +108,8 @@ function coreFailure(result: number): string {
       return '请在链式代理设置中确认服务商授权';
     case 29:
       return '服务商暂不支持当前操作';
+    case 31:
+      return '没有符合地区限制的节点，请调整自动选择地区或手选节点';
     case 13:
       return '配置中没有可用的代理节点';
     case 14:
@@ -175,6 +177,11 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private totalDown: number = 0;
   private created: boolean = false;
   private coreInvoked: boolean = false;
+  private loadedProfile: string = '';
+  private profileRevision: number = 0;
+  private recoveryMember: number = 0;
+  private recoveryRegion: string = '';
+  private recoveryRevision: number = 0;
   private deadline: number = -1;
   private pending: Promise<void> = Promise.resolve();
 
@@ -192,6 +199,17 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
     this.session = typeof id === 'string' ? id : '';
     this.ownerPid = typeof pid === 'number' ? pid : 0;
+    const member = want.parameters?.['autoMember'];
+    const revision = want.parameters?.['profileRevision'];
+    if (this.session && this.ownerPid && typeof member === 'number' && Number.isInteger(member) &&
+      typeof revision === 'number' && Number.isSafeInteger(revision)) {
+      this.recoveryMember = member;
+      this.recoveryRevision = revision;
+      const cc = want.parameters?.['autoCountry'];
+      if (typeof cc === 'number' && Number.isInteger(cc) && cc > 0 && cc <= 0xffff) {
+        this.recoveryRegion = String.fromCharCode(cc >> 8, cc & 255);
+      }
+    }
     if (!this.session || !this.ownerPid) {
       this.challenge = util.generateRandomUUID();
     }
@@ -600,7 +618,11 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       this.ipv6 = settings.ipv6;
       this.systemDns = settings.dns === 'local';
       step = '读取链式代理';
-      const options = await store.nativeSettings(profile, settings);
+      const resume = this.autoStart && (settings.preferSameRegion || settings.autoRegions?.length) && this.recoveryRevision > 0 &&
+        profile.updatedAt === this.recoveryRevision ? this.recoveryMember - 1 : -1;
+      this.recoveryRevision = 0;
+      const options = await store.nativeSettings(profile, settings, this.coreInvoked ? this.loadedProfile : '', resume,
+        this.recoveryRegion);
       this.routeKey = await store.measurementKey(settings);
       const provider = (settings.chainStatus === 'off' && !!profile.hints?.enabled.includes('chain')) ||
         (!!settings.chainStatus && settings.chainStatus !== 'off' && !!settings.chainMode && settings.chainMode !== 'profile');
@@ -686,6 +708,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         }
         return;
       }
+      this.loadedProfile = profile.id + '/' + profile.updatedAt;
+      this.profileRevision = profile.updatedAt ?? 0;
       this.nodes = new SessionNodes(store, profile, () => this.close('节点切换未能保存，请重新连接'));
       this.lastLogin = '';
       this.checkLogin = !!profile.hasVpnLogin;
@@ -794,6 +818,11 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       // Whitelist counters before crossing the process boundary.
       const stats: TunnelStats = { up: this.baseUp + counters.up, down: this.baseDown + counters.down,
         answered: counters.answered };
+      if (counters.autoMember && this.profileRevision > 0) {
+        stats.autoMember = counters.autoMember;
+        stats.autoCountry = counters.autoCountry;
+        stats.profileRevision = this.profileRevision;
+      }
       if (!Number.isFinite(stats.up) || !Number.isFinite(stats.down) || !Number.isFinite(stats.answered)) {
         return;
       }

@@ -46,7 +46,7 @@ const PROBE_FIELDS: string[] = [
   'certificateStore', 'tunImplementation', 'strictRoute', 'tunExcludeRanges',
   'tlsFragment', 'tlsFragmentPackets', 'tlsFragmentSize', 'tlsFragmentSleep', 'tlsMixedSniCase',
   'tlsPadding', 'tlsPaddingSize', 'testUrl', 'timeoutMs', 'intervalSec', 'toleranceMs', 'concurrency',
-  'autoMode', 'balancerStrategy', 'transferCheck', 'uploadBytes', 'downloadBytes', 'blockQuic'
+  'autoMode', 'balancerStrategy', 'autoRegions', 'preferSameRegion', 'transferCheck', 'uploadBytes', 'downloadBytes', 'blockQuic'
 ];
 
 export function bestNode(delays: number[]): number {
@@ -274,7 +274,14 @@ interface ParsedNodes extends KeepKinds {
   omissions?: NodeOmissions;
 }
 
+interface RegionSnapshot {
+  code: number;
+  active: number;
+  observed?: string[];
+}
+
 interface RuntimeOptions extends AppSettings {
+  resumeRegion?: boolean;
   serverless?: boolean;
   provider?: ProviderRuntime;
   chainKeepTop?: KeepRuntime;
@@ -567,7 +574,8 @@ export class ProfileStore {
 
   // Resolve the additional hop only in the process starting a core. The
   // serialized value must never enter a Want, log, or the settings database.
-  async nativeSettings(profile: SessionProfile, settings: AppSettings): Promise<string> {
+  async nativeSettings(profile: SessionProfile, settings: AppSettings, resumeProfile: string = '',
+    resumeIndex: number = -1, resumeRegion: string = ''): Promise<string> {
     const config = effectiveSettings(settings);
     if (profile.hints) {
       // A subscription can never claim credentials saved for a manually
@@ -585,7 +593,7 @@ export class ProfileStore {
     }
     options.serverless = profile.serverless === true ? true : undefined;
     const keep: KeepRuntime = keepSettings(profile.keepTop, profile.keepTop?.count);
-    if (keep.countries.length) {
+    if (keep.countries.length || options.autoRegions?.length || options.preferSameRegion) {
       keep.regions = profile.nodes.map((name: string): string => nodeRegion(name).toUpperCase());
     }
     if ((options.bestIndex ?? -1) >= 0 || profile.keepTop?.delays) {
@@ -593,6 +601,33 @@ export class ProfileStore {
         options.bestIndex = -1;
       } else {
         keep.delays = profile.keepTop?.delays;
+      }
+    }
+    if (Number.isInteger(resumeIndex) && resumeIndex >= 0 && resumeIndex < profile.nodes.length) {
+      if (options.preferSameRegion) {
+        options.bestIndex = resumeIndex;
+        options.resumeRegion = true;
+      }
+      if (options.chainStatus === 'off' && /^[A-Z]{2}$/.test(resumeRegion)) {
+        keep.observed = profile.nodes.map((_name: string, i: number): string => i === resumeIndex ? resumeRegion : '');
+      }
+    }
+    if ((options.preferSameRegion || options.autoRegions?.length) && profile.updatedAt !== undefined &&
+      resumeProfile === profile.id + '/' + profile.updatedAt) {
+      // A settings-only rebuild reuses this VPN. Carry the current exit
+      // across that rebuild without a lookup, persistent state or IPC.
+      const snapshot: Promise<string> = core.command('{"op":"regionSnapshot"}');
+      const live = JSON.parse(await snapshot) as RegionSnapshot;
+      if (live.code === 0 && live.observed?.length === profile.nodes.length) {
+        // In a chain the observed exit can belong to the other provider.
+        // Its address is not a stable attribute of the main subscription.
+        if (options.chainStatus === 'off') {
+          keep.observed = live.observed;
+        }
+        if (options.preferSameRegion && live.active >= 0 && live.active < profile.nodes.length) {
+          options.bestIndex = live.active;
+          options.resumeRegion = true;
+        }
       }
     }
     options.keepTop = keep;

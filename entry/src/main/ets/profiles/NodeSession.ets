@@ -66,6 +66,7 @@ function failure(code: number, op: string = ''): string {
     case 27: return '两跳不能使用同一节点，请更换主节点';
     case 28: return '请在链式代理设置中确认服务商授权';
     case 29: return '当前链路不支持此操作';
+    case 31: return '没有符合地区限制的节点，请调整自动选择地区或手选节点';
     default: return '节点操作失败，请重试';
   }
 }
@@ -91,6 +92,7 @@ export class NodeSession {
   private revision: number = 0;
   private loading: boolean = false;
   private busy: boolean = false;
+  private regionBlocked: boolean = false;
   private last: string = '';
   private excluded: number[] = [];
 
@@ -173,6 +175,7 @@ export class NodeSession {
     clearTimeout(this.timer);
     this.epoch++;
     this.busy = false;
+    this.regionBlocked = false;
     this.last = '';
     this.view = idleView(this.stable);
     this.view.excluded = this.excluded;
@@ -219,7 +222,7 @@ export class NodeSession {
       if (generation === this.epoch && !this.online) {
         this.invalidate();
         const message = (reason as Error).message;
-        const known = [14, 20, 26, 27, 28, 29].some((code: number) => failure(code) === message);
+        const known = [14, 20, 26, 27, 28, 29, 31].some((code: number) => failure(code) === message);
         this.onError(known ? message : '测速失败，请检查配置后重试');
       }
     }
@@ -266,11 +269,14 @@ export class NodeSession {
   }
 
   private receive(raw: string, profile: VpnProfile, op: string = 'status'): void {
-    if (raw === this.last) {
+    if (op === 'status' && raw === this.last) {
       return;
     }
     const result = JSON.parse(raw) as Reply;
-    if (result.code !== 0) {
+    // A region block is a completed scan with measurements. An explicit
+    // selection returning the same code still failed and must reject.
+    const blocked = this.online && op === 'status' && result.code === 31;
+    if (result.code !== 0 && !blocked) {
       throw new Error(failure(result.code, op));
     }
     const count = profile.nodes.length;
@@ -285,15 +291,22 @@ export class NodeSession {
     if (result.delays?.length !== count || result.downloads?.length !== count || result.uploads?.length !== count) {
       throw new Error(failure(14));
     }
+    const reportBlock = blocked && !this.regionBlocked;
+    // While retesting, the core retains its previous member for ranking.
+    // Wait for a successful selection or a settled status before showing it.
+    if (blocked || op === 'select' || (op === 'status' && (!result.testing || result.selected >= 0))) {
+      this.regionBlocked = blocked;
+    }
     this.last = raw;
     const data: Measurements = {
       delays: mergeValues(result.delays, this.stable.delays),
       uploads: mergeValues(result.uploads, this.stable.uploads),
       downloads: mergeValues(result.downloads, this.stable.downloads)
     };
-    const distributed = this.online && result.selected === -1 && result.distributed === true;
+    const serving = this.online && !this.regionBlocked;
+    const distributed = serving && result.selected === -1 && result.distributed === true;
     const recent = result.recent ?? -1;
-    this.view = { values: data, active: this.online && !distributed ? result.active : -1,
+    this.view = { values: data, active: serving && !distributed ? result.active : -1,
       usage: result.usage ?? this.view.usage, invalid: result.invalid ?? this.view.invalid,
       upgrades: result.upgrades ?? this.view.upgrades,
       freshDownloads: result.downloads, freshUploads: result.uploads,
@@ -302,6 +315,9 @@ export class NodeSession {
       recent: distributed && Number.isInteger(recent) && recent >= 0 && recent < count ? recent : -1 };
     const selected = result.selected === -1 ? AUTO_NODE : profile.nodes[result.selected];
     this.update(this.view, this.online ? selected : '');
+    if (reportBlock) {
+      this.onError(failure(31));
+    }
     if (!result.testing && (result.delays.some((v: number): boolean => v !== 0) ||
       result.downloads.some((v: number): boolean => v !== 0) || result.uploads.some((v: number): boolean => v !== 0)) &&
       JSON.stringify(this.stable) !== JSON.stringify(data)) {

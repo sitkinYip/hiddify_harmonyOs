@@ -28,6 +28,9 @@ function moduleUnderTest(name, dependencies = {}) {
 const report = moduleUnderTest('ProfileReport');
 const management = moduleUnderTest('ProfileManagement', { './ProfileReport': report });
 const schedule = moduleUnderTest('ProfileSchedule');
+const {matchesAutoRegions} = moduleUnderTest('../settings/AutoRegions', {
+  '../components/NodeRegion': moduleUnderTest('../components/NodeRegion')
+});
 const { normalizeProfileLink, wrappedSubscription } = moduleUnderTest('ProfileInputs', { './ProfileFiles': moduleUnderTest('ProfileFiles') });
 const { subscriptionOrigin } = moduleUnderTest('ProfileOverrides', {
   '@kit.ArkTS': {url: {URL: {parseURL: input => new URL(input)}}}
@@ -45,12 +48,14 @@ const actions = [
   'editProfile', 'detailProfile', 'saveDetail', 'removeProfile', 'batchUpdate', 'failedProfiles',
   'staleProfiles', 'clearStale', 'scheduleUpdates', 'panelHeight', 'saveAutoMode', 'persistSettings',
   'rulesUpdated', 'networkOptions', 'confirmRebuild', 'failedLogin', 'loginIfNeeded', 'submitLogin', 'cancelLogin',
+  'matchesRegions', 'forgetExits', 'exitScope', 'eventMessage',
   'activeLabel', 'activeMode', 'activeName', 'activeDescription', 'hopProfile', 'loadHopCatalog', 'text', 'isHopExit', 'homeMember', 'displayHop', 'hopName', 'member', 'inspect', 'secondaryView'
 ].map(name => {
   const match = index.match(new RegExp('^  private (?:async )?' + name + '\\([\\s\\S]*?^  }', 'm'));
   assert.ok(match, name);
   return match[0];
 });
+actions.push(index.match(/^  private connectionChanged = [\s\S]*?^  };/m)[0]);
 
 function fixture() {
   // Never bind a real timer, device service or network API.
@@ -59,8 +64,9 @@ function fixture() {
   let serial = 0;
   let incoming = [];
   const imports = [], requests = [], events = [], toasts = [], restarts = [], rebuilds = [], reloads = [], stops = [];
+  const replacements = [];
   const fake = {
-    ...moduleUnderTest('NodeDiagnostics'),
+    ...moduleUnderTest('NodeDiagnostics'), matchesAutoRegions,
     localizedMode: (label,language) => language === 'en' && label === '轮询' ? 'Round robin' : label,
     useEnglish: choice => choice === 'en',
     emptyHop: () => ({code:0, selected:-1, active:-1, testing:false, delays:[]}),
@@ -113,10 +119,12 @@ function fixture() {
     syncDesktop() {}, loadCatalog() {},
     active: true, visible: true, storesReady: true, sheetVisible: true, panel: HdyPanel.Add, pasteTicket: 0, pasting: false,
     store, files: [], importRows: [], authRow: '', retryFiles: new Map(), pendingInputs: [], inputName: '', inputText: '', inputOrigin: '', username: '', password: '',
-    coreStatus: HdyCoreState.Ready, profiles: items.map(p => ({ ...p })), nodeView: { testing: false },
+    coreStatus: HdyCoreState.Ready, profiles: items.map(p => ({ ...p })), nodeView: { testing: false }, flags: [],
     config: { userAgent: 'test', chainStatus: 'off' }, saving: false, refreshingId: '', switching: -2,
     vpnStatus: VpnState.Idle, sessionId: 'session-1', batchRows: [], batchRunning: false,
+    flagScope:'', flagEpoch:0, revision:0, hopRequest:0,
     controller: {
+      networkRevision() { return page.revision; },
       connectedSession() {
         return [VpnState.Connected, VpnState.Blocked].includes(page.vpnStatus) ? page.sessionId : '';
       },
@@ -128,7 +136,7 @@ function fixture() {
         restarts.push(id);
         if (replaceTunnel) rebuilds.push(id);
       },
-      reload() { reloads.push(page.sessionId); },
+      reload(replace = false) { reloads.push(page.sessionId); replacements.push(replace); },
       async disconnect() { stops.push(page.sessionId); }
     },
     record(text, warning = false) { events.push([text, warning]); },
@@ -147,7 +155,7 @@ function fixture() {
     return result;
   };
   return {
-    page, items, store, toasts, events, requests, restarts, rebuilds, reloads, stops, imports, timers, fake,
+    page, items, store, toasts, events, requests, restarts, rebuilds, reloads, replacements, stops, imports, timers, fake,
     enqueue: inputs => { incoming = inputs; page.incomingSerial = 1; }
   };
 }
@@ -413,7 +421,7 @@ async function run() {
     console.log('PASS home flag source, title and accessible name follow the selected or latest assigned member');
   }
   {
-    const {page, store, items, restarts, reloads, fake} = fixture();
+    const {page, store, items, restarts, reloads, replacements, fake} = fixture();
     const calls = [];
     page.session = {
       async cancelOffline() { calls.push('cancel'); },
@@ -427,25 +435,131 @@ async function run() {
     assert.equal(page.profiles[0].selected, '#hdy-auto#');
     assert.equal(items[1].selected, '3');
     assert.equal(fake.nextSettings, next);
-    assert.deepEqual(restarts, ['session-1']);
-    assert.deepEqual(reloads, []);
+    assert.deepEqual(restarts, []);
+    assert.deepEqual(reloads, ['session-1']);
     assert.deepEqual(calls, ['cancel','change','resume']);
     await store.select('a', '2');
     page.profiles = await store.list();
     assert.equal(await page.persistSettings({...next,intervalSec:60}), true);
     assert.equal(items[0].selected, '2');
-    assert.deepEqual(restarts, ['session-1']);
-    assert.deepEqual(reloads, ['session-1']);
+    assert.deepEqual(restarts, []);
+    assert.deepEqual(reloads, ['session-1','session-1']);
     page.sessionId = 'session-2';
     assert.equal(await page.persistSettings({...next,balancerStrategy:'round-robin'}), true);
     assert.equal(items[0].selected, '#hdy-auto#');
-    assert.deepEqual(restarts, ['session-1','session-2']);
-    assert.deepEqual(reloads, ['session-1']);
+    assert.deepEqual(restarts, []);
+    assert.deepEqual(reloads, ['session-1','session-1','session-2']);
     fake.interrupt = () => { page.sessionId = 'session-3'; };
     assert.equal(await page.persistSettings({...next,autoMode:'first-alive'}), true);
-    assert.deepEqual(restarts, ['session-1','session-2']);
+    assert.deepEqual(restarts, []);
+    assert.deepEqual(replacements, [true,false,true]);
     assert.equal(page.saving, false);
     console.log('PASS strategy and algorithm changes switch to auto once, preserving later sessions and manual picks');
+  }
+  {
+    const {page, items, fake, restarts, reloads} = fixture();
+    page.vpnStatus = VpnState.Connected;
+    const limited = {...page.config, autoRegions:['JP'], preferSameRegion:true};
+    assert.ok(await page.persistSettings(limited));
+    assert.equal(items[0].selected, '1');
+    assert.deepEqual(restarts, []);
+    const auto = {...limited, autoMode:'stable'};
+    assert.equal(await page.persistSettings(auto), false);
+    assert.equal(fake.nextSettings, limited);
+    assert.equal(items[0].selected, '1');
+    assert.deepEqual(restarts, []);
+    page.flags = [{index:0,server:'DE',exit:'JP'}];
+    page.nodeView.excluded = [0];
+    assert.equal(await page.persistSettings(auto), false);
+    assert.equal(fake.nextSettings, limited);
+    page.nodeView.excluded = [];
+    assert.ok(await page.persistSettings(auto));
+    assert.equal(items[0].selected, '#hdy-auto#');
+    const priorReloads = reloads.length;
+    assert.equal(await page.persistSettings({...auto,autoRegions:['DE']}), false);
+    assert.equal(fake.nextSettings, auto);
+    assert.equal(page.config, auto);
+    assert.deepEqual(restarts, []);
+    assert.equal(reloads.length, priorReloads);
+    console.log('PASS region changes retain manual selection and reject empty Auto without saving or reconnecting');
+  }
+  {
+    const {page, fake, replacements} = fixture();
+    const profile = page.profiles[0];
+    profile.selected = '#hdy-auto#';
+    profile.nodes = ['🇩🇪 Berlin'];
+    const jp = {...page.config, autoRegions:['JP']};
+    page.vpnStatus = VpnState.Connected;
+    page.controller.diagnostics = async () => JSON.stringify({
+      code:0, meta:{index:0,server:{country:'DE'},exit:{country:'JP',ip:'192.0.2.1'}}
+    });
+    const measure = async () => {
+      assert.equal((await page.inspect('locate',0)).code, 0);
+      assert.equal(page.flags[0].exit, 'JP');
+    };
+    await measure();
+    assert.ok(await page.persistSettings(jp));
+    page.connectionChanged(VpnState.Reloading,'');
+    assert.equal(page.observedExit, '', 'do not reuse a raw exit address after a reload');
+    page.connectionChanged(VpnState.Connected,'');
+    assert.equal(page.flags[0].exit, 'JP');
+    assert.ok(await page.persistSettings({...jp, autoMode:'stable'}));
+    assert.deepEqual(replacements,[false,true]);
+    page.connectionChanged(VpnState.Reloading,'');
+    page.revision++;
+    page.connectionChanged(VpnState.Connected,'');
+    assert.deepEqual(page.flags, [], 'a network change during a reload invalidates the snapshot');
+    await measure();
+    page.connectionChanged(VpnState.Connected,'网络已断开，等待恢复');
+    assert.deepEqual(page.flags, []);
+    await measure();
+    page.connectionChanged(VpnState.Stopping,'');
+    assert.deepEqual(page.flags, []);
+    page.connectionChanged(VpnState.Connected,'');
+    await measure();
+    profile.updatedAt++;
+    page.connectionChanged(VpnState.Reloading,'');
+    assert.deepEqual(page.flags, []);
+    page.connectionChanged(VpnState.Connected,'');
+    await measure();
+    page.sessionId = 'new-session';
+    page.connectionChanged(VpnState.Connected,'');
+    assert.deepEqual(page.flags, []);
+    await measure();
+    const chain = {...page.config, chainStatus:'unblocker', chainProfileId:'b', chainNode:'3'};
+    assert.equal(await page.persistSettings(chain), false, 'a new chain must not depend on old observations');
+    assert.equal(fake.nextSettings.chainStatus, 'off');
+    assert.ok(await page.persistSettings({...chain,autoRegions:['DE']}));
+    assert.deepEqual(page.flags, []);
+    await measure();
+    page.profiles[1].updatedAt++;
+    page.connectionChanged(VpnState.Reloading,'');
+    assert.deepEqual(page.flags, []);
+    page.connectionChanged(VpnState.Connected,'');
+    const pending = page.inspect('locate',0);
+    page.connectionChanged(VpnState.Connected,'正在验证网络连接');
+    assert.equal((await pending).code,14);
+    assert.deepEqual(page.flags, [], 'late results cannot restore invalid observations');
+    console.log('PASS measured exit survives same-path reload, not network, chain, revision, stop or session changes');
+  }
+  {
+    const {page, fake, reloads} = fixture();
+    const profile = page.profiles[0];
+    profile.selected = '#hdy-auto#';
+    profile.nodes = ['🇯🇵 Tokyo','🇩🇪 Berlin'];
+    profile.keepTop = {countries:['DE'],tags:[]};
+    const jp = {...page.config, autoRegions:['JP']};
+    page.vpnStatus = VpnState.Connected;
+    assert.equal(await page.persistSettings(jp), false);
+    profile.keepTop.tags = ['removed-node'];
+    assert.equal(await page.persistSettings(jp), false);
+    assert.equal(fake.nextSettings, undefined);
+    assert.deepEqual(reloads, []);
+    assert.ok(await page.persistSettings({...jp, autoRegions:['JP','DE']}));
+    profile.keepTop.tags = [profile.nodes[0]];
+    assert.ok(await page.persistSettings(jp));
+    assert.equal(fake.nextSettings, jp);
+    console.log('PASS region restrictions intersect active Keep Top countries unless explicit tags still match');
   }
   {
     const {page, fake, restarts, reloads} = fixture();

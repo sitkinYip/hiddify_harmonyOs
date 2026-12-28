@@ -25,7 +25,9 @@ import { HdyChainQuick } from './ChainQuick';
 import { HdySettingsTransfer } from './SettingsTransfer';
 import { HdyLanSharing, HdyServiceMode, HdyProxyEditor, HdyProxyDetails } from './ProxyEditor';
 import { HdyAutoEditor, HdyTlsEditor } from './NetworkEditors';
-import { VpnProfile } from '../profiles/ProfileStore';
+import { AUTO_NODE, VpnProfile } from '../profiles/ProfileStore';
+import { FlagInfo } from '../profiles/NodeDiagnostics';
+import { regionSummary } from './AutoRegions';
 import { BUILTIN_FILES, regionLabel, ROUTE_NAMES, ROUTE_REGIONS, setRegionalDns } from './SettingsStore';
 import { uiMaterial } from '@kit.ArkUI';
 import { nodeMaterial } from '../components/Material';
@@ -46,6 +48,8 @@ export struct SettingsPage {
   @StorageLink('hdyLanguage') private language: string = 'system';
   @Prop config: AppSettings;
   @Prop profiles: VpnProfile[] = [];
+  @Prop flags: FlagInfo[] = [];
+  @Prop excluded: number[] = [];
   @Prop quick: boolean = false;
   @Prop routeLink: string = '';
   @Prop connected: boolean = false;
@@ -458,7 +462,8 @@ export struct SettingsPage {
       onOpen: (): void => this.navigate('kill') })
       .id('hdy-setting-kill')
     HdySetting({ label: this.text('自动选择', 'Auto selection'), icon: $r('sys.symbol.wand_and_stars'),
-      summary: localizedMode(autoModeLabel(this.config), this.language),
+      summary: localizedMode(autoModeLabel(this.config), this.language) + (this.config.autoRegions?.length ?
+        ' · ' + regionSummary(this.config.autoRegions, useEnglish(this.language)) : ''),
       onOpen: (): void => this.navigate('auto') })
       .id('hdy-setting-auto')
     HdySetting({ label: this.text('路由', 'Routing'), icon: $r('sys.symbol.network_acceleration'),
@@ -1167,7 +1172,9 @@ export struct SettingsPage {
         this.routingRows()
       } else if (page === 'auto') {
         HdyAutoEditor({ config: this.config, selfBundle: this.selfBundle, connected: this.connected,
-          hasProfile: this.profiles.length > 0,
+          hasProfile: this.profiles.length > 0, manual: !!this.profiles[0] && this.profiles[0].selected !== AUTO_NODE,
+          nodes: this.profiles[0]?.nodes ?? [], flags: this.flags, english: useEnglish(this.language),
+          excluded: this.excluded, serverless: this.profiles[0]?.serverless ?? false,
           onNodes: this.onNodes, onCommit: (next: AppSettings): void => this.publish(next, true) })
           .layoutWeight(1)
       } else if (page === 'chainProfile' || page === 'chainNode') {

@@ -17,7 +17,8 @@ import (
 // IP byte counts include headers, delivery attempts and DNS. Only sing-box's
 // first-answer notification is evidence of a TCP answer via the outbound.
 type traffic struct {
-	health atomic.Pointer[nodeHealth]
+	regionHint func() (uint64, uint64)
+	health     atomic.Pointer[nodeHealth]
 	natCounters
 	totals                       func() (int64, int64)
 	readerStopped                atomic.Bool
@@ -114,7 +115,12 @@ func snapshot() string {
 		sent, received := s.totals()
 		up, down = uint64(max(0, sent)), uint64(max(0, received))
 	}
+	var member, country uint64
+	if s.regionHint != nil {
+		member, country = s.regionHint()
+	}
 	data, _ := json.Marshal(map[string]uint64{
+		"autoMember": member, "autoCountry": country,
 		"stopped": stopped,
 		"up":      up, "down": down, "answered": s.answered.Load(),
 		"failures": s.failures.Load(), "lookups": s.lookups.Load(), "lastError": s.lastError.Load(),

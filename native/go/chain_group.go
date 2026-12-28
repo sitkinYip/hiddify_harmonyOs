@@ -151,10 +151,11 @@ func (p *chainPlan) planGroup(s settings, main, source []option.Outbound, select
 		s.KeepTop.plan(main, p.blocked)
 	}
 	first := -1
+	regions := s.regionChoice(len(main))
 	// Prefer nodes that do not restrict the second selector. With two copies
 	// of the same subscription, keep one entry and all distinct exits.
 	for i, n := range main {
-		if p.blocked[i] || selected >= 0 && i != selected {
+		if p.blocked[i] || selected >= 0 && i != selected || selected < 0 && !regions.admits(i) {
 			continue
 		}
 		addresses := hopAddresses(n)
@@ -170,6 +171,9 @@ func (p *chainPlan) planGroup(s settings, main, source []option.Outbound, select
 		}
 	}
 	if first < 0 {
+		if selected < 0 && len(s.AutoRegions) > 0 {
+			return regionUnavailable
+		}
 		return chainLoop
 	}
 	occupied := hopSet{}

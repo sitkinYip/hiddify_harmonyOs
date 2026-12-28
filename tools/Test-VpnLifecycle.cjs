@@ -385,7 +385,8 @@ function simulation(options = {}) {
     } },
     '../profiles/ProfileStore': { AUTO_NODE: '#hdy-auto#', CHAIN_ERRORS: ['请在链式代理设置中确认服务商授权'], ProfileStore: class {
       async measurementKey() { return api.key; }
-      async nativeSettings(profile, config) {
+      async nativeSettings(profile, config, liveProfile, resume) {
+        api.resumeIndex = resume;
         if (options.setupError) throw Error(options.setupError);
         if (options.hop) {
           profile.chainCount = 6;
@@ -396,7 +397,7 @@ function simulation(options = {}) {
       async active() {
         if (options.missing) throw Error('PRIVATE_ERROR');
         return { id: 'PRIVATE_PROFILE', content: api.content, selected: api.saved || (options.auto ? '#hdy-auto#' : names[0]),
-          nodes: names, hasVpnLogin: !!options.vpn, bestIndex: 1 };
+          nodes: names, hasVpnLogin: !!options.vpn, bestIndex: 1, updatedAt: api.revision ?? options.profileRevision };
       }
       async select(id, name) {
         assert.equal(id, 'PRIVATE_PROFILE');
@@ -1824,6 +1825,21 @@ async function guardTests() {
         assert.equal(app.states.filter(s => s === 'Starting').length, 1);
         if (action === 'guard') app.expect('Unconfirmed');
         if (action === 'disconnect') app.expect('Idle');
+      });
+  }
+  for (const stale of [false, true]) {
+    await check('recover automatic member only for same revision, stale=' + stale,
+      {auto:true, profileRevision:1200, stats:{autoMember:2,autoCountry:0x4a50},settings:{preferSameRegion:true}}, async app => {
+        await app.advance(2100);
+        app.revision = stale ? 1201 : 1200;
+        app.killExtension();
+        app.lostPeer();
+        await app.advance(8500);
+        app.expect('Connected');
+        assert.equal(app.requested.autoMember,2);
+        assert.equal(app.requested.autoCountry,0x4a50);
+        assert.equal(app.requested.profileRevision,1200);
+        assert.equal(app.resumeIndex,stale ? -1 : 1);
       });
   }
   for (const card of [false, true]) {

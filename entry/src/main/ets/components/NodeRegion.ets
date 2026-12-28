@@ -10,6 +10,7 @@ const flags = new Set<string>((
   'th tj tk tl tm tn to tr tt tv tw tz ua ug um us uy uz va vc ve vg vi vn vu wf ws ye yt za zm ' +
   'zw'
 ).split(' '));
+export const NODE_REGIONS: string[] = Array.from(flags).map((code: string): string => code.toUpperCase());
 
 // Regional indicator symbols are surrogate pairs in UTF-16. Keep the regex
 // compatible with ArkTS runtimes without relying on Unicode property escapes.

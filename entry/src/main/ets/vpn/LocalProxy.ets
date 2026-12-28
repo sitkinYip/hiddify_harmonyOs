@@ -54,6 +54,7 @@ export class LocalProxy {
     this.notice.style = value;
   }
   private nodes?: SessionNodes;
+  private loadedProfile: string = '';
   private closed: boolean = false;
   private invoked: boolean = false;
   private epoch: number = 0;
@@ -214,7 +215,7 @@ export class LocalProxy {
       const store = new ProfileStore(this.context);
       const profile = await store.active();
       settings.bestIndex = profile.bestIndex ?? -1;
-      const options = await store.nativeSettings(profile, settings);
+      const options = await store.nativeSettings(profile, settings, this.invoked ? this.loadedProfile : '');
       const route = await store.measurementKey(settings);
       const provider = (settings.chainStatus === 'off' && !!profile.hints?.enabled.includes('chain')) ||
         (!!settings.chainStatus && settings.chainStatus !== 'off' && !!settings.chainMode && settings.chainMode !== 'profile');
@@ -246,7 +247,9 @@ export class LocalProxy {
         return '';
       }
       if (result !== 0) {
-        if (result === 5 || result === 6) {
+        if (result === 31) {
+          issue = '没有符合地区限制的节点，请调整自动选择地区或手选节点';
+        } else if (result === 5 || result === 6) {
           issue = '本地代理启动失败，请检查端口是否被占用';
         }
         throw new Error(issue);
@@ -259,6 +262,7 @@ export class LocalProxy {
         throw new Error(issue);
       }
       if (!this.closed) {
+        this.loadedProfile = profile.id + '/' + profile.updatedAt;
         this.nodes = new SessionNodes(store, profile, (): void => this.onFailure('节点切换未能保存，请重新连接'));
         this.lastLogin = '';
         if (this.notifyEnabled !== settings.notify) {

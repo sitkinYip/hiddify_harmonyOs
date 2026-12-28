@@ -59,6 +59,9 @@ type settings struct {
 	BestIndex                              int
 	KeepTop                                *keepTopOptions
 	AutoMode, BalancerStrategy             string
+	AutoRegions                            []string
+	PreferSameRegion                       bool
+	ResumeRegion                           bool
 	preferred                              string // private, parsed from §default§ before stripping the display label
 	TransferCheck                          bool
 	UploadBytes, DownloadBytes             int
@@ -110,7 +113,7 @@ func readSettings(raw string) (settings, bool) {
 	if raw != "" && (len(raw) > 20<<20 || json.Unmarshal([]byte(raw), &s) != nil) {
 		return settings{}, false
 	}
-	if !s.validListeners() || !s.normalizeAuto() || !s.KeepTop.valid() {
+	if !s.validListeners() || !s.normalizeAuto() || !s.KeepTop.valid() || !s.validRegions() {
 		return settings{}, false
 	}
 	switch s.CertificateStore {

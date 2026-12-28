@@ -2,6 +2,10 @@ import { AppSettings, AUTO_MODES, BALANCER_LABELS, BALANCER_STRATEGIES, copySett
   defaultCheckInterval, hasCustomInterval, MODE_LABELS, needsTransferConsent, normalizeAutoMode,
   testVolume, TLS_PACKETS, TRANSFER_SIZES, transferBudget, validateSettings } from './SettingsStore';
 import { HdyField, HdySetting } from './SettingsWidgets';
+import { FlagInfo } from '../profiles/NodeDiagnostics';
+import { matchesAutoRegions, regionSummary } from './AutoRegions';
+import { HdyAutoRegionPicker } from './AutoRegionPicker';
+import { localizedMode } from './Experience';
 
 const SIZES: string[] = TRANSFER_SIZES.map((size: number): string =>
   size === 0 ? '无' : (size / 1024).toString() + ' KiB');
@@ -69,6 +73,26 @@ const STRATEGY_DETAILS: Record<string, string> = {
   'lowest-delay': '新连接优先使用延迟最低的可用节点。'
 };
 
+const MODE_DETAILS_EN: Record<string, string> = {
+  'lowest': 'Switch when the latency improvement exceeds the tolerance',
+  'stable': 'Stay on a low-latency node until it fails',
+  'spread': 'Distribute new connections according to the selected strategy',
+  'first-alive': 'Try the preferred node first, then the others in order',
+  'gaming': 'Minimize jitter. Checks run every minute by default',
+  'streaming': 'Switch when the combined latency and jitter score improves by 30%',
+  'speed': 'Compare download speeds using 512 KiB per node',
+  'first': 'Use the preferred or first node without automatic failover'
+};
+
+const STRATEGY_DETAILS_EN: Record<string, string> = {
+  '': 'Use up to 3 nodes. Significantly faster nodes can replace existing ones.',
+  'pool': 'Use the first 3 available nodes and replace only those that fail.',
+  'round-robin': 'Rotate through available nodes for new connections.',
+  'consistent-hashing': 'Use the destination address to keep a site on the same exit when possible.',
+  'sticky-sessions': 'Keep the same exit for each session when possible.',
+  'lowest-delay': 'Prefer the lowest latency for new connections.'
+};
+
 function goalIcon(key: string): Resource {
   switch (key) {
     case 'stable': return $r('sys.symbol.lock_shield');
@@ -88,10 +112,19 @@ export struct HdyAutoEditor {
   @Prop selfBundle: string;
   @Prop connected: boolean = false;
   @Prop hasProfile: boolean = false;
+  @Prop manual: boolean = false;
+  @Prop english: boolean = false;
+  @Prop nodes: string[] = [];
+  @Prop flags: FlagInfo[] = [];
+  @Prop excluded: number[] = [];
+  @Prop serverless: boolean = false;
   onNodes?: () => void;
   onCommit: (data: AppSettings) => void = (_data: AppSettings): void => {};
   @State private mode: string = 'lowest';
   @State private strategy: string = '';
+  @State private regions: string[] = [];
+  @State private preferSame: boolean = false;
+  @State private picking: boolean = false;
   @State private transfer: boolean = false;
   @State private upload: number = 0;
   @State private download: number = 0;
@@ -103,6 +136,8 @@ export struct HdyAutoEditor {
   aboutToAppear(): void {
     this.mode = normalizeAutoMode(this.config.autoMode);
     this.strategy = this.config.balancerStrategy ?? '';
+    this.regions = this.config.autoRegions?.slice() ?? [];
+    this.preferSame = this.config.preferSameRegion ?? false;
     this.transfer = this.config.transferCheck ?? false;
     this.upload = this.config.uploadBytes ?? 0;
     this.download = this.config.downloadBytes ?? 0;
@@ -143,7 +178,16 @@ export struct HdyAutoEditor {
 
   private saveHint(): string {
     if (this.changingMode()) {
+      if (this.english) {
+        return this.connected ? 'Saving switches to Auto and reconnects.' : 'Saving switches to Auto.';
+      }
       return this.connected ? '保存后切回自动选择并重新连接。' : '保存后切回自动选择。';
+    }
+    if (this.manual) {
+      return this.english ? 'Your manual selection will stay in use.' : '保存后仍使用手选节点。';
+    }
+    if (this.english) {
+      return this.connected ? 'Saving applies changes to the current connection.' : '';
     }
     return this.connected ? '保存后应用到当前连接。' : '';
   }
@@ -152,6 +196,8 @@ export struct HdyAutoEditor {
     const next = copySettings(this.config);
     next.autoMode = this.mode;
     next.balancerStrategy = this.selectedStrategy();
+    next.autoRegions = this.regions.slice();
+    next.preferSameRegion = this.preferSame;
     if (this.mode === 'first') {
       if (!next.intervalCustom) {
         next.intervalSec = defaultCheckInterval(this.mode);
@@ -172,10 +218,14 @@ export struct HdyAutoEditor {
   private budgetText(): string {
     const bytes = testVolume(this.mode, this.transfer, this.upload, this.download);
     if (bytes === 0) {
-      return '上传和下载均为“无”，不会进行传输测试。';
+      return this.english ? 'Both sizes are zero. No transfer test will run.' : '上传和下载均为“无”，不会进行传输测试。';
     }
     const size = bytes < 1024 * 1024 || bytes % (128 * 1024) !== 0 ? (bytes / 1024).toString() + ' KiB' :
       (bytes / (1024 * 1024)).toString() + ' MiB';
+    if (this.english) {
+      return (this.mode === 'speed' ? 'Up to 7 nodes, 512 KiB per download. ' : 'Up to 5 nodes. ') +
+        'Each round uses up to ' + size + ' plus protocol overhead. ';
+    }
     return (this.mode === 'speed' ? '最多 7 个节点，每个下载 512 KiB。' : '最多 5 个节点。') +
       '每轮最多传输 ' + size + '，另有协议开销。';
   }
@@ -184,20 +234,76 @@ export struct HdyAutoEditor {
     const next = this.draft();
     this.errorText = validateSettings(next, this.selfBundle);
     if (this.errorText) {
+      if (this.english) {
+        this.errorText = 'Check the interval, tolerance and selected options.';
+      }
+      return;
+    }
+    if (this.hasProfile && !this.serverless && (!this.manual || this.changingMode()) &&
+      !matchesAutoRegions(this.nodes, this.flags, this.regions, this.excluded)) {
+      this.errorText = this.english ? 'No matching nodes. Change the regions or select a node manually.' :
+        '没有符合地区限制的节点，请调整自动选择地区或手选节点';
       return;
     }
     if (!needsTransferConsent(this.config, next)) {
       this.onCommit(next);
       return;
     }
-    const timing = transferBudget(next) > 0 ?
-      '启动时及之后每 ' + next.intervalSec + ' 秒测速，可能消耗移动数据。' : '';
+    const timing = transferBudget(next) > 0 ? (this.english ?
+      'Tests run on startup and every ' + next.intervalSec + ' seconds. Mobile data may be used. ' :
+      '启动时及之后每 ' + next.intervalSec + ' 秒测速，可能消耗移动数据。') : '';
     this.getUIContext().showAlertDialog({
-      title: '确认传输测速？',
+      title: this.english ? 'Enable transfer tests?' : '确认传输测速？',
       message: this.budgetText() + timing + (this.changingMode() ? this.saveHint() : ''),
-      primaryButton: { value: '取消', action: (): void => {} },
-      secondaryButton: { value: '确认', action: (): void => this.onCommit(next) }
+      primaryButton: { value: this.english ? 'Cancel' : '取消', action: (): void => {} },
+      secondaryButton: { value: this.english ? 'Confirm' : '确认', action: (): void => this.onCommit(next) }
     });
+  }
+
+  private goalName(key: string): string {
+    return this.english ? localizedMode(MODE_LABELS[key], 'en') : MODE_LABELS[key];
+  }
+
+  private goalDetail(key: string): string {
+    return this.english ? MODE_DETAILS_EN[key] : MODE_DETAILS[key];
+  }
+
+  private sizes(): string[] {
+    return this.english ? ['None'].concat(SIZES.slice(1)) : SIZES;
+  }
+
+  @Builder
+  regionSheet() {
+    HdyAutoRegionPicker({ english: this.english, initial: this.regions, nodes: this.nodes, flags: this.flags,
+      excluded: this.excluded,
+      onDone: (codes: string[]): void => {
+        this.regions = codes;
+        this.errorText = '';
+        this.picking = false;
+      } })
+  }
+
+  @Builder
+  regionSettings() {
+    HdySetting({ label: this.english ? 'Allowed regions' : '限定地区', icon: $r('sys.symbol.scope'),
+      summary: regionSummary(this.regions, this.english), onOpen: (): void => { this.picking = true; } })
+      .id('hdy-auto-regions')
+    if (this.mode !== 'first') {
+      HdySetting({ label: this.english ? 'Prefer current exit region' : '优先保持当前出口地区',
+        icon: $r('sys.symbol.pin_fill'), switchRow: true, checked: this.preferSame,
+        summary: this.english ? 'Switch regions only if every node in this region fails.' : '同区节点全部不可用时才换地区。',
+        onSwitch: (value: boolean): void => { this.preferSame = value; } })
+        .id('hdy-auto-prefer-region')
+    }
+    Text(this.english ? 'Only Auto on the main subscription. Manual picks, rule groups and the second subscription are unaffected.' :
+      '仅用于主订阅自动选择。手选节点、独立规则组和第二订阅不受影响。')
+      .fontSize(13).fontColor($r('app.color.ui_secondary')).padding({ left: 4, right: 4 })
+    if (this.regions.length) {
+      Text(this.english ? 'Nodes outside these regions or with unknown regions are excluded.' :
+        '只选限定地区内的节点，跳过地区未知的节点。')
+        .fontSize(13).fontColor($r('app.color.ui_secondary')).padding({ left: 4, right: 4, top: 4 })
+    }
+    Divider().color($r('app.color.ui_divider')).margin({ top: 14, bottom: 6 })
   }
 
   @Builder
@@ -207,8 +313,8 @@ export struct HdyAutoEditor {
         .fontColor([key === this.mode ? $r('app.color.ui_accent') : $r('app.color.ui_secondary')])
         .accessibilityLevel('no')
       Column({ space: 3 }) {
-        Text(MODE_LABELS[key]).fontSize(16).fontColor($r('app.color.ui_text'))
-        Text(MODE_DETAILS[key]).fontSize(13).fontColor($r('app.color.ui_secondary'))
+        Text(this.goalName(key)).fontSize(16).fontColor($r('app.color.ui_text'))
+        Text(this.goalDetail(key)).fontSize(13).fontColor($r('app.color.ui_secondary'))
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -219,7 +325,8 @@ export struct HdyAutoEditor {
         .focusable(false).accessibilityLevel('no').hitTestBehavior(HitTestMode.None)
     }
     .id('hdy-auto-mode-' + key)
-    .accessibilityText((key === this.mode ? '已选，' : '') + MODE_LABELS[key] + '，' + MODE_DETAILS[key])
+    .accessibilityText((key === this.mode ? (this.english ? 'Selected, ' : '已选，') : '') +
+      this.goalName(key) + (this.english ? ', ' : '，') + this.goalDetail(key))
     .width('100%')
     .constraintSize({ minHeight: 60 })
     .padding({ left: 4, right: 4, top: 9, bottom: 9 })
@@ -229,10 +336,13 @@ export struct HdyAutoEditor {
   @Builder
   balancing() {
     Column({ space: 6 }) {
-      HdyPicker({ label: '均衡策略', options: STRATEGY_NAMES, index: BALANCER_STRATEGIES.indexOf(this.strategy),
+      HdyPicker({ label: this.english ? 'Strategy' : '均衡策略', options: this.english ?
+        STRATEGY_NAMES.map((name: string): string => localizedMode(name, 'en')) : STRATEGY_NAMES,
+        index: BALANCER_STRATEGIES.indexOf(this.strategy),
         id: 'hdy-auto-strategy',
         onPick: (index: number): void => { this.strategy = BALANCER_STRATEGIES[index]; } })
-      Text(STRATEGY_DETAILS[this.strategy]).fontColor($r('app.color.ui_secondary')).fontSize(13)
+      Text(this.english ? STRATEGY_DETAILS_EN[this.strategy] : STRATEGY_DETAILS[this.strategy])
+        .fontColor($r('app.color.ui_secondary')).fontSize(13)
         .padding({ left: 4, right: 4 })
     }
     .width('100%')
@@ -245,7 +355,7 @@ export struct HdyAutoEditor {
   checkOptions() {
     Divider().color($r('app.color.ui_divider')).margin({ top: 8 })
     Row({ space: 8 }) {
-      Text('测速间隔').layoutWeight(1).fontColor($r('app.color.ui_text')).fontSize(16)
+      Text(this.english ? 'Test interval' : '测速间隔').layoutWeight(1).fontColor($r('app.color.ui_text')).fontSize(16)
       TextInput({ text: this.interval, placeholder: '30–86400' })
         .id('hdy-auto-interval')
         .type(InputType.Number).enableAutoFill(false)
@@ -253,15 +363,16 @@ export struct HdyAutoEditor {
         .fontSize(15)
         .textAlign(TextAlign.Center)
         .backgroundColor($r('app.color.ui_surface'))
-        .accessibilityDescription('测速间隔，30 至 86400 秒')
+        .accessibilityDescription(this.english ? 'Test interval, 30 to 86400 seconds' : '测速间隔，30 至 86400 秒')
         .onChange((text: string): void => this.setIntervalText(text, true))
-      Text('秒').fontColor($r('app.color.ui_secondary')).fontSize(15)
+      Text(this.english ? 's' : '秒').fontColor($r('app.color.ui_secondary')).fontSize(15)
       Button({ type: ButtonType.Circle }) {
         SymbolGlyph($r('sys.symbol.arrow_counterclockwise')).fontSize('20vp')
           .fontColor([$r('app.color.ui_accent')])
       }
       .id('hdy-auto-interval-default')
-      .accessibilityText('恢复默认间隔，' + defaultCheckInterval(this.mode) + ' 秒')
+      .accessibilityText(this.english ? 'Reset to ' + defaultCheckInterval(this.mode) + ' seconds' :
+        '恢复默认间隔，' + defaultCheckInterval(this.mode) + ' 秒')
       .height(44).width(44).backgroundColor(Color.Transparent)
       .enabled(this.custom)
       .onClick((): void => this.setIntervalText('', false))
@@ -269,24 +380,28 @@ export struct HdyAutoEditor {
     .width('100%')
     .padding({ left: 4, top: 14, bottom: 10 })
     if (this.mode === 'lowest') {
-      HdyField({ label: '切换容差（0–10000 毫秒）', textValue: this.tolerance, numeric: true,
+      HdyField({ label: this.english ? 'Tolerance (0–10000 ms)' : '切换容差（0–10000 毫秒）',
+        textValue: this.tolerance, numeric: true,
         onEdit: (s: string): void => { this.tolerance = s; this.errorText = ''; } })
         .id('hdy-auto-tolerance')
     } else if (this.mode === 'gaming' || this.mode === 'streaming') {
-      Text('测量抖动会额外发送探测请求。')
+      Text(this.english ? 'Measuring jitter sends additional requests.' : '测量抖动会额外发送探测请求。')
         .fontSize(13).fontColor($r('app.color.ui_secondary')).padding({ left: 4, right: 4 })
     }
     Divider().color($r('app.color.ui_divider')).margin({ top: 16 })
-    HdySetting({ label: this.mode === 'speed' ? '同时测试上传' : '用实际传输检查服务器',
+    HdySetting({ label: this.mode === 'speed' ? (this.english ? 'Also test uploads' : '同时测试上传') :
+      (this.english ? 'Test transfers' : '用实际传输检查服务器'),
       icon: $r('sys.symbol.arrow_left_arrow_right'), switchRow: true, checked: this.transfer,
       onSwitch: (next: boolean): void => { this.transfer = next; } })
       .id('hdy-auto-transfer')
     if (this.transfer) {
-      HdyPicker({ label: '上传大小', options: SIZES, index: TRANSFER_SIZES.indexOf(this.upload),
+      HdyPicker({ label: this.english ? 'Upload size' : '上传大小', options: this.sizes(),
+        index: TRANSFER_SIZES.indexOf(this.upload),
         id: 'hdy-auto-upload',
         onPick: (index: number): void => { this.upload = TRANSFER_SIZES[index]; } })
       if (this.mode !== 'speed') {
-        HdyPicker({ label: '下载大小', options: SIZES, index: TRANSFER_SIZES.indexOf(this.download),
+        HdyPicker({ label: this.english ? 'Download size' : '下载大小', options: this.sizes(),
+          index: TRANSFER_SIZES.indexOf(this.download),
           id: 'hdy-auto-download',
           onPick: (index: number): void => { this.download = TRANSFER_SIZES[index]; } })
       }
@@ -301,10 +416,11 @@ export struct HdyAutoEditor {
     Column({ space: 8 }) {
       Scroll() {
         Column() {
+          this.regionSettings()
           Row() {
-            Text('选择目标').fontSize(14).fontColor($r('app.color.ui_accent')).layoutWeight(1)
+            Text(this.english ? 'Goal' : '选择目标').fontSize(14).fontColor($r('app.color.ui_accent')).layoutWeight(1)
             if (this.onNodes) {
-              Button('节点').id('hdy-setting-nodes').height(44)
+              Button(this.english ? 'Nodes' : '节点').id('hdy-setting-nodes').height(44)
                 .fontSize(15).fontColor($r('app.color.ui_accent')).backgroundColor(Color.Transparent)
                 .onClick((): void => this.onNodes?.())
             }
@@ -336,7 +452,7 @@ export struct HdyAutoEditor {
       } else if (this.saveHint()) {
         Text(this.saveHint()).id('hdy-auto-save-hint').fontSize(14).fontColor($r('app.color.ui_secondary'))
       }
-      Button('保存')
+      Button(this.english ? 'Save' : '保存')
         .id('hdy-auto-save')
         .width('100%')
         .height(48)
@@ -348,6 +464,11 @@ export struct HdyAutoEditor {
     .height('100%')
     .alignItems(HorizontalAlign.Start)
     .padding({ bottom: 8 })
+    .bindSheet($$this.picking, this.regionSheet, {
+      height: SheetSize.LARGE, detents: [SheetSize.LARGE], preferType: SheetType.BOTTOM,
+      showClose: false, dragBar: true,
+      maskColor: $r('app.color.ui_modal_mask'), backgroundColor: $r('app.color.ui_background')
+    })
   }
 }
 

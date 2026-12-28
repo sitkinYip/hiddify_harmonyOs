@@ -3,6 +3,7 @@ package main
 import (
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hiddify/hiddify-core/v2/config"
@@ -16,6 +17,7 @@ type nodeHealth struct {
 	*monitoring.HarmonyHealth
 	indices   map[string]int
 	dnsMember func() string
+	regions   atomic.Pointer[regionChoice]
 }
 
 // Never put local destinations on a comparison route. The observer only
@@ -155,8 +157,15 @@ func (c *controller) resetHealthLocked() {
 		a, b := rules[h.indices[tag]], rules[j]
 		return a[0]&^b[0] == 0 && a[1]&^b[1] == 0
 	}
+	h.regions.Store(c.regions)
+	comparable := func(tag, other string) bool {
+		r := h.regions.Load()
+		// A transport outside the main shortlist can only have been
+		// reached by an independent rule. Its own intersection still applies.
+		return allowed(tag, other) && (r.admits(h.indices[other]) || !r.admits(h.indices[tag]) && rules[h.indices[tag]] != (scopes{}))
+	}
 	h.HarmonyHealth = monitoring.NewHarmonyHealth(p.out, p.selector, c.settings.TestURL,
-		time.Duration(c.settings.TimeoutMs)*time.Millisecond, p.carries, allowed, func(tag string, delay int) {
+		time.Duration(c.settings.TimeoutMs)*time.Millisecond, p.carries, comparable, func(tag string, delay int) {
 			c.healthResult(h, h.indices[tag], delay)
 		})
 	c.health = h
@@ -258,7 +267,7 @@ func (c *controller) chooseHealthyLocked() {
 		return
 	}
 	best := -1
-	for j, d := range c.visibleDelaysLocked() {
+	for j, d := range c.rankedDelaysLocked() {
 		if d > 0 && (c.keep == nil || c.keep.valid(j, d)) && (best < 0 || d < c.state.Delays[best]) {
 			best = j
 		}

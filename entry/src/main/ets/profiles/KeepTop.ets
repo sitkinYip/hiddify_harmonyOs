@@ -16,6 +16,7 @@ export interface KeepTop {
 
 export interface KeepRuntime extends KeepTop {
   regions?: string[];
+  observed?: string[];
   delays?: number[];
 }
 

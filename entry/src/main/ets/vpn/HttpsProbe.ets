@@ -9,6 +9,9 @@ export interface TunnelStats {
   up: number;
   down: number;
   answered: number;
+  autoMember?: number;
+  autoCountry?: number;
+  profileRevision?: number;
 }
 
 function tunnelSource(address: string): boolean {

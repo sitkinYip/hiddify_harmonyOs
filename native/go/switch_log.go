@@ -31,6 +31,7 @@ const (
 	triggerRollback
 	triggerHealth
 	triggerInitial
+	triggerRegion
 )
 
 var triggerNames = [...]string{
@@ -38,6 +39,7 @@ var triggerNames = [...]string{
 	triggerProvider: "前置代理就绪", triggerTest: "手动测速", triggerManual: "手选节点",
 	triggerAuto: "恢复自动选择", triggerWake: "唤醒节点", triggerRollback: "撤销选择",
 	triggerHealth: "业务复核未通过", triggerInitial: "启动",
+	triggerRegion: "出口地区变化",
 }
 
 type switchReason byte

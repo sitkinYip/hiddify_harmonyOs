@@ -123,6 +123,9 @@ export class VpnController {
   private confirmedPeer: boolean = false;
   private retriedExit: boolean = false;
   private recoveryPending: boolean = false;
+  private regionMember: number = 0;
+  private regionCountry: number = 0;
+  private regionRevision: number = 0;
 
   constructor(onChange: (state: VpnState, detail: string) => void, onStats?: (up: number, down: number) => void) {
     this.onChange = onChange;
@@ -205,7 +208,7 @@ export class VpnController {
     await this.startSession(card);
   }
 
-  private async startSession(card?: CardStartup): Promise<void> {
+  private async startSession(card?: CardStartup, member: number = 0, revision: number = 0, country: number = 0): Promise<void> {
     if (!this.canStart()) {
       return;
     }
@@ -253,7 +256,13 @@ export class VpnController {
       };
       observeAuthorization(this.authorization);
       this.preparing = false;
-      await vpnExtension.startVpnExtensionAbility(vpnWant(this.bundle, session));
+      const request = vpnWant(this.bundle, session);
+      if (this.recoveryPending && request.parameters && member > 0 && revision > 0) {
+        request.parameters['autoMember'] = member;
+        request.parameters['autoCountry'] = country;
+        request.parameters['profileRevision'] = revision;
+      }
+      await vpnExtension.startVpnExtensionAbility(request);
     } catch (err) {
       if (session === this.session && this.state === VpnState.Starting) {
         const code = (err as BusinessError).code;
@@ -355,6 +364,10 @@ export class VpnController {
   // Revocation, a manual stop and page destruction always take precedence.
   connectedSession(): string {
     return this.state === VpnState.Connected || this.state === VpnState.Blocked ? this.session : '';
+  }
+
+  networkRevision(): number {
+    return this.netRevision;
   }
 
   settingsSession(): string {
@@ -816,6 +829,12 @@ export class VpnController {
       const next = JSON.parse(detail) as TunnelStats;
       if (Number.isFinite(next.up) && Number.isFinite(next.down) && Number.isFinite(next.answered) &&
         next.up >= 0 && next.down >= 0 && next.answered >= 0) {
+        const member = next.autoMember ?? 0;
+        const country = next.autoCountry ?? 0;
+        this.regionCountry = Number.isInteger(country) && country > 0 && country <= 0xffff ? country : 0;
+        const revision = next.profileRevision ?? 0;
+        this.regionMember = Number.isInteger(member) && member > 0 && member <= 4096 ? member : 0;
+        this.regionRevision = Number.isSafeInteger(revision) && revision > 0 ? revision : 0;
         this.onTraffic?.(next.up, next.down);
         if (this.notifiedSession === this.session) {
           this.notice.sample(next.up, next.down);
@@ -907,6 +926,9 @@ export class VpnController {
     // Never stop a different extension that might be starting. The OS already
     // released this process's TUN. Recovery is bounded to once per user start.
     hilog.warn(0, 'Hiddify', 'VPN extension exited unexpectedly retry=%{public}d', this.retriedExit ? 0 : 1);
+    const member = this.regionMember;
+    const country = this.regionCountry;
+    const revision = this.regionRevision;
     this.clearSession();
     if (this.retriedExit) {
       this.change(VpnState.Failed, 'VPN 扩展再次退出，请手动连接');
@@ -915,7 +937,7 @@ export class VpnController {
     this.incidents.failure('VPN 扩展意外退出');
     this.retriedExit = true;
     this.state = VpnState.Idle;
-    this.startSession(policy);
+    this.startSession(policy, member, revision, country);
   }
 
   // Background pages have no periodic heartbeat. A peer close can also
@@ -1225,6 +1247,9 @@ export class VpnController {
     this.processWatch = -1;
     this.recoveryPending = false;
     this.confirmedPeer = false;
+    this.regionMember = 0;
+    this.regionCountry = 0;
+    this.regionRevision = 0;
     this.lastReply = 0;
     this.onStats?.(0, 0);
     clearTimeout(this.peerCheck);

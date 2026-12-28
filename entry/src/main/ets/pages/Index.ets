@@ -32,6 +32,7 @@ import { SettingsPage } from '../settings/SettingsPage';
 import { registerPreferences } from '../settings/UserPreferences';
 import { parentSection } from '../settings/SettingsNavigation';
 import { setRegionalDns } from '../settings/SettingsStore';
+import { matchesAutoRegions } from '../settings/AutoRegions';
 import { HdyWelcome } from '../settings/HdyWelcome';
 import { CARD_ACTIONS } from '../switchform/SystemActions';
 import { MotionPreference, localizedMode, useEnglish } from '../settings/Experience';
@@ -131,6 +132,8 @@ struct Index {
   private catalogTicket: number = 0;
   @State private hopCatalog: NodeCatalog = { types: [], warnings: [] };
   @State private flags: FlagInfo[] = [];
+  private flagScope: string = '';
+  private flagEpoch: number = 0;
   @State private observedExit: string = '';
   private observedMember: number = -1;
   @State private infoIndex: number = -1;
@@ -237,9 +240,15 @@ struct Index {
         this.toast(detail || '连接失败，请返回首页重试');
       }
     }
-    const networkCheck = state === VpnState.Connected && detail === '正在验证网络连接';
+    const networkCheck = state === VpnState.Connected &&
+      (detail === '正在验证网络连接' || detail === '网络已断开，等待恢复');
+    // A settings reload keeps the TUN. Only the same live session, profile
+    // revisions, chain and uplink may use the previous exit observations.
+    if (networkCheck || (state !== VpnState.Connected && state !== VpnState.Reloading) ||
+      (this.flags.length > 0 && (!this.flagScope || this.flagScope !== this.exitScope()))) {
+      this.forgetExits();
+    }
     if (state !== VpnState.Connected || networkCheck) {
-      this.flags = [];
       this.observedExit = '';
       if (networkCheck && this.panel === HdyPanel.Info && this.sheetVisible) {
         this.sheetVisible = false;
@@ -254,6 +263,26 @@ struct Index {
     this.syncDesktop();
     this.vpnDetail = detail;
   };
+
+  private exitScope(): string {
+    const session = this.controller.settingsSession();
+    const main = this.profiles[0];
+    if (!session || !main) {
+      return '';
+    }
+    const hop = this.config.chainStatus !== 'off' && this.config.chainProfileId ?
+      this.profiles.find((item: VpnProfile): boolean => item.id === this.config.chainProfileId) : undefined;
+    return session + '/' + this.controller.networkRevision() + '/' + main.id + '/' + main.updatedAt +
+      '/' + (hop?.id ?? '') + '/' + (hop?.updatedAt ?? 0) + '/' + this.flagEpoch;
+  }
+
+  private forgetExits(): void {
+    this.flagEpoch++;
+    this.flagScope = '';
+    this.flags = [];
+    this.observedExit = '';
+  }
+
   private trafficChanged = (up: number, down: number): void => {
     const now = Date.now();
     const seconds = this.previousTime > 0 ? Math.max(1, (now - this.previousTime) / 1000) : 2;
@@ -826,7 +855,13 @@ struct Index {
     this.profiles = this.profiles.slice();
     if (this.active && session && this.controller.settingsSession() === session) {
       this.record('自动选择策略已更改，正在重新连接');
-      this.controller.restart(session, rebuild);
+      if (rebuild) {
+        this.controller.restart(session, true);
+      } else {
+        // The persisted selection must be read back, even if a policy-only
+        // core reload could otherwise be handled without replacing it.
+        this.controller.reload(true);
+      }
     }
   }
 
@@ -856,6 +891,25 @@ struct Index {
     });
   }
 
+  private matchesRegions(profile: VpnProfile, settings: AppSettings, flags: FlagInfo[]): boolean {
+    let regions = settings.autoRegions ?? [];
+    if (!regions.length || profile.serverless) {
+      return true;
+    }
+    const keep = profile.keepTop;
+    if (keep?.countries.length) {
+      // ChosenProxies takes precedence only if at least one tag still exists.
+      const tags = new Set<string>(keep.tags);
+      if (!tags.size || !profile.nodes.some((name: string): boolean => tags.has(name))) {
+        regions = regions.filter((code: string): boolean => keep.countries.includes(code));
+        if (!regions.length) {
+          return false;
+        }
+      }
+    }
+    return matchesAutoRegions(profile.nodes, flags, regions, this.nodeView.excluded);
+  }
+
   private async persistSettings(value: AppSettings, identity?: SubscriptionIdentity): Promise<boolean> {
     if (this.writing) {
       this.notifyFailure('正在保存设置，请稍后重试');
@@ -878,6 +932,19 @@ struct Index {
     }
     const changeMode = this.profiles.length > 0 && ((this.config.autoMode ?? 'lowest') !== (value.autoMode ?? 'lowest') ||
       (value.autoMode === 'spread' && (this.config.balancerStrategy ?? '') !== (value.balancerStrategy ?? '')));
+    const current = this.profiles[0];
+    const hopChanged = this.config.chainStatus !== value.chainStatus || (value.chainStatus !== 'off' &&
+      (this.config.chainGroup !== value.chainGroup || this.config.chainProfileId !== value.chainProfileId ||
+        this.config.chainNode !== value.chainNode || this.config.chainMode !== value.chainMode ||
+        this.config.psiphonRegion !== value.psiphonRegion ||
+        JSON.stringify(this.config.providerHops) !== JSON.stringify(value.providerHops)));
+    const regionChange = JSON.stringify(value.autoRegions ?? []) !== JSON.stringify(this.config.autoRegions ?? []);
+    if (current && (changeMode || ((regionChange || hopChanged || rebuild) && current.selected === AUTO_NODE)) &&
+      !this.matchesRegions(current, value, hopChanged || rebuild ? [] : this.flags)) {
+      this.notifyFailure(this.text('没有符合地区限制的节点，请调整自动选择地区或手选节点',
+        'No matching nodes. Change the regions or choose a node manually.'));
+      return false;
+    }
     if (changeMode) {
       if (!this.canChange()) {
         return false;
@@ -906,11 +973,9 @@ struct Index {
         this.theme(value.theme);
       }
       const switchedOn = !this.config.haptics && value.haptics;
-      const hopChanged = this.config.chainProfileId !== value.chainProfileId ||
-        this.config.chainGroup !== value.chainGroup || this.config.chainStatus !== value.chainStatus;
       this.config = value;
       if (hopChanged) {
-        this.observedExit = '';
+        this.forgetExits();
         this.hopState = emptyHop();
         this.loadHopCatalog();
       }
@@ -1042,8 +1107,7 @@ struct Index {
         this.config = next;
         this.feedback();
         if (live && this.controller.settingsSession() === session) {
-          this.flags = [];
-          this.observedExit = '';
+          this.forgetExits();
           this.controller.recheck();
         }
         this.session?.settingsChanged(next).catch((): void => {});
@@ -1108,6 +1172,11 @@ struct Index {
         this.sheetVisible = false;
         return;
       }
+      if (index === -1 && !this.matchesRegions(current, this.config, this.flags)) {
+        this.toast(this.text('没有符合地区限制的节点，请调整自动选择地区或手选节点',
+          'No matching nodes. Change the regions or choose a node manually.'));
+        return;
+      }
       this.switching = index;
     }
     this.issue = '';
@@ -1167,6 +1236,7 @@ struct Index {
     secondary: boolean = false): Promise<InfoReply> {
     const profile = secondary ? this.hopProfile() : this.profiles[0];
     const session = this.controller.connectedSession();
+    const scope = this.exitScope();
     const stale: InfoReply = { code: 14 };
     if (!this.store || !profile || index < -1 || index >= profile.nodes.length) {
       return stale;
@@ -1192,13 +1262,14 @@ struct Index {
         return { code: 19 };
       }
       const current = secondary ? this.hopProfile() : this.profiles[0];
-      if (session !== this.controller.connectedSession() || current?.id !== profile.id ||
+      if (session !== this.controller.connectedSession() || scope !== this.exitScope() || current?.id !== profile.id ||
         current?.updatedAt !== profile.updatedAt) {
         return stale;
       }
       const reply = JSON.parse(raw) as InfoReply;
       if (reply.code === 0 && reply.meta && (!reply.meta.running || op === 'locate' || op === 'services')) {
         if (!secondary) {
+          this.flagScope = scope;
           this.flags = rememberFlag(this.flags, reply.meta, profile.nodes.length);
         }
         if (session && !profile.protectedConfig && !this.profiles[0]?.protectedConfig &&
@@ -1299,6 +1370,7 @@ struct Index {
     try {
       await saveSettings(this.inputContext(), next);
       this.config = next;
+      this.forgetExits();
       this.controller.answerProvider(token, 'any');
       await this.session?.settingsChanged(next);
     } catch {
@@ -1879,9 +1951,8 @@ struct Index {
       this.batchRows = this.batchRows.filter((row: UpdateRow): boolean => row.id !== id);
     }
     this.syncDesktop();
-    if (restart) {
-      this.flags = [];
-      this.observedExit = '';
+    if (restart || before[0]?.id !== this.profiles[0]?.id) {
+      this.forgetExits();
       if (this.panel === HdyPanel.Info && this.sheetVisible) {
         this.sheetVisible = false;
       }
@@ -3278,7 +3349,9 @@ struct Index {
           .layoutWeight(1)
       } else {
         SettingsPage({
-          config: this.config, profiles: this.profiles, quick: true, connected: this.vpnStatus === VpnState.Connected,
+          config: this.config, profiles: this.profiles, flags: this.flags, quick: true,
+          excluded: this.nodeView.excluded ?? [],
+          connected: this.vpnStatus === VpnState.Connected,
           section: $quickSection, motion: this.motion, routeLink: this.routeLink, cardView: this.cardView,
           onClose: (): void => { this.sheetVisible = false; },
           onRulesUpdated: (): void => this.rulesUpdated(),
@@ -3661,7 +3734,9 @@ struct Index {
   @Builder
   settings() {
     SettingsPage({
-      config: this.config, profiles: this.profiles, quick: false, connected: this.vpnStatus === VpnState.Connected,
+      config: this.config, profiles: this.profiles, flags: this.flags, quick: false,
+      excluded: this.nodeView.excluded ?? [],
+      connected: this.vpnStatus === VpnState.Connected,
       idle: this.vpnStatus === VpnState.Idle || this.vpnStatus === VpnState.Failed,
       section: $section, motion: this.motion, insetBottom: this.insetBottom,
       rootFooter: (): void => { this.tabBar(); }, editingCard: this.editingCard,

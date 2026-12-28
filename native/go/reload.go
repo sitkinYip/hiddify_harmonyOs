@@ -23,6 +23,7 @@ func coldOptions(s settings) settings {
 		// Last measurements are session inputs, never a policy change.
 		keep := *s.KeepTop
 		keep.Delays = nil
+		keep.Observed = nil
 		s.KeepTop = &keep
 	}
 	s.BypassLAN, s.BlockAds, s.CNDirect, s.SplitDNS = false, false, false, false
@@ -33,6 +34,7 @@ func coldOptions(s settings) settings {
 	s.Rules, s.RuleSets, s.BestIndex, s.preferred = nil, nil, -1, ""
 	s.RuleOrder, s.SystemDirect, s.pools = nil, false, nil
 	s.BlockQuic = false
+	s.ResumeRegion = false
 	return s
 }
 

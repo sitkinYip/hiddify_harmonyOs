@@ -3,6 +3,7 @@ import { util, url } from '@kit.ArkTS';
 import { preferences, relationalStore } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { ProviderHops, copyProviderHops, providerIssue } from './ProviderOptions';
+import { NODE_REGIONS } from '../components/NodeRegion';
 
 export interface RouteRule {
   id: string;
@@ -97,6 +98,8 @@ export interface AppSettings {
   killSwitchHold?: boolean;
   killSwitchInQuickSettings?: boolean;
   autoMode?: string;
+  autoRegions?: string[];
+  preferSameRegion?: boolean;
   balancerStrategy?: string;
   intervalCustom?: boolean;
   transferCheck?: boolean;
@@ -289,6 +292,7 @@ export function defaultSettings(): AppSettings {
     killSwitch: false, killSwitchAllowLan: true, killSwitchCustomRouting: false,
     killSwitchHold: true, killSwitchInQuickSettings: false,
     autoMode: 'lowest', balancerStrategy: '', intervalCustom: false,
+    autoRegions: [], preferSameRegion: false,
     transferCheck: false, uploadBytes: 0, downloadBytes: 0,
     chainStatus: 'off', chainMode: 'profile', chainConsent: '', psiphonRegion: '',
     chainProfileId: '', chainNode: '',
@@ -351,6 +355,7 @@ export function copySettings(config: AppSettings): AppSettings {
     killSwitchCustomRouting: config.killSwitchCustomRouting ?? false, killSwitchHold: config.killSwitchHold ?? true,
     killSwitchInQuickSettings: config.killSwitchInQuickSettings ?? false,
     autoMode: normalizeAutoMode(config.autoMode), balancerStrategy: config.balancerStrategy ?? '',
+    autoRegions: config.autoRegions?.slice() ?? [], preferSameRegion: config.preferSameRegion ?? false,
     intervalCustom: hasCustomInterval(config), transferCheck: config.transferCheck, uploadBytes: config.uploadBytes,
     downloadBytes: config.downloadBytes, chainStatus: config.chainStatus, chainMode: config.chainMode,
     chainConsent: config.chainConsent, psiphonRegion: config.psiphonRegion, chainProfileId: config.chainProfileId,
@@ -565,6 +570,11 @@ function validateExtras(config: AppSettings): string {
     (config.balancerStrategy !== undefined && !BALANCER_STRATEGIES.includes(config.balancerStrategy)) ||
     (config.intervalCustom !== undefined && typeof config.intervalCustom !== 'boolean')) {
     return '请检查自动选择模式、均衡策略和测速间隔';
+  }
+  if ((config.autoRegions !== undefined && (!uniqueStrings(config.autoRegions, 256) ||
+    !config.autoRegions.every((code: string): boolean => NODE_REGIONS.includes(code)))) ||
+    (config.preferSameRegion !== undefined && typeof config.preferSameRegion !== 'boolean')) {
+    return '请检查自动选择的地区设置';
   }
   if ((config.transferCheck !== undefined && typeof config.transferCheck !== 'boolean') ||
     (config.uploadBytes !== undefined && !TRANSFER_SIZES.includes(config.uploadBytes)) ||
@@ -1255,6 +1265,8 @@ export async function loadSettings(context: common.Context, onEmpty?: () => void
       config.ruleUpdateHours = config.ruleUpdateHours ?? 120;
       config.userAgent = config.userAgent?.trim() ?? '';
       config.autoMode = normalizeAutoMode(config.autoMode);
+      config.autoRegions = config.autoRegions ?? [];
+      config.preferSameRegion = config.preferSameRegion ?? false;
       config.balancerStrategy = config.balancerStrategy ?? '';
       config.intervalCustom = hasCustomInterval(config);
       config.transferCheck = config.transferCheck ?? false;

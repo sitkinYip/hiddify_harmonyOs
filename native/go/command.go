@@ -24,6 +24,7 @@ type request struct {
 }
 
 type status struct {
+	Observed    []string        `json:"observed,omitempty"`
 	Report      *reportProgress `json:"report,omitempty"`
 	Share       *shareReply     `json:"share,omitempty"`
 	Fetch       *profileReply   `json:"fetch,omitempty"`
@@ -166,6 +167,9 @@ func (c *controller) execute(q request) (reply status) {
 	defer c.mu.Unlock()
 	defer func() {
 		if q.Op == "status" && !c.closed && c.engine != nil {
+			if c.regionBlocked && !reply.Testing {
+				reply.Code = regionUnavailable
+			}
 			reply.Usage = c.engine.nodeUsage()
 			reply.Invalid = invalidNodes(c.engine)
 			reply.Upgrades = c.upgrades()
@@ -201,6 +205,16 @@ func (c *controller) execute(q request) (reply status) {
 		}
 	}
 	switch q.Op {
+	case "regionSnapshot":
+		exits := make([]string, len(c.engine.out))
+		c.readExitsLocked(exits)
+		index := c.state.Active
+		if c.state.Distributed {
+			if latest := c.engine.balance.recent(); latest >= 0 {
+				index = latest
+			}
+		}
+		return status{Active: index, Observed: exits}
 	case "clearSpeed":
 		if c.job != nil {
 			return c.state.clone().withCode(busy)
@@ -225,6 +239,7 @@ func (c *controller) execute(q request) (reply status) {
 			return c.state.clone().withCode(selectorFailed)
 		}
 		c.state.Selected = c.back.selected
+		c.guardRegionLocked()
 		c.resetHealthLocked()
 		c.seedHealthLocked()
 		c.back = selection{}
@@ -232,6 +247,12 @@ func (c *controller) execute(q request) (reply status) {
 	case "network":
 		c.networkLocked()
 	case "select", "test", "speed":
+		if q.Op == "select" && index < 0 {
+			c.refreshRegionsLocked()
+			if !c.regionAvailableLocked() {
+				return c.state.clone().withCode(regionUnavailable)
+			}
+		}
 		if index >= len(c.state.Delays) {
 			return c.state.clone().withCode(missingNode)
 		}

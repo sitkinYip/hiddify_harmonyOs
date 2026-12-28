@@ -123,6 +123,9 @@ function fixture() {
   const core = {
     async command(raw) {
       const command = JSON.parse(raw);
+      if (command.op === 'regionSnapshot') {
+        return JSON.stringify({code:0, active:2, observed:['JP','','']});
+      }
       if (command.op === 'profileFetchCancel') {
         api.stopped = command.id;
         return '{"code":0}';
@@ -497,6 +500,26 @@ async function main() {
     await assert.rejects(app.ui.saveLocalNode(source, node, 'henc://PRIVATE_SEALED'));
     await assert.rejects(app.ui.saveLocalNode({...source, updatedAt: 0}, node, 'PRIVATE_ORIGINAL'));
     assert.equal((await app.ui.list()).length, 2);
+  });
+  await check('Auto regions use labels offline and only reuse exits for the same live profile revision', async app => {
+    await app.ui.importProfile('PRIVATE_FLAGS', 'Synthetic');
+    const p = await app.extension.active();
+    const policy = {...settings.defaultSettings(),autoRegions:['JP','FR'],preferSameRegion:true};
+    const initial = JSON.parse(await app.extension.nativeSettings(p,policy));
+    assert.equal(initial.keepTop.regions[0], 'FR');
+    assert.equal(initial.keepTop.regions[2], 'DE');
+    assert.equal(initial.keepTop.observed,undefined);
+    const key = p.id + '/' + p.updatedAt;
+    assert.equal(JSON.parse(await app.extension.nativeSettings(p,policy,'',1)).bestIndex,1);
+    const restored = JSON.parse(await app.extension.nativeSettings(p,policy,'',1,'JP'));
+    assert.deepEqual(restored.keepTop.observed,['','JP','']);
+    assert.equal(restored.resumeRegion,true);
+    assert.equal(await app.extension.nativeSettings(p,policy,'',p.nodes.length),JSON.stringify(initial));
+    const live = JSON.parse(await app.extension.nativeSettings(p,policy,key));
+    assert.deepEqual(live.keepTop.observed,['JP','','']);
+    assert.equal(live.bestIndex,2);
+    assert.equal((await app.extension.nativeSettings(p,policy,key+'0')),JSON.stringify(initial));
+    assert.equal(JSON.parse(await app.extension.nativeSettings(p,settings.defaultSettings(),key)).keepTop.observed,undefined);
   });
   await check('Keep Top cannot leave selected node outside hand or kind filters; refresh falls back safely', async app => {
     const original = await app.ui.importProfile('PRIVATE_FLAGS', 'Synthetic');

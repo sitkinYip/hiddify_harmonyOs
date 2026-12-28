@@ -24,6 +24,7 @@ const OPTIONS: Record<string, string> = {
   'harmony.system-direct': 'systemDirect', 'harmony.update-hours': 'ruleUpdateHours',
   'harmony.timeout-ms': 'timeoutMs', 'harmony.tolerance-ms': 'toleranceMs', 'harmony.concurrency': 'concurrency',
   'harmony.balancer': 'balancerStrategy', 'harmony.interval-custom': 'intervalCustom',
+  'harmony.auto-regions': 'autoRegions', 'harmony.prefer-same-region': 'preferSameRegion',
   'harmony.quick-items': 'quickItems', 'harmony.quick-protection': 'killSwitchInQuickSettings',
   'harmony.hide-proxy-on-pick': 'hideLocalProxyOnPick', 'harmony.user-agent': 'userAgent'
 };
@@ -182,6 +183,9 @@ export function previewPreferences(config: AppSettings, source: string, bundle: 
   for (const key of Object.keys(OPTIONS)) {
     const field = OPTIONS[key];
     let value = read(root, key);
+    if (value === null && (field === 'autoRegions' || field === 'preferSameRegion')) {
+      throw new Error(INVALID);
+    }
     if (value === undefined || value === null) {
       continue;
     }
@@ -231,7 +235,14 @@ export function previewPreferences(config: AppSettings, source: string, bundle: 
     } else if ((field === 'dnsStrategy' || field === 'directDnsStrategy') && value === '') {
       value = 'auto';
     }
-    if (field === 'quickItems' || field === 'lanSharingAllowedIps') {
+    if (field === 'autoRegions') {
+      // Never silently drop an invalid restriction. An empty list means unrestricted.
+      if (!Array.isArray(value) || (value as Object[]).some((item: Object): boolean =>
+        typeof item !== 'string' || !/^[a-zA-Z]{2}$/.test(item.trim()))) {
+        throw new Error(INVALID);
+      }
+      value = Array.from(new Set<string>((value as string[]).map((code: string): string => code.trim().toUpperCase())));
+    } else if (field === 'quickItems' || field === 'lanSharingAllowedIps') {
       if (!Array.isArray(value) || (value as Object[]).some((item: Object): boolean => typeof item !== 'string')) {
         throw new Error(INVALID);
       }
@@ -306,6 +317,13 @@ export function previewPreferences(config: AppSettings, source: string, bundle: 
   }
   if (next.final === 'direct' && config.final !== 'direct') {
     warnings.push('默认出站将改为直连。');
+  }
+  if ((config.autoRegions?.length ?? 0) !== next.autoRegions?.length ||
+    next.autoRegions?.some((code: string): boolean => !config.autoRegions?.includes(code))) {
+    warnings.push(next.autoRegions?.length ? '主订阅自动选择将限于所选地区。' : '主订阅自动选择将不再限制地区。');
+  }
+  if ((config.preferSameRegion ?? false) !== next.preferSameRegion) {
+    warnings.push(next.preferSameRegion ? '自动选择将优先保留当前地区。' : '自动选择将不再优先保留当前地区。');
   }
   if (config.allowConnectionFromLan || config.localProxyInVpn ||
     root['allow-connection-from-lan'] === true || root['local-proxy-in-vpn'] === true) {

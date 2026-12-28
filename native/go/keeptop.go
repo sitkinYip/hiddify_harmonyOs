@@ -17,6 +17,7 @@ type keepTopOptions struct {
 	Quick, FirstFound                                                 bool
 	Tags, Pinned, Countries, Protocols, Transports, Security, Regions []string
 	Delays                                                            []int
+	Observed                                                          []string
 }
 
 func (k *keepTopOptions) valid() bool {
@@ -24,7 +25,7 @@ func (k *keepTopOptions) valid() bool {
 		return true
 	}
 	if k.Count < config.KeepTopAnswering || k.MaxPing < 0 || k.MaxPing > 60000 ||
-		len(k.Delays) > maxNodes || len(k.Countries) > 676 || len(k.Regions) > maxNodes {
+		len(k.Delays) > maxNodes || len(k.Countries) > 676 || len(k.Regions) > maxNodes || len(k.Observed) > maxNodes {
 		return false
 	}
 	for _, list := range [][]string{k.Tags, k.Pinned, k.Protocols, k.Transports, k.Security} {
@@ -44,6 +45,11 @@ func (k *keepTopOptions) valid() bool {
 	}
 	for _, cc := range k.Regions {
 		if cc != "" && countryField(cc) == "" {
+			return false
+		}
+	}
+	for _, cc := range k.Observed {
+		if cc != "" && countryField(cc) != cc {
 			return false
 		}
 	}
@@ -94,6 +100,9 @@ func (k *keepTopOptions) plan(nodes []option.Outbound, blocked []bool) *keepPlan
 		p.pinned[i] = pinned[node.Tag]
 		if len(k.Regions) == n {
 			p.regions[i] = countryField(k.Regions[i])
+		}
+		if len(k.Observed) == n && k.Observed[i] != "" {
+			p.regions[i] = k.Observed[i]
 		}
 	}
 	if chosen {
@@ -210,24 +219,19 @@ func (c *controller) wakeLocked(i int) status {
 // supersede the label hint, without sending any new location requests.
 func (c *controller) keepCountriesLocked(regions []string) {
 	clear(regions)
-	if len(c.settings.KeepTop.Regions) == len(regions) {
+	if c.settings.KeepTop != nil && len(c.settings.KeepTop.Regions) == len(regions) {
 		for i, region := range c.settings.KeepTop.Regions {
 			regions[i] = countryField(region)
 		}
 	}
-	if c.inspection == nil {
-		return
-	}
-	c.inspection.mu.Lock()
-	defer c.inspection.mu.Unlock()
-	for i, entry := range c.inspection.entries {
-		if cc := countryField(entry.Exit.Country); cc != "" && i >= 0 && i < len(regions) {
-			regions[i] = cc
-		}
-	}
+	c.readExitsLocked(regions)
 }
 
 func (k *keepState) newPlan(fill, refresh, explicit bool) *monitoring.HarmonyTop {
+	return k.planFor(k.plan.tags, fill, refresh, explicit)
+}
+
+func (k *keepState) planFor(tags []string, fill, refresh, explicit bool) *monitoring.HarmonyTop {
 	opts := k.plan.opts
 	if explicit || refresh {
 		opts.FirstFound = false
@@ -243,8 +247,8 @@ func (k *keepState) newPlan(fill, refresh, explicit bool) *monitoring.HarmonyTop
 	if fill && opts.Count > 0 {
 		opts.Batch = min(10, opts.Count)
 	}
-	h := monitoring.NewHarmonyTop(opts, k.plan.tags, fill, refresh)
-	for _, tag := range k.plan.tags {
+	h := monitoring.NewHarmonyTop(opts, tags, fill, refresh)
+	for _, tag := range tags {
 		i := k.plan.indices[tag]
 		s := k.history[i]
 		h.Seed(tag, k.plan.regions[i], s.delay, s.good, s.when)
@@ -347,7 +351,13 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 	}
 	// A scheduled check normally visits just the winners, then fills any
 	// vacancies from the previous order. User-requested tests are exhaustive.
-	planner := k.newPlan(!full, refresh, explicit)
+	tags := c.regionTagsLocked(p.tags, false)
+	local := c.regionTagsLocked(tags, true)
+	planner := k.planFor(local, !full, refresh, explicit)
+	var wider *monitoring.HarmonyTop
+	if len(local) < len(tags) {
+		wider = k.planFor(tags, !full, refresh, explicit)
+	}
 	var first []int
 	if index >= 0 {
 		first = append(first, index)
@@ -365,6 +375,9 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 		for i, kept := range k.kept {
 			if kept && i != index {
 				planner.Measured(nodeTag(i), k.history[i].delay)
+				if wider != nil {
+					wider.Measured(nodeTag(i), k.history[i].delay)
+				}
 			}
 		}
 	}
@@ -405,6 +418,9 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 		for _, i := range batch {
 			measured[i] = true
 			planner.Measured(nodeTag(i), c.state.Delays[i])
+			if wider != nil {
+				wider.Measured(nodeTag(i), c.state.Delays[i])
+			}
 		}
 		return true
 	}
@@ -437,6 +453,10 @@ func (c *controller) runKeep(b *batch, index int, op string, jitter bool) {
 	}
 	for {
 		batch, best, done := planner.Next(time.Now())
+		if done && len(best) == 0 && wider != nil {
+			planner, wider = wider, nil
+			continue
+		}
 		if done || index >= 0 || (!full && p.opts.Count == 0 && len(best) > 0) {
 			guests, valid := c.ruleWinners(b, measured, measure, full, explicit)
 			if !valid {

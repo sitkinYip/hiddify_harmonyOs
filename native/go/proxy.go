@@ -87,6 +87,9 @@ func openWithSettings(fd int, content, node, dir, raw string) (*session, int) {
 	s.nodes.state.Selected, s.nodes.state.Active = selected, s.proxies.initial
 	s.nodes.engine = s.proxies
 	s.nodes.healthTarget = &s.stats.health
+	if options.PreferSameRegion || len(options.AutoRegions) > 0 {
+		s.stats.regionHint = s.nodes.regionHint
+	}
 	for i, out := range s.proxies.out {
 		if out == nil {
 			s.nodes.state.Delays[i] = -1
@@ -124,6 +127,8 @@ type proxySet struct {
 func startProxy(fd int, nodes []option.Outbound, dir string, options settings, selected int) (*session, int) {
 	offline := fd < 0 && fd != proxyOnlyFD
 	if offline {
+		// Offline tools may explicitly test any node. There is no default route.
+		options.AutoRegions, options.PreferSameRegion = nil, false
 		if options.usesProvider() {
 			if code := options.validateProvider(); code != ok {
 				return nil, code

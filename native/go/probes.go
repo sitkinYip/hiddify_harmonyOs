@@ -224,6 +224,7 @@ type batch struct {
 	plan                   *speedPlan
 	wake                   bool
 	confirmActive          bool
+	deferredMember         int // one-based fallback while testing the previous region
 	ctx                    context.Context
 	cancel                 context.CancelFunc
 	previous               status
@@ -241,6 +242,9 @@ type selection struct {
 }
 
 type controller struct {
+	regionBlocked  bool
+	regions        *regionChoice
+	rankScratch    []int
 	health         *nodeHealth
 	healthTarget   *atomic.Pointer[nodeHealth]
 	healthDecision bool
@@ -274,6 +278,7 @@ func (c *controller) run() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.setupKeepTopLocked()
+	c.refreshRegionsLocked()
 	c.resetHealthLocked()
 	c.recordInitialLocked()
 	if c.state.Selected < 0 || c.keep != nil || len(c.engine.rulePools) > 0 {
@@ -284,7 +289,7 @@ func (c *controller) run() {
 // Provider initialization runs in the upstream service. The UI polls status
 // while it is pending and can always stop without waiting for a test cycle.
 func (c *controller) probeReadyLocked(trigger switchTrigger) {
-	if c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst {
+	if c.keep == nil && len(c.engine.rulePools) == 0 && c.state.Selected < 0 && c.settings.AutoMode == config.DefaultProxyFirst && !c.regionBlocked {
 		return
 	}
 	// The shared exit can be waiting on an unreachable primary. Test only
@@ -333,6 +338,7 @@ func (c *controller) networkLocked() {
 		service.InterfaceUpdated(context.Background())
 	}
 	c.revision++
+	c.refreshRegionsLocked()
 	c.resetHealthLocked()
 	if c.keep != nil {
 		c.keep.settled = false
@@ -416,6 +422,7 @@ func (c *controller) beginLocked(op string, index int) *batch {
 
 func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *batch {
 	c.cancelLocked()
+	c.refreshRegionsLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &batch{ctx: ctx, cancel: cancel, index: index, manual: op == "select", speed: op == "speed", previous: c.state.clone(), done: make(chan int, 1)}
 	b.refresh = slices.Clone(c.refresh)
@@ -500,6 +507,13 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 		} else {
 			c.probeList(b, jobs, measureJitter)
 		}
+		if b.manual && b.index < 0 {
+			c.mu.Lock()
+			if c.job == b && !b.applied && b.deferredMember != 0 && !c.closed {
+				c.commitSelectionLocked(b, b.deferredMember-1)
+			}
+			c.mu.Unlock()
+		}
 		var samples map[int]transferSample
 		if index < 0 && (op == "auto" || op == "select") {
 			samples = c.checkTransfers(b)
@@ -513,10 +527,22 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 			if b.manual && b.applied && b.health != c.health {
 				c.seedHealthLocked()
 			}
-			if b.trigger == triggerHealth && c.state.Delays[c.state.Active] < 0 && c.engine.balance == nil {
+			if (b.trigger == triggerHealth || c.regions != nil) && c.state.Delays[c.state.Active] < 0 && c.engine.balance == nil {
 				c.chooseHealthyLocked()
 			}
 			c.updateRuleGroupsLocked()
+			if c.regionBlocked && c.state.Selected < 0 && c.engine.balance == nil {
+				if c.settings.AutoMode == config.DefaultProxyFirst {
+					for j, d := range c.rankedDelaysLocked() {
+						if d > 0 {
+							c.chooseLocked(j)
+							break
+						}
+					}
+				} else {
+					c.chooseHealthyLocked()
+				}
+			}
 		}
 		if !b.speed && b.revision == c.revision && c.state.Active >= 0 && c.state.Selected < 0 &&
 			c.engine.balance != nil && (!b.manual || b.applied) {
@@ -536,7 +562,8 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 
 func (c *controller) updateBalanceLocked(samples map[int]transferSample) {
 	group := c.engine.balance
-	history := c.settings.scoreHistory(c.visibleDelaysLocked(), c.jitters, samples)
+	delays := c.rankedDelaysLocked()
+	history := c.settings.scoreHistory(delays, c.jitters, samples)
 	if c.engine.secondary {
 		for i, out := range c.engine.out {
 			if out != nil {
@@ -544,7 +571,7 @@ func (c *controller) updateBalanceLocked(samples map[int]transferSample) {
 			}
 		}
 	}
-	winner, err := group.update(c.engine.out, history)
+	winner, err := group.updateRegional(c.engine.out, history, c.regions != nil)
 	if err != nil || (winner >= 0 && !c.routeLocked(winner, true)) {
 		c.state.Code = selectorFailed
 	}
@@ -675,8 +702,26 @@ func (c *controller) routeLocked(i int, balanced bool) bool {
 		c.engine.balance.forgetRecent(-1)
 	}
 	c.recordSwitchLocked(i, distributed)
+	c.regionBlocked = false
 	c.state.Active = i
 	c.state.Distributed = distributed
+	return true
+}
+
+func (c *controller) commitSelectionLocked(b *batch, i int) bool {
+	before := c.engine.selector.Selected("tcp").Tag()
+	old := selection{c.state.Selected, c.state.Active, before == balanceTag || before == chainBalanceTag, time.Now().Add(30 * time.Second)}
+	if !c.routeLocked(i, false) {
+		return false
+	}
+	c.autoSwitchedAt = time.Time{}
+	c.back = old
+	c.state.Selected = b.index
+	if c.state.Selected >= 0 || old.selected >= 0 || c.health == nil {
+		c.resetHealthLocked()
+	}
+	b.applied = true
+	b.done <- ok
 	return true
 }
 
@@ -715,24 +760,26 @@ func (c *controller) record(b *batch, i int, r result, failure switchReason) {
 		return
 	}
 	if b.manual && !b.applied {
-		if r.delay <= 0 {
+		if r.delay <= 0 || b.index < 0 && !c.regions.admits(i) {
 			return
 		}
-		before := c.engine.selector.Selected("tcp").Tag()
-		old := selection{state.Selected, state.Active, before == balanceTag || before == chainBalanceTag, time.Now().Add(30 * time.Second)}
-		if !c.routeLocked(i, false) {
+		if want := c.regions.preferred(state.Active); b.index < 0 && want != "" && c.regions.codes[i] != want &&
+			c.settings.AutoMode != config.DefaultProxyFirst {
+			if b.deferredMember == 0 || r.delay < state.Delays[b.deferredMember-1] {
+				b.deferredMember = i + 1
+			}
 			return
 		}
-		c.autoSwitchedAt = time.Time{}
-		c.back = old
-		state.Selected = b.index
-		if state.Selected >= 0 || old.selected >= 0 || c.health == nil {
-			c.resetHealthLocked()
+		if !c.commitSelectionLocked(b, i) {
+			return
 		}
-		b.applied = true
-		b.done <- ok
 	}
 	if state.Selected >= 0 || b.index >= 0 || c.settings.AutoMode == config.DefaultProxyFirst {
+		return
+	}
+	if c.regions != nil && (c.keep != nil || c.engine.balance != nil) {
+		// The final planner uses a region-filtered view. An early result
+		// must not briefly select an ineligible node before it runs.
 		return
 	}
 	if c.keep != nil {
@@ -758,12 +805,13 @@ func (c *controller) record(b *batch, i int, r result, failure switchReason) {
 		return
 	}
 	best := state.Active
-	for candidate, ms := range state.Delays {
-		if ms > 0 && (state.Delays[best] <= 0 || ms < state.Delays[best]) {
+	delays := c.regionDelaysLocked(state.Delays, true)
+	for candidate, ms := range delays {
+		if ms > 0 && (delays[best] <= 0 || ms < delays[best]) {
 			best = candidate
 		}
 	}
-	old := state.Delays[state.Active]
+	old := delays[state.Active]
 	// On later scans, wait for the working member's result before
 	// replacing it. On a cold start, use the first confirmed reply.
 	if old == -2 && b.previous.Delays[state.Active] > 0 {
@@ -774,7 +822,7 @@ func (c *controller) record(b *batch, i int, r result, failure switchReason) {
 	if old > 0 && c.settings.transferPlan().candidates > 0 {
 		return
 	}
-	if c.fasterLocked(old, state.Delays[best]) {
+	if c.fasterLocked(old, delays[best]) {
 		c.chooseLocked(best)
 	}
 }
@@ -928,7 +976,7 @@ func (c *controller) checkTransfers(b *batch) (samples map[int]transferSample) {
 		c.mu.Unlock()
 		return
 	}
-	indices := transferCandidates(c.visibleDelaysLocked(), c.state.Active, p.candidates)
+	indices := transferCandidates(c.rankedDelaysLocked(), c.state.Active, p.candidates)
 	if len(indices) == 0 {
 		c.mu.Unlock()
 		return
@@ -983,7 +1031,7 @@ func (c *controller) checkTransfers(b *batch) (samples map[int]transferSample) {
 		current := c.state.Active
 		hold := b.previous.Selected < 0 && current == b.previous.Active &&
 			b.previous.Delays[current] > 0 && c.stayingLocked()
-		best := chooseTransfer(c.visibleDelaysLocked(), current, samples, p.speed, hold, c.settings.ToleranceMs)
+		best := chooseTransfer(c.rankedDelaysLocked(), current, samples, p.speed, hold, c.settings.ToleranceMs)
 		b.pick = reasonTransfer
 		c.chooseLocked(best)
 	}

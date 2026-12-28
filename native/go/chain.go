@@ -109,8 +109,10 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 	if selected >= 0 && plan.blocked[selected] {
 		return plan, chainLoop
 	}
+	regions := s.regionChoice(len(nodes))
 	for i, node := range nodes {
-		if !plan.blocked[i] && (plan.preferred < 0 || s.preferFirst() && node.Tag == s.preferred) {
+		if !plan.blocked[i] && regions.admits(i) && (len(s.AutoRegions) == 0 || plan.keep == nil || plan.keep.eligible(i)) &&
+			(plan.preferred < 0 || s.preferFirst() && node.Tag == s.preferred) {
 			plan.preferred = i
 		}
 	}
@@ -118,8 +120,12 @@ func (s settings) planChain(nodes []option.Outbound, selected int) (chainPlan, i
 		plan.preferred = plan.keep.initial(plan.preferred)
 	}
 	if selected < 0 {
+		if plan.preferred < 0 && regions != nil && regions.allowed != nil {
+			return plan, regionUnavailable
+		}
 		plan.initial = plan.preferred
-		if !s.preferFirst() && s.BestIndex >= 0 && s.BestIndex < len(nodes) && !plan.blocked[s.BestIndex] &&
+		if (!s.preferFirst() || s.PreferSameRegion && s.ResumeRegion && s.AutoMode != config.DefaultProxyFirst) &&
+			s.BestIndex >= 0 && s.BestIndex < len(nodes) && regions.admits(s.BestIndex) && !plan.blocked[s.BestIndex] &&
 			(plan.keep == nil || plan.keep.eligible(s.BestIndex)) {
 			plan.initial = s.BestIndex
 		}
@@ -267,6 +273,10 @@ func (p chainPlan) build(ctx context.Context, nodes []option.Outbound, s setting
 		group.Tag, group.Lazy = balanceTag, false
 		result = append(result, group)
 		selection.Outbounds = append(selection.Outbounds, balanceTag)
+	}
+	if len(s.AutoRegions) > 0 && !s.Serverless {
+		selection.Outbounds = append(selection.Outbounds, regionBlockTag)
+		result = append(result, option.Outbound{Tag: regionBlockTag, Type: C.TypeBlock, Options: &option.StubOptions{}})
 	}
 	var hopJSON []byte
 	var expected, detour string
