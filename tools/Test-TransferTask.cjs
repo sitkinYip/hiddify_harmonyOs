@@ -18,7 +18,8 @@ function simulation() {
   const context = { applicationInfo: { name: 'test.local' } };
   const stopAgent = { kind: 'stop' };
   const s = { now: 0, starts: [], stops: [], actions: [], publications: [], cancelledAgents: [],
-    watchers: new Set(), logs: [], cancelled: 0, errors: [], progressAttempts: [] };
+    watchers: new Set(), paused: new Set(), active: new Set(), logs: [], cancelled: 0, errors: [], progressAttempts: [] };
+  const listeners = {continuousTaskCancel:s.watchers, continuousTaskSuspend:s.paused, continuousTaskActive:s.active};
   const failure = code => { throw Object.assign(new Error('PRIVATE'), { code }); };
   const tasks = {
     ContinuousTaskRequest: class {},
@@ -41,8 +42,8 @@ function simulation() {
       assert.equal(ctx, context);
       s.progress.push(progress);
     },
-    on(event, fn) { if (s.subscribeError) failure(401); s.watchers.add(fn); },
-    off(event, fn) { s.watchers.delete(fn); },
+    on(event, fn) { if (s.subscribeError || event === s.rejectListener) failure(401); listeners[event].add(fn); },
+    off(event, fn) { listeners[event].delete(fn); },
     async startBackgroundRunning(ctx, modes, agent) {
       const id = s.starts.push({ ctx, modes, agent });
       if (s.startGate) await s.startGate.promise;
@@ -80,11 +81,17 @@ function simulation() {
   const exports = {};
   new Function('exports', 'require', 'Date', js)(exports, name => modules[name], { now: () => s.now });
   s.task = new exports.TransferTask();
-  s.start = (withButton = true) => s.task.start(context, withButton ? stopAgent : undefined, () => { s.cancelled++; });
+  s.start = (withButton = true) => s.task.start(context, withButton ? stopAgent : undefined, reason => {
+    s.cancelled++;
+    s.reason = reason;
+  });
+  s.suspend = continuousTaskId => [...s.paused].forEach(fn => fn({continuousTaskId, suspendState:true, suspendReason:4}));
+  s.activate = id => [...s.active].forEach(fn => fn({id}));
   s.cancel = id => [...s.watchers].forEach(listener => listener({ id, reason: 1, detailedReason: 3 }));
   s.advance = (ms, up, down) => { s.now += ms; s.task.sample(up, down); };
   s.check = () => {
     assert.equal(s.watchers.size, 0);
+    assert.equal(s.paused.size + s.active.size, 0);
     assert.equal(s.actions.length, s.cancelledAgents.length);
     assert.ok(s.cancelledAgents.every(agent => agent.kind === 'home'));
     for (const action of s.actions) {
@@ -120,6 +127,82 @@ function simulation() {
 }
 
 (async () => {
+  for (const managed of [true, false]) {
+    const s = simulation();
+    if (managed) s.progress = [];
+    s.startGate = gate();
+    const starting = s.start();
+    await flush();
+    s.suspend(1);
+    s.activate(72);
+    s.startGate.release();
+    assert.equal(await starting, true);
+    const attempts = () => managed ? s.progress.length : s.publications.length;
+    const before = attempts();
+    assert.equal(s.task.awaitingForeground, true);
+    s.advance(5000, 1111, 2222);
+    await flush();
+    assert.equal(attempts(), before);
+    assert.equal(s.cancelled, 0);
+    assert.deepEqual(s.stops, []);
+    const stale = [...s.paused][0];
+    s.activate(1);
+    s.suspend(42);
+    assert.equal(s.task.awaitingForeground, false);
+    s.advance(6000, 3333, 4444);
+    await flush();
+    assert.equal(attempts(), before + 1);
+    assert.equal(s.starts.length, 1);
+    s.suspend(1);
+    await s.task.close();
+    assert.deepEqual(s.stops, [1]);
+    s.task.foreground();
+    assert.equal(await s.start(), true);
+    stale({continuousTaskId:2, suspendState:true, suspendReason:4});
+    assert.equal(s.task.awaitingForeground, false);
+    await s.task.close();
+    s.check();
+  }
+  {
+    const s = simulation();
+    assert.ok(await s.start());
+    s.updateGate = gate();
+    s.errors.push(1600007);
+    s.advance(4000, 100, 200);
+    await flush();
+    s.suspend(1);
+    s.updateGate.release();
+    await flush();
+    assert.equal(s.cancelled, 0);
+    assert.deepEqual(s.stops, []);
+    s.activate(1);
+    s.advance(4000, 1024, 4096);
+    await flush();
+    assert.equal(s.publications.at(-1).id, 901);
+    assert.equal(s.starts.length, 1);
+    await s.task.close();
+    s.check();
+  }
+  for (const [reason, detail, expected] of [[2,4,4], [2,12,12], [2,undefined,2], [1,3,0], [2,3,0]]) {
+    const s = simulation();
+    s.progress = [];
+    assert.ok(await s.start());
+    s.suspend(1);
+    for (const fn of s.watchers) fn({id:1, reason, detailedReason:detail});
+    await flush();
+    assert.equal(s.reason, expected);
+    assert.equal(s.task.awaitingForeground, expected !== 0);
+    assert.deepEqual(s.stops, []);
+    s.check();
+  }
+  for (const reject of ['continuousTaskActive', 'continuousTaskSuspend']) {
+    const s = simulation();
+    s.rejectListener = reject;
+    assert.ok(await s.start());
+    await s.task.close();
+    s.check();
+  }
+  console.log('PASS transfer suspension, original task activation, user/system cancellation and callback cleanup');
   {
     const s = simulation();
     s.progress = [];

@@ -30,7 +30,7 @@ function size(bytes: number): string {
 }
 
 export class TunnelNotice {
-  onRemoved?: () => void;
+  onRemoved?: (reason: number) => void;
   set style(value: NoticeStyle) {
     this.transfer.style = value;
   }
@@ -57,6 +57,10 @@ export class TunnelNotice {
   private owner?: common.UIAbilityContext;
   private taskActive: boolean = false;
 
+  foreground(): void {
+    this.transfer.foreground();
+  }
+
   enable(bundle: string, enabled: boolean, proxy: boolean = false, session: string = '',
     owner?: common.UIAbilityContext, onStop?: () => void, hold: boolean = false): Promise<void> {
     this.onStop = onStop;
@@ -65,7 +69,8 @@ export class TunnelNotice {
     if (!enabled || this.hiddenSession !== session) {
       this.hiddenSession = '';
     }
-    this.bundle = enabled && session && session !== this.hiddenSession ? bundle : '';
+    const deferred = !!this.owner && this.transfer.awaitingForeground;
+    this.bundle = enabled && !deferred && session && session !== this.hiddenSession ? bundle : '';
     this.proxy = proxy;
     this.session = session;
     this.last = 0;
@@ -74,13 +79,17 @@ export class TunnelNotice {
     return this.pending ?? Promise.resolve();
   }
 
-  private removed(event: string): void {
+  private removed(event: string, reason: number = 0): void {
     if (this.event !== event || !this.bundle || !this.session) {
       return;
     }
-    this.hiddenSession = this.session;
+    // A system cancellation blocks automatic retries until the next
+    // foreground visit. A dismissal stays hidden for this whole session.
+    if (reason === 0) {
+      this.hiddenSession = this.session;
+    }
     hilog.info(0, 'Hiddify', 'Notice hidden');
-    this.onRemoved?.();
+    this.onRemoved?.(reason);
     this.close();
   }
 
@@ -157,7 +166,7 @@ export class TunnelNotice {
         this.owner = undefined;
         const event = this.event;
         const started = await this.transfer.start(owner, this.hold ? undefined : this.stopAgent,
-          (): void => this.removed(event));
+          (reason: number): void => this.removed(event, reason));
         if (!this.bundle || this.session !== session) {
           return;
         }

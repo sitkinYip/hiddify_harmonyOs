@@ -62,6 +62,12 @@ assert.doesNotMatch(JSON.stringify(reload.rows), /PRIVATE_TEXT/);
 assert.deepEqual(journal.combinedLogs(reload.rows, [], {...setup, since:reload.rows[0].at}), []);
 reload.clear();
 assert.equal(memory.size, 0);
+for (const [reason, expected] of [[4,/速率过低/], [12,/进度更新超时/], [2,/系统已取消/], [0,/通知已移除/]]) {
+  reload.noticeLost(reason);
+  assert.match(reload.rows[0].message, expected);
+  assert.equal(reload.rows[0].level, 3);
+}
+reload.clear();
 memory.set(filename, '[{"code":-1,"at":2},{"code":1,"at":0,"message":"PRIVATE_TEXT"}]');
 const corrupt = new incidents.VpnIncidents();
 corrupt.open('/private');

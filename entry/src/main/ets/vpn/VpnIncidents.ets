@@ -10,10 +10,14 @@ const LABELS: string[] = [
   '无法监测应用进程', 'VPN 停止超时', 'VPN 停止失败', '本地代理启动超时', '已有 VPN 连接',
   '无法接收连接指令', '连接链式代理服务超时', 'VPN 扩展连接已中断',
   'VPN 扩展意外退出', 'VPN 扩展再次退出', 'VPN 恢复超时',
-  'VPN 扩展已重连，隧道验证通过'
+  'VPN 扩展已重连，隧道验证通过',
+  '系统已取消后台数据传输任务', '传输速率过低，系统已取消后台任务', '传输进度更新超时，系统已取消后台任务'
 ];
 const LIMIT = 16;
 const RECOVERED = 25;
+const TASK_CANCELLED = 26;
+const TASK_LOW_SPEED = 27;
+const TASK_STALE = 28;
 const SYSTEM_BASE = 100;
 // Append only. Keep in sync with vpnFaultKinds in native/go/journal.go.
 // LowMemory and MemoryLimit are legacy buckets. They cannot identify an
@@ -60,7 +64,8 @@ function memoryKB(value?: string | number): number | undefined {
 function event(item: Incident): SessionEvent {
   const recovery = item.code === RECOVERED;
   const system = item.code >= SYSTEM_BASE;
-  const warning = item.code === 0 || (item.code >= SYSTEM_BASE + VpnFault.MemoryWarning &&
+  const warning = item.code === 0 || (item.code >= TASK_CANCELLED && item.code <= TASK_STALE) ||
+    (item.code >= SYSTEM_BASE + VpnFault.MemoryWarning &&
     item.code <= SYSTEM_BASE + VpnFault.OtherWarning);
   const kind = system ? item.code : (recovery ? 1 : (warning ? 0 : 7));
   let message = system ? SYSTEM[item.code - SYSTEM_BASE] : LABELS[item.code];
@@ -111,8 +116,13 @@ export class VpnIncidents {
     this.add(code < 0 ? 1 : code);
   }
 
-  noticeLost(): void {
-    this.add(0);
+  noticeLost(reason: number = 0): void {
+    switch (reason) {
+      case 2: this.add(TASK_CANCELLED); break;
+      case 4: this.add(TASK_LOW_SPEED); break;
+      case 12: this.add(TASK_STALE); break;
+      default: this.add(0);
+    }
   }
 
   recovered(): void {

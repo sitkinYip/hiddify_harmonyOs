@@ -27,6 +27,7 @@ function hold() {
 // Keep the system-owned live view distinct from the app's regular status notice.
 // Exercise the actual TransferTask adapter, including callbacks before its start promise settles.
 const tasks = { starts: [], stops: [], updates: [], listeners: new Set(), current: undefined, overlaps: 0 };
+const lifecycle = {continuousTaskCancel:tasks.listeners, continuousTaskSuspend:new Set(), continuousTaskActive:new Set()};
 function dismissTask() {
   const id = tasks.current.continuousTaskId;
   tasks.current = undefined;
@@ -35,8 +36,8 @@ function dismissTask() {
 const api = {
   '@kit.BackgroundTasksKit': { backgroundTaskManager: {
     getAllContinuousTasks: async () => tasks.current ? [{...tasks.current, backgroundModes:['dataTransfer']}] : [],
-    on: (event, listener) => tasks.listeners.add(listener),
-    off: (event, listener) => tasks.listeners.delete(listener),
+    on: (event, listener) => lifecycle[event].add(listener),
+    off: (event, listener) => lifecycle[event].delete(listener),
     async startBackgroundRunning(ctx, modes, home) {
       if (active || tasks.current) tasks.overlaps++;
       const id = tasks.starts.push({ctx, modes, home});
@@ -323,7 +324,7 @@ console.log('PASS system shortcuts, widget ticket, stale sessions, foreground di
   const enableVpn = session => notice.enable('org.example', true, false, session, context);
   const checkClosed = () => {
     assert.equal(tasks.overlaps, 0);
-    assert.equal(tasks.listeners.size, 0);
+    for (const callbacks of Object.values(lifecycle)) assert.equal(callbacks.size, 0);
     assert.equal(tasks.current, undefined);
     assert.equal(active, false);
     assert.equal(events.size, 0);
@@ -545,4 +546,34 @@ console.log('PASS system shortcuts, widget ticket, stale sessions, foreground di
   await notice.close();
   checkClosed();
   console.log('PASS body taps only open EntryAbility, only the current explicit button disconnects');
+  const removed = [];
+  notice.onRemoved = reason => removed.push(reason);
+  for (const mode of ['suspend', 'system']) {
+    await enableVpn('os-' + mode);
+    const id = tasks.current.continuousTaskId;
+    const before = tasks.starts.length;
+    if (mode === 'suspend') {
+      for (const cb of lifecycle.continuousTaskSuspend) cb({continuousTaskId:id, suspendState:true, suspendReason:4});
+      assert.equal(tasks.current.continuousTaskId, id);
+      assert.deepEqual(removed, []);
+    } else {
+      tasks.current = undefined;
+      for (const cb of tasks.listeners) cb({id, reason:2, detailedReason:4});
+      assert.deepEqual(removed, [4]);
+    }
+    await notice.close();
+    checkClosed();
+    await enableVpn('automatic-' + mode);
+    notice.sample(9999, 1234);
+    await flush();
+    assert.equal(tasks.starts.length, before);
+    assert.equal(published.length, regularBefore);
+    await notice.close();
+    notice.foreground();
+    await enableVpn('os-' + mode);
+    assert.equal(tasks.starts.length, before + 1);
+    await notice.close();
+    checkClosed();
+  }
+  console.log('PASS no restart or duplicate notice after OS enforcement until owner returns');
 })().catch(err => { console.error(err); process.exitCode = 1; });

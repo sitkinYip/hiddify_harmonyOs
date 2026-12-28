@@ -11,7 +11,7 @@ import { excludedRoutes } from '../settings/TunnelOptions';
 import { TunnelStats } from './HttpsProbe';
 import { SessionNodes } from './NodeCommands';
 import { NetworkWatch } from './NetworkWatch';
-import { GoMemory, traceMemory, VpnMemory } from './VpnMemory';
+import { GoMemory, VpnMemory } from './VpnMemory';
 import { ruleApplications, SourceRules } from './SourceRules';
 import { OwnerWatch } from './VpnOwner';
 import { COMMAND, Signal, STATUS, TUN_ADDRESS, TUN_ADDRESS6, VPN_DNS, listen, notify, unlisten, validVpnId,
@@ -215,7 +215,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     if (!this.session || !this.ownerPid) {
       this.challenge = util.generateRandomUUID();
     }
-    this.memory.start(this.context.getApplicationContext());
+    this.memory.start(this.context.getApplicationContext(), this.context.filesDir);
     this.pending = this.subscribe();
   }
 
@@ -804,7 +804,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       const counters = JSON.parse(data) as CoreStats;
-      traceMemory(counters);
+      this.memory.sample(counters);
       // Limited to early kernel-stack samples. Never log a tuple, route,
       // node, application name, UID or network identifier.
       if (this.kernelSamples > 0) {

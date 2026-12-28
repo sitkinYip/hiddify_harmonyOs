@@ -25,10 +25,13 @@ function matchesTask(item: backgroundTaskManager.ContinuousTaskInfo, ticket: Tra
 
 interface TransferRun {
   context: common.UIAbilityContext;
-  onCancel: () => void;
+  onCancel: (reason: number) => void;
   stopAgent?: WantAgent;
   homeAgent?: WantAgent;
   listener?: (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void;
+  suspend?: (info: backgroundTaskManager.ContinuousTaskSuspendInfo) => void;
+  active?: (info: backgroundTaskManager.ContinuousTaskActiveInfo) => void;
+  suspended?: boolean;
   ticket?: TransferTicket;
   ready?: Promise<boolean>;
   pending?: Promise<boolean>;
@@ -67,12 +70,23 @@ export function noticeTitle(mode: string, tx: number, rx: number, style?: Notice
 // corresponding notification. A swipe must never create a replacement.
 export class TransferTask {
   style?: NoticeStyle;
+  // A recovered extension can have a new session ID while the owner has
+  // stayed in the background. That must not override an OS suspension.
+  private deferred: boolean = false;
   private current?: TransferRun;
   private pendingStop?: TransferTicket;
   private closing: Promise<void> = Promise.resolve();
 
+  get awaitingForeground(): boolean {
+    return this.deferred;
+  }
+
+  foreground(): void {
+    this.deferred = false;
+  }
+
   async start(context: common.UIAbilityContext, stopAgent: WantAgent | undefined,
-    onCancel: () => void): Promise<boolean> {
+    onCancel: (reason: number) => void): Promise<boolean> {
     if (this.current?.ready) {
       return this.current.ready;
     }
@@ -91,7 +105,7 @@ export class TransferTask {
       if (run.releaseFailed) {
         // A task which failed both its first update and stop can still own
         // the system notification. Do not publish a second one over it.
-        run.onCancel();
+        run.onCancel(0);
       }
     }
     return started && this.current === run;
@@ -116,23 +130,61 @@ export class TransferTask {
       if (this.current !== run) {
         return false;
       }
-      // A dismissal can arrive before the OS returns the task ID.
-      const early: backgroundTaskManager.ContinuousTaskCancelInfo[] = [];
-      const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+      // All three events can arrive before the start promise returns the ID.
+      const early: Array<() => void> = [];
+      const dispatch = (id: number, apply: () => void): void => {
         if (this.current !== run) {
           return;
         }
         if (!run.ticket) {
-          early.push(info);
-        } else if (run.ticket.continuousTaskId === undefined || info.id === run.ticket.continuousTaskId) {
-          hilog.info(0, 'Hiddify', 'Transfer task cancelled code=%{public}d', info.detailedReason ?? info.reason);
+          early.push((): void => dispatch(id, apply));
+        } else if (run.ticket.continuousTaskId === undefined || id === run.ticket.continuousTaskId) {
+          apply();
+        }
+      };
+      const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+        dispatch(info.id, (): void => {
+          const detail = info.detailedReason ?? 0;
+          hilog.warn(0, 'Hiddify', 'Transfer task cancelled reason=%{public}d detail=%{public}d', info.reason, detail);
+          // A user dismissal (1/3) or ambiguous cancellation stays hidden.
+          const system = info.reason === 2 && detail !== 3;
+          this.deferred = system;
           // The OS has already stopped this task. Never stop a subsequent task on its behalf.
           run.ticket = undefined;
-          this.cancelled(run);
-        }
+          this.cancelled(run, system ? (detail === 4 || detail === 12 ? detail : 2) : 0);
+        });
       };
       backgroundTaskManager.on('continuousTaskCancel', listener);
       run.listener = listener;
+      // Register activation first so a partial registration cannot leave
+      // an unresumable suspended task. No progress updates while suspended.
+      const activate = (info: backgroundTaskManager.ContinuousTaskActiveInfo): void => {
+        dispatch(info.id, (): void => {
+          if (run.suspended) {
+            run.suspended = false;
+            this.deferred = false;
+            run.last = undefined;
+            hilog.warn(0, 'Hiddify', 'Transfer task resumed');
+          }
+        });
+      };
+      const suspend = (info: backgroundTaskManager.ContinuousTaskSuspendInfo): void => {
+        dispatch(info.continuousTaskId, (): void => {
+          if (info.suspendState && !run.suspended) {
+            run.suspended = true;
+            this.deferred = true;
+            hilog.warn(0, 'Hiddify', 'Transfer task suspended reason=%{public}d', info.suspendReason);
+          }
+        });
+      };
+      try {
+        backgroundTaskManager.on('continuousTaskActive', activate);
+        run.active = activate;
+        backgroundTaskManager.on('continuousTaskSuspend', suspend);
+        run.suspend = suspend;
+      } catch {
+        hilog.warn(0, 'Hiddify', 'Transfer suspension callbacks unavailable');
+      }
       if (managed) {
         // A separate default notification can arrive after a short-lived
         // task has stopped. Supply the speed view in the start request.
@@ -148,14 +200,15 @@ export class TransferTask {
         const ticket = await backgroundTaskManager.startBackgroundRunning(run.context, ['dataTransfer'], run.homeAgent);
         run.ticket = { notificationId: ticket.notificationId, continuousTaskId: ticket.continuousTaskId };
       }
-      for (const info of early) {
-        listener(info);
+      for (const apply of early) {
+        apply();
       }
+      early.length = 0;
       if (this.current !== run || !run.ticket ||
         !Number.isInteger(managed ? run.ticket.continuousTaskId : run.ticket.notificationId)) {
         return false;
       }
-      const ok = managed || await this.update(run, run.up, run.down, 0, 0);
+      const ok = managed || run.suspended || await this.update(run, run.up, run.down, 0, 0);
       if (ok && this.current === run) {
         hilog.info(0, 'Hiddify', 'Transfer task started');
         this.checkTask(run);
@@ -187,7 +240,7 @@ export class TransferTask {
 
   sample(up: number, down: number): void {
     const run = this.current;
-    if (!run || !Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) {
+    if (!run || run.suspended || !Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) {
       return;
     }
     const now = Date.now();
@@ -213,7 +266,7 @@ export class TransferTask {
     run.pending = this.update(run, up, down, tx, rx);
     run.pending.then((ok: boolean): void => {
       run.pending = undefined;
-      if (!ok) {
+      if (!ok && !run.suspended) {
         this.cancelled(run);
       }
     });
@@ -292,6 +345,11 @@ export class TransferTask {
     } catch (err) {
       const code = (err as BusinessError).code ?? 0;
       hilog.warn(0, 'Hiddify', 'Transfer task update failed code=%{public}d', code);
+      // An in-flight legacy template update may lose its notification
+      // while the OS is suspending the task. Wait for activation/cancel.
+      if (run.suspended) {
+        return true;
+      }
       if (code === 401 && run.stopAgent && this.current === run) {
         // Some system templates reject action buttons. Keep the same task and ID.
         run.stopAgent = undefined;
@@ -312,11 +370,11 @@ export class TransferTask {
     }
   }
 
-  private cancelled(run: TransferRun): void {
+  private cancelled(run: TransferRun, reason: number = 0): void {
     if (this.current === run) {
       this.close();
       try {
-        run.onCancel();
+        run.onCancel(reason);
       } catch {
         hilog.warn(0, 'Hiddify', 'Transfer task cancellation callback failed');
       }
@@ -341,8 +399,7 @@ export class TransferTask {
       const tasks = await backgroundTaskManager.getAllContinuousTasks(context, true);
       const old = tasks.find((item: backgroundTaskManager.ContinuousTaskInfo): boolean => matchesTask(item, ticket));
       if (old) {
-        const stopped: Promise<void> = backgroundTaskManager.stopBackgroundRunning(context, old.continuousTaskId);
-        await stopped;
+        await backgroundTaskManager.stopBackgroundRunning(context, old.continuousTaskId);
       }
       this.pendingStop = undefined;
       return true;
@@ -354,6 +411,20 @@ export class TransferTask {
 
   private async release(run: TransferRun): Promise<void> {
     await run.pending;
+    if (run.suspend) {
+      try {
+        backgroundTaskManager.off('continuousTaskSuspend', run.suspend);
+      } catch {
+        hilog.warn(0, 'Hiddify', 'Transfer suspend unsubscribe failed');
+      }
+    }
+    if (run.active) {
+      try {
+        backgroundTaskManager.off('continuousTaskActive', run.active);
+      } catch {
+        hilog.warn(0, 'Hiddify', 'Transfer activation unsubscribe failed');
+      }
+    }
     if (run.listener) {
       try {
         backgroundTaskManager.off('continuousTaskCancel', run.listener);
@@ -365,8 +436,7 @@ export class TransferTask {
       try {
         if (run.ticket.continuousTaskId !== undefined) {
           const taskId: number = run.ticket.continuousTaskId;
-          const stopped: Promise<void> = backgroundTaskManager.stopBackgroundRunning(run.context, taskId);
-          await stopped;
+          await backgroundTaskManager.stopBackgroundRunning(run.context, taskId);
         } else {
           // The single-task overload may omit the task ID on older systems.
           await backgroundTaskManager.stopBackgroundRunning(run.context);
