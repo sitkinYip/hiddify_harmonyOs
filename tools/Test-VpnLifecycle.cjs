@@ -41,8 +41,8 @@ function simulation(options = {}) {
       register(cb) { cb(); },
       unregister(cb) { for (const key of Object.keys(network)) delete network[key]; cb(); }
     }),
-    getDefaultNetSync: () => ({ netId: api.uplink }),
-    getNetCapabilitiesSync: () => ({ bearerTypes: [api.uplink === 11 ? 1 : 0] })
+    getDefaultNet: async () => ({ netId: api.uplink }),
+    getNetCapabilities: async () => ({ bearerTypes: [api.uplink === 11 ? 1 : 0] })
   };
   api.network = id => {
     const old = api.uplink;
@@ -329,6 +329,12 @@ function simulation(options = {}) {
   };
   const log = (...args) => queueMicrotask(() => rejectLeak(args));
   const mocks = {
+    './VpnLiveness': {
+      VpnPresence: { Unknown: 0, Alive: 1, Absent: 2 },
+      markVpnLive: (_, session) => { api.live = session; api.gone = false; },
+      clearVpnLive: (_, session) => { if (api.live === session) api.live = ''; },
+      inspectVpn: async (_, session) => api.live === session ? (api.gone ? 2 : 1) : 0
+    },
     '@kit.AbilityKit': { appManager: {
       getRunningProcessInformation: async () => api.alive ? [{ pid: 123 }] : [{ pid: 456 }]
     } },
@@ -437,6 +443,19 @@ function simulation(options = {}) {
   };
   api.removed = () => load('./VpnChannel').stopVpnOnExit(app);
   api.kill = () => peerClosed();
+  api.killExtension = () => {
+    const channel = load('./VpnChannel');
+    for (const sub of listeners.keys()) {
+      if (sub.events.includes(channel.COMMAND)) listeners.delete(sub);
+    }
+    extension.phase = channel.Signal.Closed;
+    extension = undefined;
+    peerClosed = () => {};
+    api.gone = true;
+    api.destroyed++;
+    api.stopped++;
+    api.fd = undefined;
+  };
   api.revoke = () => extension.onDestroy();
   return api;
 }
@@ -1569,13 +1588,113 @@ async function guardTests() {
     assert.equal(app.signals.at(-1), 'Stop');
     assert.equal(app.destroyed, 1);
   });
-  await check('heartbeat failure still releases a VPN without protection', {}, async app => {
+  await check('a lost status channel cannot tear down a healthy VPN', {}, async app => {
     app.dropStatus = true;
     await app.advance(45000);
-    app.expect('Failed');
-    assert.equal(app.destroyed, 1);
+    app.expect('Unconfirmed');
+    assert.equal(app.destroyed, 0);
     assert.ok(!app.signals.includes('Fault'));
-    assert.ok(!app.states.includes('Unconfirmed'));
+    assert.ok(!app.signals.includes('Stop'));
+    app.staleSample();
+    app.expect('Unconfirmed');
+    app.dropStatus = false;
+    await app.advance(10000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+    assert.equal(app.probes, 4);
+  });
+  await check('confirmed extension loss after a status outage still recovers once', {}, async app => {
+    app.dropStatus = true;
+    await app.advance(45000);
+    app.expect('Unconfirmed');
+    const old = app.requested.session;
+    app.killExtension();
+    app.dropStatus = false;
+    await app.advance(7500);
+    app.expect('Connected');
+    assert.notEqual(app.requested.session, old);
+    assert.equal(app.probes, 4);
+    assert.equal(app.sockets, 2);
+    assert.equal(app.extensionStops || 0, 0);
+    app.killExtension();
+    await app.advance(12000);
+    app.expect('Failed');
+    assert.equal(app.sockets, 2);
+  });
+  for (const action of ['disconnect', 'remove', 'revoke', 'guard']) {
+    await check('no recovery from unconfirmed status after ' + action,
+      { settings: { killSwitch: action === 'guard' } }, async app => {
+        app.dropStatus = true;
+        await app.advance(45000);
+        app.expect('Unconfirmed');
+        // Observe one absence, then interrupt the 1.3 s confirmation window.
+        if (action === 'revoke') app.gone = true;
+        else app.killExtension();
+        await app.advance(4900);
+        if (action === 'disconnect') await app.ui.disconnect();
+        if (action === 'remove') {
+          app.removed();
+          app.ui.detach();
+        }
+        if (action === 'revoke') {
+          app.revoke();
+          await app.advance(0);
+          assert.equal(app.live, '');
+        }
+        app.dropStatus = false;
+        await app.advance(50000);
+        assert.equal(app.sockets, 1);
+        assert.equal(app.states.filter(s => s === 'Starting').length, 1);
+        if (action === 'guard') app.expect('Unconfirmed');
+        if (action === 'disconnect') app.expect('Idle');
+      });
+  }
+  for (const card of [false, true]) {
+    await check('recover only one confirmed extension loss, card=' + card,
+      {card, settings: {notify: true}}, async app => {
+        const old = app.requested.session;
+        app.killExtension();
+        if (card) app.lostPeer();
+        await app.advance(7500);
+        app.expect('Connected');
+        assert.notEqual(app.requested.session, old);
+        assert.equal(app.sockets, 2);
+        assert.equal(app.probes, 4);
+        assert.equal(app.notifying, true);
+        assert.equal(app.extensionStops || 0, 0);
+        app.killExtension();
+        await app.advance(50000);
+        app.expect('Failed');
+        assert.equal(app.sockets, 2);
+        assert.equal(app.notifying, false);
+      });
+  }
+  await check('process list catches up after the kernel closes a socket', {card:true}, async app => {
+    app.killExtension();
+    app.gone = false;
+    app.lostPeer();
+    await app.advance(500);
+    app.gone = true;
+    await app.advance(12000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 2);
+  });
+  await check('explicit disconnect during death confirmation wins', {}, async app => {
+    app.killExtension();
+    await app.advance(4900);
+    await app.ui.disconnect();
+    await app.advance(50000);
+    app.expect('Idle');
+    assert.equal(app.sockets, 1);
+  });
+  await check('single missing PID cannot trigger a new tunnel', {}, async app => {
+    app.dropStatus = true;
+    app.gone = true;
+    await app.advance(4800);
+    app.gone = app.dropStatus = false;
+    await app.advance(10000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
   });
   for (const reason of ['deny', 'createFailure']) {
     await check('no protection before the system grants a TUN: ' + reason,

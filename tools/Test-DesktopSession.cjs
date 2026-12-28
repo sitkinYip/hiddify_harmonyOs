@@ -124,6 +124,7 @@ function fixture() {
     '../settings/SettingsStore': {loadSettings: async () => f.config},
     '../vpn/VpnController': {VpnController: Controller, VpnState},
     '../profiles/ProfileInputs': {receiveProfileWant() {}},
+    '../notifications/TransferTask': {receiveTransferTap: want => want.action === 'hdy.open.current'},
     '../vpn/VpnChannel': {stopVpnOnExit() { f.exits++; }}
   };
   const storage = f.storage = new Map();
@@ -595,6 +596,8 @@ async function shortcutStaysForeground() {
       ability.onForeground();
       assert.equal(f.takeSystemAction()?.op, op);
       assert.equal(f.takeSystemAction(), undefined, 'each shortcut is dispatched once');
+      ability.onNewWant({...want, action:'hdy.open.current'}, shortcut);
+      assert.equal(f.takeSystemAction(), undefined, 'a notification tap cannot also run a shortcut');
       assert.deepEqual(f.calls, [], 'only the foreground page executes the queued action');
       for (const state of states) f.controller.emit(state);
       await tick();

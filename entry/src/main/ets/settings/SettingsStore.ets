@@ -302,7 +302,7 @@ export function defaultSettings(): AppSettings {
     cnDirect: true, routeRegion: 'cn', ruleOrder: BUILTIN_ROUTES.slice(),
     systemDirect: false, blockAds: false, blockQuic: true, ruleSets: [], ruleUpdateHours: 120,
     testUrl: 'https://cp.cloudflare.com/generate_204',
-    timeoutMs: 5000, intervalSec: 600, toleranceMs: 50, concurrency: 4,
+    timeoutMs: 5000, intervalSec: 600, toleranceMs: 30, concurrency: 4,
     // Keep 'lan' for the existing bypass preference. Android's LAN row is sharing.
     quickItems: ['mode', 'share', 'extra', 'unblocker']
   };

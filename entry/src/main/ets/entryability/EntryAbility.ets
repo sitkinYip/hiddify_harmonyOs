@@ -22,6 +22,7 @@ import { stopVpnOnExit } from '../vpn/VpnChannel';
 import { CatalogStore } from '../settings/AppCatalog';
 import { receiveProfileWant } from '../profiles/ProfileInputs';
 import { receiveSystemAction } from '../switchform/SystemActions';
+import { receiveTransferTap } from '../notifications/TransferTask';
 import { cardCommand, desktopSession } from '../switchform/DesktopSession';
 import { rpc } from '@kit.IPCKit';
 
@@ -72,7 +73,7 @@ export default class EntryAbility extends UIAbility {
   };
 
   private acceptWant(want: Want, launch: AbilityConstant.LaunchParam): void {
-    if (!receiveSystemAction(this.context, want, launch)) {
+    if (!receiveTransferTap(want) && !receiveSystemAction(this.context, want, launch)) {
       receiveProfileWant(want);
     }
   }

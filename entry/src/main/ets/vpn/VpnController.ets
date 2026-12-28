@@ -11,6 +11,7 @@ import { NodeClient } from './NodeCommands';
 import { LocalProxy } from './LocalProxy';
 import { onProxyExit } from './VpnChannel';
 import { holdOwner, releaseOwner } from './VpnOwner';
+import { clearVpnLive, inspectVpn, VpnPresence } from './VpnLiveness';
 import { COMMAND, Signal, STATUS, listen, notify, unlisten, validVpnId, vpnWant } from './VpnChannel';
 
 export interface CardStartup {
@@ -114,6 +115,10 @@ export class VpnController {
   private reloadRetry: number = -1;
   private awaitingBlock: boolean = false;
   private unanswered: number = 0;
+  private processWatch: number = -1;
+  private lastReply: number = 0;
+  private confirmedPeer: boolean = false;
+  private retriedExit: boolean = false;
 
   constructor(onChange: (state: VpnState, detail: string) => void, onStats?: (up: number, down: number) => void) {
     this.onChange = onChange;
@@ -190,6 +195,14 @@ export class VpnController {
     if (!this.canStart()) {
       return;
     }
+    this.retriedExit = false;
+    await this.startSession(card);
+  }
+
+  private async startSession(card?: CardStartup): Promise<void> {
+    if (!this.canStart()) {
+      return;
+    }
     if (!this.subscriber) {
       this.change(VpnState.Failed, '连接服务尚未就绪，请稍后重试');
       return;
@@ -209,11 +222,11 @@ export class VpnController {
     const fromCard = card !== undefined;
     this.preparing = true;
     this.cardStart = card;
-    this.change(VpnState.Starting);
+    this.change(VpnState.Starting, this.retriedExit ? 'VPN 扩展已退出，正在重新连接' : '');
     // A headless card has no authorization page or cancel button. A late
     // grant must never revive a request after this deadline.
-    this.deadline = setTimeout(() => this.requestStop(fromCard ?
-      '卡片启动超时，请在应用内确认 VPN 授权' : '等待 VPN 授权超时，请重试'), fromCard ? 15000 : 180000);
+    this.deadline = setTimeout(() => this.requestStop(this.retriedExit ? 'VPN 恢复超时，请手动连接' :
+      (fromCard ? '卡片启动超时，请在应用内确认 VPN 授权' : '等待 VPN 授权超时，请重试')), fromCard ? 15000 : 180000);
     try {
       const owner = holdOwner(this.filesDir, session, (): void => this.verifyPeer(session));
       if (card?.notify) {
@@ -532,6 +545,7 @@ export class VpnController {
     if (id !== this.session) {
       return;
     }
+    this.lastReply = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
     if (phase === Signal.PeerAck) {
       if (this.peerMarker && message.parameters?.['detail'] === this.peerMarker) {
         clearTimeout(this.peerCheck);
@@ -551,6 +565,12 @@ export class VpnController {
       }
     }
     this.unanswered = 0;
+    if (ready && this.state === VpnState.Unconfirmed && !this.awaitingBlock && !this.guard) {
+      // Re-establish the full applied policy and verify HTTPS before reporting
+      // a recovered tunnel. A delayed traffic sample cannot reconnect the UI.
+      this.checkingStart = false;
+      this.change(VpnState.Starting, '正在验证隧道');
+    }
     if (phase === Signal.NodeResult) {
       this.nodes.receive(message.parameters?.['detail'] as string);
     } else if (phase === Signal.Network) {
@@ -719,7 +739,7 @@ export class VpnController {
     if (revision < 0) {
       this.change(VpnState.Connected, '网络已断开，等待恢复');
     } else {
-      this.change(VpnState.Connected, '网络已切换，正在验证连接');
+      this.change(VpnState.Connected, '正在验证网络连接');
       this.scheduleCheck(1200, 0);
     }
   }
@@ -808,11 +828,75 @@ export class VpnController {
       notify(this.bundle, COMMAND, id, Signal.Verified);
     }
     this.change(VpnState.Connected, detail || partial);
+    this.monitorProcess(id);
     this.watchExtension();
     if (detail || partial) {
       this.scheduleCheck(2500, 1);
     }
     this.flushChanges();
+  }
+
+  // A dead extension cannot send a final event. Use the existing stream of
+  // traffic samples as a cheap liveness signal, including on headless cards.
+  // Establish a PID baseline while healthy, and only poll again during silence.
+  private monitorProcess(id: string): void {
+    clearInterval(this.processWatch);
+    const timer = setInterval((): void => {
+      if (timer === this.processWatch && this.canRecoverExit(id) &&
+        (!this.confirmedPeer || systemDateTime.getUptime(systemDateTime.TimeType.STARTUP) - this.lastReply >= 4000)) {
+        this.checkProcess(id);
+      }
+    }, 4500);
+    this.processWatch = timer;
+    this.checkProcess(id);
+  }
+
+  private async checkProcess(id: string): Promise<void> {
+    const last = this.lastReply;
+    const status = await inspectVpn(this.filesDir, id, this.bundle);
+    if (!this.canRecoverExit(id)) {
+      return;
+    }
+    if (status === VpnPresence.Alive) {
+      if (!this.confirmedPeer) {
+        hilog.info(0, 'Hiddify', 'VPN extension process observed');
+      }
+      this.confirmedPeer = true;
+    } else if (status === VpnPresence.Absent && last === this.lastReply) {
+      this.query();
+      setTimeout(() => this.confirmExit(id, last), 1300);
+    }
+  }
+
+  private canRecoverExit(id: string): boolean {
+    // Missing replies can precede an actual process death. Keep the PID
+    // checks running for that session, but never retry a pending VPN block.
+    const eligible = this.state === VpnState.Connected || (this.state === VpnState.Unconfirmed && !this.guard);
+    return !!id && this.session === id && eligible && !this.local && !!this.context &&
+      !this.awaitingBlock && !this.waitingReload && !this.restartSession && !this.proxyMode?.();
+  }
+
+  private async confirmExit(id: string, last: number): Promise<void> {
+    if (!this.canRecoverExit(id) || last !== this.lastReply) {
+      return;
+    }
+    const status = await inspectVpn(this.filesDir, id, this.bundle);
+    if (status !== VpnPresence.Absent || last !== this.lastReply || !this.canRecoverExit(id)) {
+      return;
+    }
+    const policy: CardStartup = { notify: this.notifyEnabled, killSwitch: this.guard, hold: this.noticeHold };
+    // Never stop a different extension that might be starting. The OS already
+    // released this process's TUN. Recovery is bounded to once per user start.
+    hilog.warn(0, 'Hiddify', 'VPN extension exited unexpectedly retry=%{public}d', this.retriedExit ? 0 : 1);
+    this.clearSession();
+    if (this.retriedExit) {
+      this.change(VpnState.Failed, 'VPN 扩展再次退出，请手动连接');
+      return;
+    }
+    this.incidents.failure('VPN 扩展意外退出');
+    this.retriedExit = true;
+    this.state = VpnState.Idle;
+    this.startSession(policy);
   }
 
   // Background pages have no periodic heartbeat. A peer close can also
@@ -821,6 +905,11 @@ export class VpnController {
   private verifyPeer(session: string, retry: boolean = false): void {
     if (!session || this.session !== session || this.state === VpnState.Stopping) {
       return;
+    }
+    // Kernel peer closure can precede removal from the application process
+    // list. Re-sample during the second challenge as well.
+    if (this.canRecoverExit(session)) {
+      this.checkProcess(session);
     }
     clearTimeout(this.peerCheck);
     this.peerMarker = util.generateRandomUUID();
@@ -843,17 +932,29 @@ export class VpnController {
     if (!this.foreground) {
       return;
     }
-    this.heartbeat = setInterval(() => {
+    const session = this.session;
+    const timer = setInterval(() => {
+      if (timer !== this.heartbeat || session !== this.session || !this.foreground) {
+        return;
+      }
       // A suspended UI may resume after minutes. Count unanswered requests
       // rather than stopping a healthy tunnel based on elapsed wall time.
       if (this.unanswered >= 3 && this.state !== VpnState.Unconfirmed) {
         hilog.warn(0, 'Hiddify', 'Heartbeat missed three replies');
-        this.requestStop('VPN 扩展无响应，请重试');
+        if (!this.guard && this.state === VpnState.Connected) {
+          this.cancelCheck();
+          this.nodes.close();
+          this.change(VpnState.Unconfirmed, 'VPN 扩展无响应，请检查系统 VPN 状态');
+          this.query();
+        } else {
+          this.requestStop('VPN 扩展无响应，请重试');
+        }
       } else {
         this.unanswered = Math.min(3, this.unanswered + 1);
         this.requestStatus();
       }
     }, 10000);
+    this.heartbeat = timer;
   }
 
   private query(marker: string = ''): void {
@@ -1086,8 +1187,13 @@ export class VpnController {
     this.notifyEnabled = false;
     this.providerOffer = '';
     if (release && this.session) {
+      clearVpnLive(this.filesDir, this.session);
       releaseOwner(this.session);
     }
+    clearInterval(this.processWatch);
+    this.processWatch = -1;
+    this.confirmedPeer = false;
+    this.lastReply = 0;
     this.onStats?.(0, 0);
     clearTimeout(this.peerCheck);
     this.peerMarker = '';

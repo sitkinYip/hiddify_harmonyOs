@@ -7,7 +7,7 @@ export class NetworkWatch {
   private listener?: connection.NetConnection;
   private timer: number = -1;
   private current: number = -1;
-  private lost: boolean = false;
+  private revision: number = 0;
   private stopped: boolean = false;
   private changed: (online: boolean) => void;
 
@@ -16,17 +16,15 @@ export class NetworkWatch {
   }
 
   start(): void {
-    this.inspect();
+    if (this.stopped || this.listener) {
+      return;
+    }
+    this.inspect(this.revision);
     try {
       const listener = connection.createNetConnection();
       this.listener = listener;
       listener.on('netAvailable', () => this.schedule());
-      listener.on('netLost', (net: connection.NetHandle) => {
-        if (net.netId === this.current) {
-          this.lost = true;
-        }
-        this.schedule();
-      });
+      listener.on('netLost', () => this.schedule());
       listener.on('netUnavailable', () => this.schedule());
       listener.register((err) => {
         if (err) {
@@ -59,38 +57,69 @@ export class NetworkWatch {
     }
   }
 
-  private schedule(): void {
+  // A loss notification can arrive after the same Wi-Fi is already back.
+  // Coalesce hints, then verify the system default twice before resetting
+  // DNS and asking the automatic selector to re-test the current route.
+  private schedule(candidate: number = -1, retry: number = 0): void {
     if (this.stopped) {
       return;
     }
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.inspect(), 600);
+    const revision = ++this.revision;
+    this.timer = setTimeout(() => this.inspect(revision, candidate, retry), retry === 0 ? 250 : 550);
   }
 
-  private inspect(): void {
-    if (this.stopped) {
+  private async inspect(revision: number, candidate: number = -1, retry: number = 0): Promise<void> {
+    if (this.stopped || revision !== this.revision) {
       return;
     }
+    let net: connection.NetHandle | undefined = undefined;
     try {
-      const net = connection.getDefaultNetSync();
-      const previous = this.current;
-      const wasLost = this.lost;
-      this.current = net.netId;
-      this.lost = false;
-      if (previous === -1 || (previous === this.current && !wasLost)) {
-        return;
-      }
-      const online = this.current > 0;
-      hilog.info(0, 'Hiddify', 'Uplink changed bearer=%{public}s', online ? this.bearer(net) : 'offline');
-      this.changed(online);
+      net = await connection.getDefaultNet();
     } catch {
       // An unavailable service is not evidence of losing connectivity.
     }
+    if (this.stopped) {
+      return;
+    }
+    if (!net || !Number.isInteger(net.netId) || net.netId < 0) {
+      if (retry < 3 && revision === this.revision) {
+        this.schedule(-1, retry + 1);
+      }
+      return;
+    }
+    // The initial read may complete after register(). It can establish a
+    // baseline but cannot replace a newer one or emit a handoff.
+    if (this.current < 0) {
+      this.current = net.netId;
+      return;
+    }
+    if (revision !== this.revision) {
+      return;
+    }
+    if (net.netId === this.current) {
+      // netLost can precede the system default actually being cleared.
+      if (retry === 0) {
+        this.schedule(this.current, 1);
+      }
+      return;
+    }
+    if (net.netId !== candidate) {
+      if (retry < 3) {
+        this.schedule(net.netId, retry + 1);
+      }
+      return;
+    }
+    this.current = net.netId;
+    const online = this.current > 0;
+    this.changed(online);
+    const bearer = online ? await this.bearer(net) : 'offline';
+    hilog.info(0, 'Hiddify', 'Uplink changed bearer=%{public}s', bearer);
   }
 
-  private bearer(net: connection.NetHandle): string {
+  private async bearer(net: connection.NetHandle): Promise<string> {
     try {
-      const types = connection.getNetCapabilitiesSync(net).bearerTypes;
+      const types = (await connection.getNetCapabilities(net)).bearerTypes;
       if (types.includes(connection.NetBearType.BEARER_WIFI)) {
         return 'wifi';
       }

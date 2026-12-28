@@ -1,5 +1,6 @@
 import { Want } from '@kit.AbilityKit';
-import { util } from '@kit.ArkTS';
+import { process, util } from '@kit.ArkTS';
+import { clearVpnLive, markVpnLive } from './VpnLiveness';
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -688,6 +689,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       this.nodes = new SessionNodes(store, profile, () => this.close('节点切换未能保存，请重新连接'));
       this.lastLogin = '';
       this.checkLogin = !!profile.hasVpnLogin;
+      markVpnLive(this.context.filesDir, this.session, process.pid);
       this.phase = Signal.Ready;
       if (!this.watching) {
         this.network.start();
@@ -914,6 +916,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       }
       return;
     }
+    clearVpnLive(this.context.filesDir, this.session);
     this.network.stop();
     this.phase = Signal.Closing;
     this.report();

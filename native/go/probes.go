@@ -219,6 +219,7 @@ func (c *controller) manualTransfer(b *batch, i int, download bool) {
 type batch struct {
 	plan                   *speedPlan
 	wake                   bool
+	confirmActive          bool
 	ctx                    context.Context
 	cancel                 context.CancelFunc
 	previous               status
@@ -246,6 +247,7 @@ type controller struct {
 	job            *batch
 	timer          *time.Timer
 	back           selection
+	autoSwitchedAt time.Time
 	closed         bool
 	refresh        []bool
 	revision       uint64
@@ -409,6 +411,13 @@ func (c *controller) beginCommandLocked(op string, index int, plan *speedPlan) *
 	b.plan = plan
 	b.revision = c.revision
 	b.wake = op == "wake"
+	// The main selector is not monitored by sing-box's Balancer. Its
+	// current, already working member is our bounded equivalent of a
+	// connection carrier (monitoring/h_test_again.go). A settled Keep Top
+	// pick already retries its failed members before committing the pick.
+	b.confirmActive = op == "auto" && index < 0 && b.previous.Active >= 0 &&
+		b.previous.Selected < 0 && !b.previous.Distributed && b.previous.Delays[b.previous.Active] > 0 &&
+		c.settings.AutoMode != config.DefaultProxyFirst && (c.keep == nil || !c.keep.settled)
 	if op == "select" && index < 0 && c.settings.AutoMode == config.DefaultProxyFirst {
 		// Switching back to the fixed profile default tests just that path.
 		index = c.engine.preferred
@@ -542,6 +551,16 @@ func (c *controller) probeList(b *batch, indices []int, measureJitter bool) {
 					continue
 				}
 				r := probe(b.ctx, c.engine.out[i], c.settings, len(b.refresh) > 0 && b.refresh[i], measureJitter)
+				if r.delay <= 0 && b.confirmActive && i == b.previous.Active {
+					// Do not let the tentative miss reach the selector. Keep
+					// probes of the other candidates running during this pause.
+					select {
+					case <-b.ctx.Done():
+						return
+					case <-time.After(time.Second):
+					}
+					r = probe(b.ctx, c.engine.out[i], c.settings, false, measureJitter)
+				}
 				c.record(b, i, r)
 			}
 		}()
@@ -550,7 +569,29 @@ func (c *controller) probeList(b *batch, indices []int, measureJitter bool) {
 }
 
 func (c *controller) chooseLocked(i int) bool {
-	return c.routeLocked(i, false)
+	previous := c.state.Active
+	if !c.routeLocked(i, false) {
+		return false
+	}
+	if previous != i {
+		c.autoSwitchedAt = time.Now()
+	}
+	return true
+}
+
+// Match v6.2.1's lowest-delay tolerance and minStay. A confirmed outage
+// overrides both. Cached startup latency only determines the first dial.
+func (c *controller) stayingLocked() bool {
+	return !c.autoSwitchedAt.IsZero() && time.Since(c.autoSwitchedAt) < 30*time.Second
+}
+
+func (c *controller) fasterLocked(current, challenger int) bool {
+	return challenger > 0 && (current <= 0 ||
+		!c.stayingLocked() && current-challenger > latencyThreshold(current, c.settings.ToleranceMs))
+}
+
+func latencyThreshold(current, tolerance int) int {
+	return max(tolerance, int(float64(current)*config.BalancerToleranceRatio))
 }
 
 func (c *controller) routeLocked(i int, balanced bool) bool {
@@ -623,9 +664,10 @@ func (c *controller) record(b *batch, i int, r result) {
 		}
 		before := c.engine.selector.Selected("tcp").Tag()
 		old := selection{state.Selected, state.Active, before == balanceTag || before == chainBalanceTag, time.Now().Add(30 * time.Second)}
-		if !c.chooseLocked(i) {
+		if !c.routeLocked(i, false) {
 			return
 		}
+		c.autoSwitchedAt = time.Time{}
 		c.back = old
 		state.Selected = b.index
 		b.applied = true
@@ -637,6 +679,10 @@ func (c *controller) record(b *batch, i int, r result) {
 	if c.keep != nil {
 		// A scan may visit only a fraction of the profile. Do not rank
 		// stale samples from prior picks alongside this stage's replies.
+		if b.previous.Active >= 0 && b.previous.Delays[b.previous.Active] > 0 {
+			// finishKeep will commit a replacement after any retries.
+			return
+		}
 		if !state.Distributed && !c.settings.preferFirst() && r.delay > 0 && state.Delays[state.Active] <= 0 &&
 			(state.Delays[state.Active] != -2 || b.previous.Delays[state.Active] <= 0) {
 			c.chooseLocked(i)
@@ -669,7 +715,7 @@ func (c *controller) record(b *batch, i int, r result) {
 	if old > 0 && c.settings.transferPlan().candidates > 0 {
 		return
 	}
-	if state.Delays[best] > 0 && (old <= 0 || old-state.Delays[best] > c.settings.ToleranceMs) {
+	if c.fasterLocked(old, state.Delays[best]) {
 		c.chooseLocked(best)
 	}
 }
@@ -776,7 +822,7 @@ func transferThrough(ctx context.Context, out adapter.Outbound, endpoint string,
 // Match the upstream balancer: a stalled transfer ranks behind every viable
 // path only once another has passed. An unmeasured path gets the slowest
 // measured time. If the endpoint is down, use delays alone.
-func chooseTransfer(delays []int, active int, samples map[int]transferSample, speed bool, tolerance int) int {
+func chooseTransfer(delays []int, active int, samples map[int]transferSample, speed, hold bool, tolerance int) int {
 	slowest := 0
 	for _, sample := range samples {
 		slowest = max(slowest, sample.ms)
@@ -803,8 +849,10 @@ func chooseTransfer(delays []int, active int, samples map[int]transferSample, sp
 	}
 	if speed {
 		tolerance = max(tolerance, current*3/10)
+	} else {
+		tolerance = latencyThreshold(current, tolerance)
 	}
-	if current > 0 && current-bestScore <= tolerance {
+	if current > 0 && (hold || current-bestScore <= tolerance) {
 		return active
 	}
 	return best
@@ -873,7 +921,10 @@ func (c *controller) checkTransfers(b *batch) (samples map[int]transferSample) {
 		}
 	}
 	if c.engine.balance == nil {
-		best := chooseTransfer(c.visibleDelaysLocked(), c.state.Active, samples, p.speed, c.settings.ToleranceMs)
+		current := c.state.Active
+		hold := b.previous.Selected < 0 && current == b.previous.Active &&
+			b.previous.Delays[current] > 0 && c.stayingLocked()
+		best := chooseTransfer(c.visibleDelaysLocked(), current, samples, p.speed, hold, c.settings.ToleranceMs)
 		c.chooseLocked(best)
 	}
 	return samples

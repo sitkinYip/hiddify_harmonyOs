@@ -55,7 +55,7 @@
 - 分散连接时可能同时使用多个节点。首页和节点列表的「最近分配」指核心最近为一条 TCP 或 UDP 流选中的成员，不代表握手一定成功，已有连接仍可能使用其他成员。内置测速、DNS 和能识别域名的隧道诊断不计入。核心只返回订阅中的节点下标，应用在本地匹配名称和旗帜。切网、切回手动、断开或最近成员失效后清除记录。
 
 - 右下闪电测延迟，行尾可单测，测试中可停止。断开时使用临时核心，连接时由 VPN 扩展执行。带宽测速可选单个节点、搜索结果、全部节点或按延迟最快的前 5／10／20／50 个。选择下载、上传或双向，每个节点每个方向可选 1／5／10／50 MB（按 MiB 计）。开始前显示总量，Cloudflare 请求另有连接和协议开销。队列可停止，测速结果和使用记录分别清理。
-- [自动选择](../native/go/probes.go)默认按最低延迟选节点。并发 4、超时 5 秒、一轮结束后等 600 秒复测。当前节点可用时，其他节点快超过 50 毫秒才换。最低延迟模式可选实际传输检查，按延迟选前 4 名并补上当前可用节点，每轮最多 5 个节点，可指定上传、下载大小。
+- [自动选择](../native/go/probes.go)默认按最低延迟选节点。并发 4、超时 5 秒、一轮结束后等 600 秒复测。自动切到新节点后，健康节点至少保留 30 秒。之后只有延迟降幅同时超过容差（新装默认 30 毫秒，沿用已有设置）和当前延迟的 20% 才换。当前节点上次测通、本轮自动探测失败时，等 1 秒再试，确认失效后可立即切换。希望一直用同一出口可手动选定节点。最低延迟模式可选实际传输检查，按延迟选前 4 名并补上当前可用节点，每轮最多 5 个节点，可指定上传、下载大小。
 - 「设置 → 自动选择 → 最高带宽」先测 HTTPS 延迟，再顺序测试前 6 名和未入选的当前可用节点，每个下载 512 KiB，每轮最多下载 3.5 MiB。上传可选，协议开销另计。按延迟和传输耗时之和评分，切换门槛取设定容差和当前得分 30% 中的较大者。启用实际传输前会显示流量提示。手选节点时不会自动跑带宽测试。
 - 缓存按配置版本及链路、TLS、测速、均衡算法和分流设置在加密库中保存 24 小时。首个可用和固定首个按订阅顺序启动，其他自动模式可先使用缓存里延迟最低的候选节点，随后重新测试。手动选择只影响当前配置。新节点通过检查后才切换 selector，磁盘写入失败会请求回滚。已建立的 TCP 连接可继续走旧节点，新的连接用新节点。切换不会迁移同一条 TCP 连接的远端地址。
 - 节点列表可按当前会话流量或最近使用时间排序，支持信号样式和隐藏无效配置。排序和样式在启动后保留。「清除使用记录」清除所有配置的使用时间，不清除测速结果。会话流量按连接累计，极短时间内大量连接同时关闭且超过事件队列和近期记录容量时，数字可能偏低。
@@ -218,6 +218,14 @@ DNS 检查使用 ipleak.net 和 bash.ws 的一次性域名，对比实际解析�
 | [Go 核心](../native/go/proxy.go) | 使用 Hiddify v6.2.1 `config.ParseBuildConfig`、[hcore.NewService](https://github.com/hiddify/hiddify-core/blob/v6.2.1/v2/hcore/service.go)、sing-box selector 和 [gVisor 网卡适配](../native/go/platform.go)。出站按需加载，规则需要直连时才加入直连出口 |
 | [DNS](../native/go/bootstrap.go) | 节点服务器域名经 Network Kit 物理网络解析。隧道内普通 53 端口请求送到核心，配置的上游为经所选节点访问的 Cloudflare DoH。IPv6 TCP 无回包时，上游可以按域名经同一个节点重试 |
 | [退出](../entry/src/main/ets/vpn/VpnOwner.ets) | UIAbility 销毁发退出事件。扩展还监测应用内本地套接字和 UI 进程是否存活。界面挂起期间无需持续发心跳 |
+
+### 网络变化和扩展退出
+
+[网络监听](../entry/src/main/ets/vpn/NetworkWatch.ets)收到系统事件后复查默认网络。连续两次看到同一个新网络才通知核心重新验证。原 Wi-Fi 短暂丢失后仍是同一网络时，忽略这次波动。两次确认离线后再恢复则重新验证。网络服务暂时不可用时不推断用户切换了网络。
+
+[进程核对](../entry/src/main/ets/vpn/VpnLiveness.ets)只检查当前应用自己的主进程和 VPN 扩展。扩展进入就绪状态时记录本次会话的进程号，正常退出时清除。主进程先在连接正常时确认过它，之后连续两次确认它消失，且期间没有收到会话回复，才尝试恢复一次。恢复后重新检查隧道。仅心跳超时、进程信息不完整、用户撤销或手动断开都不会触发这一恢复操作。
+
+进程退出后，系统可能同时移除 VPN 路由。恢复期间流量可能直连或暂时无法联网，应用内断网保护也无法接管已经被系统收回的网卡。若主进程同时退出，需手动重新连接。
 
 ### 如何判定连通
 
@@ -422,11 +430,13 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 
 长按应用图标选择「卡片」。1×2、2×2 和 2×4 卡片都用圆形电源键连接，连上后点方形停止键断开。点信息区打开应用。横卡显示当前节点和上下行速率，自动选优后显示实际节点，负载均衡显示最近一次分配的节点。请留意桌面上可见的节点名称。
 
-按钮用[卡片后台调用](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/arkts-ui-widget-event-call)唤起单例 `EntryAbility`。即使没有创建窗口，卡片也能复用首页的 VPN 控制器。每个实例单独校验票据，移除卡片时销毁票据。首次 VPN 授权、登录或解除保护请在应用内完成。仅从卡片冷启动时，系统可能没有可供上划的最近任务，此时用卡片或通知断开。
+按钮用[卡片后台调用](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/arkts-ui-widget-event-call)唤起单例 `EntryAbility`。即使没有创建窗口，卡片也能复用首页的 VPN 控制器。每个实例单独校验票据，移除卡片时销毁票据。首次 VPN 授权、登录或解除保护请在应用内完成。仅从卡片冷启动时，系统可能没有可供上划的最近任务，此时可再次点卡片断开。
 
 长按菜单的[静态快捷方式](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/application-startup-process)会打开 Hiddify 首页，执行「连接」「断开连接」或「切换连接」后停留在应用内。想留在桌面时，点服务卡片上的电源按钮。通过系统提供的[启动原因](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-abilityconstant/)或[桌面调用方](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/faqs-ability-99/)确认来源。公开订阅链接不能携带 VPN 命令。
 
-开启「VPN 状态通知」后，UIAbility 按[华为 VPN 保活指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/network-kit-faq-0015)申请 `dataTransfer` 长时任务。从桌面卡片连接时，应用在启动 VPN 扩展前申请任务，减少快速重连时主进程被冻结的风险。从应用内连接时，应用在隧道建立后、双栈 HTTPS 验证前申请任务。两种方式都只使用一条长时任务通知。API 26.0.1 起通过 [startContinuousTask](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerstartcontinuoustask) 在申请时直接提供速率和流量信息，避免快速断开后残留系统默认通知。后续用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress) 更新同一任务，省略百分比。显示「点按断开」时，点通知直接断开。API 26.0.0 使用系统返回的通知 ID 更新下载模板，按钮呈现由系统决定。
+开启「VPN 状态通知」后，UIAbility 按[华为 VPN 保活指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/network-kit-faq-0015)申请 `dataTransfer` 长时任务。从桌面卡片连接时，应用在启动 VPN 扩展前申请任务，减少快速重连时主进程被冻结的风险。从应用内连接时，应用在隧道建立后、双栈 HTTPS 验证前申请任务。两种方式都只使用一条长时任务通知。API 26.0.1 起通过 [startContinuousTask](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerstartcontinuoustask) 在申请时直接提供速率和流量信息，避免快速断开后残留系统默认通知。后续用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress) 更新同一任务，省略百分比。点通知正文打开 Hiddify。这个版本的[进度接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#progressinfo)没有独立按钮。在调试机上，系统不允许应用改写托管模板。可在首页或桌面卡片上断开。防误断开启时请回到应用长按断开。
+
+部分系统点开通知后会取消长时任务。仅在本次任务的专用打开事件与系统移除回调相隔不超过 1.5 秒时，应用才在释放旧任务后恢复速率任务。单独划掉、普通打开应用、撤销授权或主动断开不会触发恢复。API 26.0.0 的旧模板和普通速率通知保留独立「断开连接」按钮，实际显示取决于系统。
 
 本地代理模式以及长时任务未获准时使用普通速率通知。手动删除通知后不补发，系统可能一并取消长时任务。系统还会依据资源和更新情况决定是否继续运行，长时任务无法保证永不掉线。测试时要分别检查长时任务、通知条数、VPN 扩展、虚拟网卡、双栈 HTTPS 回包和断开后的资源回收。
 
@@ -444,10 +454,13 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 
 ### 卡片与长时任务复测
 
+- v0.1.1 在 ARM64 真机通过一次仅限调试包的扩展退出测试。主进程未变，系统收回网卡和路由，应用核对扩展进程后自动重连，约 9.1 秒后两路隧道 HTTPS 均返回 204。此项测试验证主进程存活时的恢复能力，无法推断系统终止进程的原因。
+- 移除退出测试代码后，在应用内和桌面分别点速率通知。两次均进入应用且 VPN 进程未变。系统随后取消旧任务，应用识别本次点按后恢复一个任务。通知栏只有一条速率通知。
+
 在 API 26 真机上用 HDC 的 `uitest` 定位 Hiddify 的桌面图标，从「卡片」添加 2×4 卡片，保留原 2×2 卡片。通过标题、控件 ID 和区域确认目标，避免依赖固定坐标。只移除 Hiddify 的最近任务。
 
 - 早期版本曾在长按菜单连接后自动返回桌面，现已取消这一行为。移除最近任务后，观察到界面销毁、核心停止、长时任务结束，两张卡片均恢复未连接，VPN 进程、网卡与双栈默认路由均已清理。
-- 无界面进程时点横卡电源键，系统返回一个与通知 ID 匹配的 `dataTransfer` 任务，隧道内 IPv4 和 IPv6 HTTPS 均返回 204。连接持续超过 12 分钟，期间手机自动锁屏。解锁后应用和 VPN 进程未更换，收发计数增长，仍只有一条速率通知。点按通知后在桌面完成断开。
+- 无界面进程时点横卡电源键，系统返回一个与通知 ID 匹配的 `dataTransfer` 任务，隧道内 IPv4 和 IPv6 HTTPS 均返回 204。连接持续超过 12 分钟，期间手机自动锁屏。解锁后应用和 VPN 进程未更换，收发计数增长，仍只有一条速率通知。该次测试使用旧版点按断开逻辑。
 - 这些结果来自 USB 调试机。单次测试无法覆盖整夜待机、低电量或内存压力。重载期间的断开、任务释放失败、重复通知移除和旧卡片失效另用模拟事件测试。
 
 ### 本地回归
@@ -472,6 +485,8 @@ node .\tools\Test-AppCatalog.cjs
 node .\tools\Test-AppLookup.cjs
 node .\tools\Test-NodeSession.cjs
 node .\tools\Test-VpnLifecycle.cjs
+node .\tools\Test-VpnLiveness.cjs
+node .\tools\Test-NetworkWatch.cjs
 node .\tools\Test-DesktopSession.cjs
 node .\tools\Test-SystemActions.cjs
 node .\tools\Test-TransferTask.cjs

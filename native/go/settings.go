@@ -104,7 +104,7 @@ func readSettings(raw string) (settings, bool) {
 	s := settings{MTU: 1500, IPv6: true, Final: "proxy", DNS: "cloudflare",
 		ServiceMode: "tun", MixedPort: 12334, LanSharingPort: 12338, EnableMixedPort: true,
 		TestURL: defaultProbeURL, TimeoutMs: 5000, DirectDNS: "alidns", DNSStrategy: "auto", DirectDNSStrategy: "auto",
-		IntervalSec: 600, ToleranceMs: 50, Concurrency: 4, BestIndex: -1,
+		IntervalSec: 600, ToleranceMs: int(config.BalancerTolerance), Concurrency: 4, BestIndex: -1,
 		AutoMode: "lowest", ChainStatus: config.ChainStatusOff, ChainMode: config.ChainModeProfile,
 		TLSFragmentPackets: "tlshello", TLSFragmentSize: "10-30", TLSFragmentSleep: "2-8", TLSPaddingSize: "1-1500"}
 	if raw != "" && (len(raw) > 20<<20 || json.Unmarshal([]byte(raw), &s) != nil) {

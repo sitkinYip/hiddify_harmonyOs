@@ -441,6 +441,9 @@ function testAutoEditor(store) {
   const { AUTO_MODES, BALANCER_STRATEGIES, defaultSettings, validateSettings,
     autoModeLabel, transferBudget, copySettings, needsTransferConsent } = store;
   const plain = defaultSettings();
+  assert.equal(plain.toleranceMs, 30);
+  assert.equal(copySettings({ ...plain, toleranceMs: 50 }).toleranceMs, 50);
+  assert.equal(copySettings({ ...plain, toleranceMs: 0 }).toleranceMs, 0);
   const valid = patch => validateSettings({ ...plain, ...patch }, self);
   assert.deepEqual(AUTO_MODES, ['lowest', 'stable', 'spread', 'first-alive',
     'gaming', 'streaming', 'speed', 'first']);

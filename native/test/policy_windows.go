@@ -239,6 +239,7 @@ func testPriority(r policyRun, state status) {
 
 func testStable(r policyRun, state status) {
 	r.expect(state, 'B')
+	testTransientMiss(r)
 	r.proxies[0].delay.Store(35)
 	r.proxies[1].delay.Store(230)
 	state = policyCommand("network", -1)
@@ -246,6 +247,39 @@ func testStable(r policyRun, state status) {
 		panic(fmt.Sprintf("stable test failed to reverse the latency order: %+v", state))
 	}
 	r.expect(state, 'B')
+	r.proxies[1].outage(true)
+	r.expect(policyCommand("network", -1), 'A')
+}
+
+// The active proxy rejects probes briefly, but recovers before a confirmation
+// attempt. Neither the first miss nor a rival's faster reply may move traffic.
+func testTransientMiss(r policyRun) {
+	r.proxies[1].outage(true)
+	defer r.proxies[1].outage(false)
+	command(`{"op":"network"}`)
+	time.Sleep(350 * time.Millisecond)
+	if snapshot := command(`{"op":"status"}`); !snapshot.Testing || snapshot.Active != 1 {
+		panic(fmt.Sprintf("first miss displaced a working %s selection: %+v", r.mode, snapshot))
+	}
+	r.proxies[1].outage(false)
+	state := policyWait()
+	if state.Delays[1] <= 0 {
+		panic("the selected member was not retested")
+	}
+	r.expect(state, 'B')
+}
+
+func testLowest(r policyRun, state status) {
+	r.expect(state, 'B')
+	testTransientMiss(r)
+	r.proxies[0].delay.Store(35)
+	r.proxies[1].delay.Store(230)
+	state = policyCommand("network", -1)
+	if state.Delays[0] <= 0 || state.Delays[0] >= state.Delays[1] {
+		panic("lowest test failed to reverse the latency order")
+	}
+	r.expect(state, 'B')
+	// A confirmed failure must override the stay and the switch threshold.
 	r.proxies[1].outage(true)
 	r.expect(policyCommand("network", -1), 'A')
 }
@@ -446,16 +480,29 @@ func policyScores() {
 
 func policyTests() {
 	policyScores()
+	s, valid := readSettings("{}")
+	c := newController(s, 2)
+	if !valid || s.ToleranceMs != 30 || c.fasterLocked(100, 70) || !c.fasterLocked(100, 69) ||
+		c.fasterLocked(400, 320) || !c.fasterLocked(400, 319) {
+		panic("lowest must beat both 30 ms and 20 percent, strictly")
+	}
+	c.settings.ToleranceMs = 100
+	c.autoSwitchedAt = time.Now().Add(-31 * time.Second)
+	if c.fasterLocked(300, 200) || !c.fasterLocked(300, 199) {
+		panic("lowest did not honor a custom threshold after the stay")
+	}
 	target := httptest.NewTLSServer(http.HandlerFunc(testHTTP))
 	defer target.Close()
 	ranked := []int{145, 35, 245}
-	for _, mode := range []string{"lowest", "gaming", "streaming"} {
+	withPolicy(target.URL, "lowest", "", false, ranked, testLowest)
+	for _, mode := range []string{"gaming", "streaming"} {
 		withPolicy(target.URL, mode, "", false, ranked, func(r policyRun, state status) { r.expect(state, 'B') })
 	}
 	withPolicy(target.URL, "first", "", false, ranked, func(r policyRun, state status) { r.expect(state, 'A') })
 	withPolicy(target.URL, "first", "", true, ranked, testFixedFirst)
 	withPolicy(target.URL, "first-alive", "", true, ranked, testPriority)
 	withPolicy(target.URL, "stable", "", false, ranked, testStable)
+	fmt.Fprintln(output, "Lowest and stable: active probe retry, failover, 30 second stay and switch thresholds passed")
 	withPolicy(target.URL, "spread", "lowest-delay", false, ranked, func(r policyRun, state status) { r.expect(state, 'B') })
 	withPolicy(target.URL, "spread", "first-alive", true, ranked, func(r policyRun, state status) { r.expect(state, 'C') })
 	fmt.Fprintln(output, "TUN minimum latency, gaming and streaming selections, fixed first, preferred and stable failover passed")

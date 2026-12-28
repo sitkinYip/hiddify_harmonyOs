@@ -56,10 +56,18 @@ func bandwidthTests() {
 		{-1, -1, true, 0, 0},     // no successful transfer: fall back to delay
 		{90, 1, false, 0, 0},     // ordinary transfer check only filters failures
 	} {
-		got := chooseTransfer([]int{10, 20}, 0, map[int]transferSample{0: {ms: tc.a}, 1: {ms: tc.b}}, tc.speed, tc.tolerance)
+		got := chooseTransfer([]int{10, 20}, 0, map[int]transferSample{0: {ms: tc.a}, 1: {ms: tc.b}}, tc.speed, false, tc.tolerance)
 		if got != tc.want {
 			panic("automatic transfer ranking or fallback failed")
 		}
+	}
+	samples := map[int]transferSample{0: {ms: 300}, 1: {ms: 10}}
+	if chooseTransfer([]int{50, 10}, 0, samples, true, true, 0) != 0 {
+		panic("a healthy transfer should respect the minimum stay")
+	}
+	samples[0] = transferSample{ms: -1}
+	if chooseTransfer([]int{50, 10}, 0, samples, true, true, 0) != 1 {
+		panic("a verified transfer failure must override the minimum stay")
 	}
 	fmt.Fprintln(output, "Transfer plan defaults, volume limits, threshold and endpoint fallback passed")
 	testBandwidthLoopback()

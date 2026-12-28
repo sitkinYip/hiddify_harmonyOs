@@ -490,7 +490,7 @@ func (c *controller) finishKeep(b *batch, best, guests []string, full bool) {
 		winner := p.indices[best[0]]
 		current := s.Active
 		if !live[current] || s.Delays[current] <= 0 || (c.engine.balance == nil &&
-			s.Delays[current]-s.Delays[winner] > c.settings.ToleranceMs && c.settings.transferPlan().candidates == 0) {
+			c.fasterLocked(s.Delays[current], s.Delays[winner]) && c.settings.transferPlan().candidates == 0) {
 			if !c.chooseLocked(winner) {
 				s.Code = selectorFailed
 			}

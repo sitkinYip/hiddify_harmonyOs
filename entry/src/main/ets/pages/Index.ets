@@ -237,10 +237,11 @@ struct Index {
         this.toast(detail || '连接失败，请返回首页重试');
       }
     }
-    if (state !== VpnState.Connected || detail.includes('切换')) {
+    const networkCheck = state === VpnState.Connected && detail === '正在验证网络连接';
+    if (state !== VpnState.Connected || networkCheck) {
       this.flags = [];
       this.observedExit = '';
-      if (detail.includes('切换') && this.panel === HdyPanel.Info && this.sheetVisible) {
+      if (networkCheck && this.panel === HdyPanel.Info && this.sheetVisible) {
         this.sheetVisible = false;
       }
     }
@@ -293,7 +294,7 @@ struct Index {
         return '隧道 HTTPS 验证通过';
       }
       if (detail.includes('正在验证')) {
-        return '网络已切换，正在验证连接';
+        return '正在验证网络连接';
       }
       if (detail === 'IPv6 暂时不可用' || detail === 'IPv4 暂时不可用') {
         return detail;
@@ -304,7 +305,7 @@ struct Index {
       case VpnState.Starting: return '正在启动 VPN';
       case VpnState.Reloading: return '正在应用连接设置';
       case VpnState.Blocked: return '断网保护已拦截流量';
-      case VpnState.Unconfirmed: return '无法确认 VPN 保护状态';
+      case VpnState.Unconfirmed: return '无法确认 VPN 状态';
       case VpnState.Stopping: return '正在关闭 VPN';
       case VpnState.Failed: return 'VPN 连接失败';
       default: return 'VPN 已断开';
@@ -2500,7 +2501,7 @@ struct Index {
       case VpnState.Blocked:
         return this.text('断网保护中', 'Kill switch active');
       case VpnState.Unconfirmed:
-        return this.text('保护状态未确认', 'Protection unconfirmed');
+        return this.text('VPN 状态未确认', 'VPN status unknown');
       case VpnState.Connected:
         return this.config.serviceMode === 'proxy' ? this.text('代理已启动', 'Proxy active') : this.text('已连接', 'Connected');
       case VpnState.Stopping:

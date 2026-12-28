@@ -1,4 +1,5 @@
-import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { common, Want, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -8,6 +9,26 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 // even after the delay expires, without creating a timer or another task.
 const UPDATE_DELAYS_MS: number[] = [3000, 3000, 3000, 6000, 12000, 24000, 30000];
 const NOTICE_MISSING = 1600007;
+const TAP_WINDOW_MS = 1500;
+
+// HarmonyOS can report the same dismissal reason for opening and swiping.
+// A stage callback for this exact, one-use Want is the additional evidence.
+interface NoticeTap {
+  action: string;
+  opened?: number;
+}
+
+let currentTap: NoticeTap | undefined = undefined;
+
+export function receiveTransferTap(want: Want): boolean {
+  const tap = currentTap;
+  if (!tap || want.action !== tap.action) {
+    return false;
+  }
+  tap.opened = Date.now();
+  hilog.info(0, 'Hiddify', 'Transfer notice opened');
+  return true;
+}
 
 // startContinuousTask returns the task ID only. On 26.0.0 the template
 // instead needs the notification ID and the task ID may be absent.
@@ -28,6 +49,8 @@ interface TransferRun {
   onCancel: () => void;
   stopAgent?: WantAgent;
   homeAgent?: WantAgent;
+  tap?: NoticeTap;
+  dismissTimer?: number;
   listener?: (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void;
   ticket?: TransferTicket;
   ready?: Promise<boolean>;
@@ -64,7 +87,7 @@ export function noticeTitle(mode: string, tx: number, rx: number, style?: Notice
 }
 
 // The UIAbility owns the continuous task. The system creates and removes the
-// corresponding notification. Never create a replacement after it disappears.
+// corresponding notification. A swipe must never create a replacement.
 export class TransferTask {
   style?: NoticeStyle;
   private current?: TransferRun;
@@ -107,8 +130,15 @@ export class TransferTask {
       return false;
     }
     try {
+      const managed = deviceInfo.apiAvailable('26.0.1');
+      const home: Want = { bundleName: run.context.applicationInfo.name, abilityName: 'EntryAbility' };
+      if (managed) {
+        run.tap = { action: 'hdy.open.' + util.generateRandomUUID() };
+        currentTap = run.tap;
+        home.action = run.tap.action;
+      }
       run.homeAgent = await wantAgent.getWantAgent({
-        wants: [{ bundleName: run.context.applicationInfo.name, abilityName: 'EntryAbility' }],
+        wants: [home],
         requestCode: 26220, actionType: wantAgent.OperationType.START_ABILITY,
         actionFlags: [wantAgent.WantAgentFlags.CONSTANT_FLAG]
       });
@@ -118,7 +148,7 @@ export class TransferTask {
       // A dismissal can arrive before the OS returns the task ID.
       const early: backgroundTaskManager.ContinuousTaskCancelInfo[] = [];
       const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
-        if (this.current !== run) {
+        if (this.current !== run || run.dismissTimer !== undefined) {
           return;
         }
         if (!run.ticket) {
@@ -127,20 +157,25 @@ export class TransferTask {
           hilog.info(0, 'Hiddify', 'Transfer task cancelled code=%{public}d', info.detailedReason ?? info.reason);
           // The OS has already stopped this task. Never stop a subsequent task on its behalf.
           run.ticket = undefined;
-          this.cancelled(run);
+          if (run.tap && (info.detailedReason ?? info.reason) === 3 && run.pending === undefined) {
+            // onNewWant and the system cancellation can arrive in either order.
+            const removed = Date.now();
+            run.dismissTimer = setTimeout(() => this.resolveDismissal(run, removed), TAP_WINDOW_MS);
+          } else {
+            this.cancelled(run);
+          }
         }
       };
       backgroundTaskManager.on('continuousTaskCancel', listener);
       run.listener = listener;
-      const managed = deviceInfo.apiAvailable('26.0.1');
       if (managed) {
         // A separate default notification can arrive after a short-lived
         // task has stopped. Supply the speed view in the start request.
         const request = new backgroundTaskManager.ContinuousTaskRequest();
         request.backgroundTaskModes = [backgroundTaskManager.BackgroundTaskMode.MODE_DATA_TRANSFER];
         request.backgroundTaskSubmodes = [backgroundTaskManager.BackgroundTaskSubmode.SUBMODE_LIVE_VIEW_NOTIFICATION];
-        request.wantAgent = run.stopAgent ?? run.homeAgent;
-        request.progressInfo = this.progress(run, 0, 0, 0, 0);
+        request.wantAgent = run.homeAgent;
+        request.progressInfo = this.progress(0, 0, 0, 0);
         const id = await backgroundTaskManager.startContinuousTask(run.context, request);
         run.ticket = { continuousTaskId: id };
         run.updateFailures = 0;
@@ -185,9 +220,31 @@ export class TransferTask {
     }
   }
 
+  private async resolveDismissal(run: TransferRun, removed: number): Promise<void> {
+    if (this.current !== run) {
+      return;
+    }
+    const opened = run.tap?.opened;
+    if (opened === undefined || Math.abs(removed - opened) > TAP_WINDOW_MS) {
+      this.cancelled(run);
+      return;
+    }
+    // The OS ended the old task. Queue one replacement behind its cleanup,
+    // within this same VPN session. A simultaneous disconnect cancels both.
+    hilog.info(0, 'Hiddify', 'Transfer resuming after tap');
+    this.close();
+    const ready = this.start(run.context, run.stopAgent, run.onCancel);
+    const replacement = this.current;
+    this.sample(run.up, run.down);
+    if (!await ready && replacement && !this.current) {
+      run.onCancel();
+    }
+  }
+
   sample(up: number, down: number): void {
     const run = this.current;
-    if (!run || !Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) {
+    if (!run || run.dismissTimer !== undefined || !Number.isFinite(up) || !Number.isFinite(down) ||
+      up < 0 || down < 0) {
       return;
     }
     const now = Date.now();
@@ -229,17 +286,19 @@ export class TransferTask {
     return true;
   }
 
-  private progress(run: TransferRun, up: number, down: number, tx: number, rx: number): backgroundTaskManager.ProgressInfo {
-    const title = noticeTitle('VPN', tx, rx, this.style);
-    const detail = this.style?.names || (run.stopAgent ? '↑ ' + size(up) + '   ↓ ' + size(down) :
-      '已上传 ' + size(up) + '    已下载 ' + size(down));
-    return { title: title, fileName: run.stopAgent ? '点按断开  ·  ' + detail : detail };
+  private progress(up: number, down: number, tx: number, rx: number): backgroundTaskManager.ProgressInfo {
+    return {
+      title: noticeTitle('VPN', tx, rx, this.style),
+      fileName: this.style?.names || ('已上传 ' + size(up) + '    已下载 ' + size(down))
+    };
   }
 
   private async update(run: TransferRun, up: number, down: number, tx: number, rx: number): Promise<boolean> {
     if (this.current !== run || !run.ticket) {
       return false;
     }
+    // API 26.0.1 owns the live view. Publishing custom actions against its
+    // notification ID is system-only (202), even when the ID is visible.
     if (run.ticket.notificationId === undefined) {
       if (run.ticket.continuousTaskId === undefined || !deviceInfo.apiAvailable('26.0.1')) {
         return false;
@@ -247,8 +306,8 @@ export class TransferTask {
       try {
         backgroundTaskManager.updateDataTransferProgress(run.context, {
           continuousTaskId: run.ticket.continuousTaskId,
-          wantAgent: run.stopAgent ?? run.homeAgent,
-          progressInfo: this.progress(run, up, down, tx, rx)
+          wantAgent: run.homeAgent,
+          progressInfo: this.progress(up, down, tx, rx)
         });
         run.updateFailures = 0;
         return true;
@@ -351,6 +410,12 @@ export class TransferTask {
   }
 
   private async release(run: TransferRun): Promise<void> {
+    if (run.dismissTimer !== undefined) {
+      clearTimeout(run.dismissTimer);
+    }
+    if (currentTap === run.tap) {
+      currentTap = undefined;
+    }
     await run.pending;
     if (run.listener) {
       try {
