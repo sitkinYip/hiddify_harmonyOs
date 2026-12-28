@@ -255,7 +255,7 @@ function simulation(options = {}) {
   api.pathChecks = [];
   function checkOptions(cfg) {
     const parsed = JSON.parse(cfg);
-    const expected = { ...store.effectiveSettings(settings), bestIndex: 1 };
+    const expected = { ...store.effectiveSettings(options.emptySettings ? store.defaultSettings() : settings), bestIndex: 1 };
     queueMicrotask(() => assert.deepEqual(parsed, expected));
     return parsed;
   }
@@ -423,7 +423,9 @@ function simulation(options = {}) {
         return JSON.stringify(config);
       }
       async active() {
-        if (options.missing) throw Error('PRIVATE_ERROR');
+        api.reads = (api.reads ?? 0) + 1;
+        if (options.missing) throw Error('请先添加订阅');
+        if (api.reads <= options.readFailures) throw Error(options.readMessage ?? '无法读取当前配置');
         return { id: 'PRIVATE_PROFILE', content: api.content, selected: api.saved || (options.auto ? '#hdy-auto#' : names[0]),
           nodes: names, hasVpnLogin: !!options.vpn, bestIndex: 1, updatedAt: api.revision ?? options.profileRevision };
       }
@@ -455,7 +457,14 @@ function simulation(options = {}) {
   const store = load('../settings/SettingsStore');
   const settings = api.settings = { ...store.defaultSettings(), ipv6: true, ipv6Mode: 'prefer_ipv4',
     rules: [{ ...store.newRule(), name: 'PRIVATE_RULE' }], ...options.settings };
-  store.loadSettings = async () => store.copySettings(settings);
+  store.loadSettings = async (_context, onEmpty) => {
+    if (options.unreadableSettings) throw Error('PRIVATE_SETTINGS_ERROR');
+    if (options.emptySettings) {
+      onEmpty?.();
+      return store.defaultSettings();
+    }
+    return store.copySettings(settings);
+  };
   const Ability = load('./HiddifyVpnAbility').default;
   const { VpnController, VpnState } = load('./VpnController');
   api.attach = async () => {
@@ -468,6 +477,7 @@ function simulation(options = {}) {
     api.offers = [];
     api.ui.onProviderOffer = token => api.offers.push(token);
     api.ui.proxyMode = () => settings.serviceMode === 'proxy' && !settings.killSwitch;
+    if (!options.card) api.ui.protectionRequested = () => !!settings.killSwitch;
     api.ui.onVpnLogin = (raw, session) => {
       api.loginSession = session;
       api.logins.push(JSON.parse(raw));
@@ -1042,7 +1052,139 @@ async function main() {
     assert.equal(app.observers, 1);
     assert.equal(app.off, undefined);
   });
-  await check('profile missing', { missing: true }, app => app.expect('Failed'));
+  await check('profile missing', { missing: true }, app => {
+    app.expect('Failed');
+    assert.equal(app.reads, 1);
+    assert.equal(app.detail, '请先添加订阅');
+  });
+  await check('a private storage error does not imply an empty subscription', {
+    readFailures: 1, readMessage: 'PRIVATE_ERROR'
+  }, app => {
+    app.expect('Failed');
+    assert.equal(app.detail, '暂时无法读取当前配置，请重试');
+  });
+  await check('retry encrypted profile reads inside the captured TUN', {
+    settings: {killSwitch: true}, readFailures: 2
+  }, async app => {
+    app.expect('Starting');
+    assert.equal(app.sockets, 1);
+    await app.advance(999);
+    assert.equal(app.starts.length, 0);
+    await app.advance(1);
+    app.expect('Connected');
+    assert.equal(app.reads, 3);
+    assert.equal(app.sockets, 1);
+  });
+  await check('an unavailable encrypted store retains protection and reports its own cause', {
+    settings: {killSwitch: true}, readFailures: 3, readMessage: '无法打开配置库，请解锁设备后重试'
+  }, async app => {
+    await app.advance(1000);
+    app.expect('Blocked');
+    assert.match(app.detail, /配置库暂时不可用/);
+    assert.equal(app.destroyed, 0);
+    assert.equal(app.probes, 0);
+    app.ui.reload(true);
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+  });
+  await check('stop while retrying profile read does not start a late engine', {
+    settings: {killSwitch: true}, readFailures: 1
+  }, async app => {
+    await app.ui.disconnect();
+    await app.advance(1500);
+    app.expect('Idle');
+    assert.equal(app.reads, 1);
+    assert.equal(app.starts.length, 0);
+  });
+  await check('protected card startup refuses an empty settings row', {
+    card: true, settings: {killSwitch: true}, emptySettings: true
+  }, app => {
+    app.expect('Failed');
+    assert.equal(app.starts.length, 0);
+    assert.equal(app.detail, '暂时无法读取连接设置，请重试');
+  });
+  for (const card of [false, true]) {
+    await check('protection survives omitted authorization parameters and activation retry, card=' + card, {
+      card, want: () => ({}), dropFirstActivation: true, settings: {killSwitch: true}, emptySettings: true
+    }, async app => {
+      assert.equal(app.requested.expectGuard, true);
+      assert.ok(app.activationLost);
+      await app.advance(2000);
+      app.expect('Failed');
+      assert.equal(app.sockets, 0);
+      assert.equal(app.starts.length, 0);
+      assert.equal(app.detail, '暂时无法读取连接设置，请重试');
+    });
+  }
+  await check('a new user without stored settings may still use the defaults', {
+    want: () => ({}), emptySettings: true, unreachable6: true
+  }, async app => {
+    app.expect('Connected');
+    app.ui.reload();
+    await app.advance(0);
+    app.expect('Connected');
+    assert.equal(app.sockets, 1);
+  });
+  for (const queued of [false, true]) {
+    const options = {delayReload: queued};
+    await check('enabling protection rejects missing settings, queued=' + queued, options, async app => {
+      app.expect('Connected');
+      if (queued) {
+        app.ui.reload();
+        await app.advance(0);
+        app.expect('Reloading');
+      }
+      app.settings.killSwitch = true;
+      options.emptySettings = true;
+      app.losePhase = 'Reload';
+      app.ui.reload(true);
+      app.ui.protectionRequested = undefined; // page detached before the retry
+      if (queued) app.resumeReload();
+      await app.advance(1500);
+      expectBlock(app);
+      assert.equal(app.detail, '暂时无法读取连接设置，请重试');
+      assert.equal(app.losePhase, '');
+      app.ui.reload(true);
+      await app.advance(0);
+      expectBlock(app);
+      options.emptySettings = false;
+      app.settings.killSwitch = false; // valid explicit change wins over the previous request
+      app.ui.reload(true);
+      await app.advance(0);
+      app.expect('Connected');
+      assert.equal(app.starts.at(-1).config.killSwitch, false);
+      assert.equal(app.sockets, 1);
+    });
+  }
+  const pendingGuard = {delayReload: true};
+  await check('a rules-only read cannot consume a queued protection request', pendingGuard, async app => {
+    // The rules update reads the old unprotected row. The UI has already
+    // requested its replacement by the time the earlier read completes.
+    app.updatedRules();
+    app.ui.protectionRequested = () => true;
+    app.ui.reload(true);
+    await app.advance(0);
+    app.expect('Reloading');
+    assert.equal(app.reloads[0].killSwitch, false);
+    pendingGuard.emptySettings = true;
+    app.resumeReload();
+    await app.advance(0);
+    expectBlock(app);
+    assert.equal(app.detail, '暂时无法读取连接设置，请重试');
+  });
+  for (const key of ['emptySettings', 'unreadableSettings']) {
+    const reload = { settings: {killSwitch: true} };
+    await check('a failed protected reload keeps the TUN: ' + key, reload, async app => {
+      app.expect('Connected');
+      reload[key] = true;
+      app.ui.reload();
+      await app.advance(0);
+      app.expect('Blocked');
+      assert.equal(app.destroyed, 0);
+      assert.match(app.detail, /暂时无法读取连接设置/);
+    });
+  }
   await check('apply a new subscription once, only after the previous VPN closed', {}, async app => {
     const old = app.ui.connectedSession();
     assert.ok(old);

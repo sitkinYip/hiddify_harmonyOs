@@ -4,10 +4,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require(path.join(process.env.DEVECO_SDK_HOME,
   'default/openharmony/ets/build-tools/ets-loader/node_modules/typescript'));
-const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/notifications/TransferTask.ets'), 'utf8');
-const js = ts.transpileModule(source, { compilerOptions: {
-  target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
-} }).outputText;
+function compile(file) {
+  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', file), 'utf8');
+  return ts.transpileModule(source, { compilerOptions: {
+    target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
+  } }).outputText;
+}
+const js = compile('notifications/TransferTask.ets');
+const noticeJs = compile('notifications/TunnelNotice.ets');
+const incidentsJs = compile('vpn/VpnIncidents.ets');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const gate = () => {
   let release;
@@ -81,13 +86,41 @@ function simulation() {
   const exports = {};
   new Function('exports', 'require', 'Date', js)(exports, name => modules[name], { now: () => s.now });
   s.task = new exports.TransferTask();
-  s.start = (withButton = true) => s.task.start(context, withButton ? stopAgent : undefined, reason => {
+  s.start = (withButton = true) => s.task.start(context, withButton ? stopAgent : undefined, (reason, diagnostic) => {
     s.cancelled++;
     s.reason = reason;
+    s.diagnostic = diagnostic;
   });
-  s.suspend = continuousTaskId => [...s.paused].forEach(fn => fn({continuousTaskId, suspendState:true, suspendReason:4}));
+  s.suspend = (continuousTaskId, suspendReason = 4) =>
+    [...s.paused].forEach(fn => fn({continuousTaskId, suspendState:true, suspendReason}));
   s.activate = id => [...s.active].forEach(fn => fn({id}));
   s.cancel = id => [...s.watchers].forEach(listener => listener({ id, reason: 1, detailedReason: 3 }));
+  s.observe = () => {
+    const fileIo = {
+      OpenMode: {WRITE_ONLY:1, CREATE:2, TRUNC:4},
+      readTextSync: () => s.journal ?? '',
+      openSync: () => ({fd:1}),
+      writeSync: (_, data) => { s.journal = data; },
+      closeSync() {}
+    };
+    const logModule = {}, noticeModule = {};
+    new Function('exports', 'require', incidentsJs)(logModule, () => ({ fileIo }));
+    s.read = () => {
+      const history = new logModule.VpnIncidents();
+      history.open('/private');
+      return history;
+    };
+    modules['./TransferTask'] = exports;
+    modules['@kit.ArkTS'] = { util: {generateRandomUUID: () => 'PRIVATE'} };
+    modules['../vpn/VpnChannel'] = { listen: async () => ({}), unlisten() {} };
+    new Function('exports', 'require', 'Date', noticeJs)(noticeModule, name => modules[name], {now: () => s.now});
+    s.incidents = s.read();
+    s.notice = new noticeModule.TunnelNotice();
+    s.notice.onRemoved = reason => s.incidents.noticeLost(reason);
+    s.notice.onSuspension = (suspended, reason) => s.incidents.noticeSuspension(suspended, reason);
+    s.enable = () => s.notice.enable('test.local', true, false, 'PRIVATE', context);
+    s.progress = [];
+  };
   s.advance = (ms, up, down) => { s.now += ms; s.task.sample(up, down); };
   s.check = () => {
     assert.equal(s.watchers.size, 0);
@@ -127,9 +160,65 @@ function simulation() {
 }
 
 (async () => {
+  {
+    const s = simulation();
+    s.observe();
+    await s.enable();
+    s.suspend(1, 12);
+    s.suspend(1, 12);
+    s.activate(99);
+    assert.equal(s.read().rows.length, 1);
+    s.activate(1);
+    s.activate(1);
+    s.suspend(1, 4);
+    for (const fn of s.watchers) fn({id:1, reason:2, detailedReason:12});
+    await flush();
+    const rows = s.read().rows;
+    assert.equal(rows.length, 4);
+    assert.match(rows[3].message, /负载过高.*暂停/);
+    assert.match(rows[2].message, /恢复后台/);
+    assert.match(rows[1].message, /速率过低.*暂停/);
+    assert.match(rows[0].message, /进度更新超时.*取消/);
+    assert.deepEqual(rows.map(r => [r.kind, r.level]), [[0,3], [0,3], [0,2], [0,3]]);
+    for (const detail of ['请先添加订阅', '配置库暂时不可用', '暂时无法读取当前配置', '暂时无法读取连接设置']) {
+      s.incidents.failure(detail + ' PRIVATE');
+      assert.equal(s.read().rows[0].message, detail);
+    }
+    s.incidents.checksFailed();
+    const warning = s.read().rows[0];
+    assert.equal(warning.message, '节点测速暂未通过');
+    assert.equal(warning.kind, 11);
+    assert.equal(warning.level, 3);
+    assert.doesNotMatch(s.journal, /PRIVATE|test\.local|[\u4e00-\u9fff]/);
+    assert.ok(JSON.parse(s.journal).every(row => Object.keys(row).join(',') === 'at,code'));
+    assert.equal(s.starts.length, 1);
+    assert.equal(s.publications.length, 0);
+    await s.notice.close();
+  }
+  for (const [code, pattern] of [[0,/用户移除了/], [9800005,/任务校验失败/],
+    [9800006,/通知校验失败/], [1600007,/未找到 VPN 状态通知/], [201,/权限不足/]]) {
+    const s = simulation();
+    s.observe();
+    await s.enable();
+    if (!code) s.cancel(1);
+    else s.progressError = code;
+    s.now = 4500;
+    s.notice.sample(3000, 6000);
+    await flush();
+    assert.equal(s.read().rows.length, 1);
+    assert.match(s.read().rows[0].message, pattern);
+    s.notice.foreground();
+    await s.enable();
+    assert.equal(s.starts.length, 1, 'diagnostic detail never reopens a hidden task');
+    assert.equal(s.publications.length, 0);
+    await s.notice.close();
+  }
+  console.log('PASS transfer task incident categories, persisted redaction and no repost');
   for (const managed of [true, false]) {
     const s = simulation();
     if (managed) s.progress = [];
+    const transitions = [];
+    s.task.onSuspension = (paused, reason) => transitions.push([paused, reason]);
     s.startGate = gate();
     const starting = s.start();
     await flush();
@@ -160,6 +249,7 @@ function simulation() {
     assert.equal(await s.start(), true);
     stale({continuousTaskId:2, suspendState:true, suspendReason:4});
     assert.equal(s.task.awaitingForeground, false);
+    assert.deepEqual(transitions, [[true,4],[false,0],[true,4]]);
     await s.task.close();
     s.check();
   }
@@ -191,6 +281,7 @@ function simulation() {
     for (const fn of s.watchers) fn({id:1, reason, detailedReason:detail});
     await flush();
     assert.equal(s.reason, expected);
+    assert.equal(s.diagnostic, reason === 1 ? 3 : expected);
     assert.equal(s.task.awaitingForeground, expected !== 0);
     assert.deepEqual(s.stops, []);
     s.check();

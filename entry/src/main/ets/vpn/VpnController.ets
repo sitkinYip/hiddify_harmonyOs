@@ -54,6 +54,7 @@ function observeAuthorization(receive: (granted: boolean) => void): void {
 
 export class VpnController {
   proxyMode?: () => boolean;
+  protectionRequested?: () => boolean;
   onTraffic?: (up: number, down: number) => void;
   readonly incidents: VpnIncidents = new VpnIncidents();
   private faultWatch: VpnFaultWatch = new VpnFaultWatch();
@@ -117,7 +118,10 @@ export class VpnController {
   private stopReason: string = '';
   private restartSession: string = '';
   private guard: boolean = false;
+  // Keep the requested policy separate from the extension's applied policy.
+  private activationGuard: boolean = false;
   private queued: string = '';
+  private queuedGuard: boolean = false;
   private waitingReload: string = '';
   private reloadRetry: number = -1;
   private awaitingBlock: boolean = false;
@@ -136,6 +140,8 @@ export class VpnController {
     this.onChange = onChange;
     this.onStats = onStats;
     this.notice.onRemoved = (reason: number): void => this.incidents.noticeLost(reason);
+    this.notice.onSuspension = (suspended: boolean, reason: number): void =>
+      this.incidents.noticeSuspension(suspended, reason);
   }
 
   async attach(context: common.UIAbilityContext): Promise<void> {
@@ -237,6 +243,7 @@ export class VpnController {
     const fromCard = card !== undefined;
     this.preparing = true;
     this.cardStart = card;
+    this.activationGuard = !!card?.killSwitch || !!this.protectionRequested?.();
     this.change(VpnState.Starting, this.retriedExit ? 'VPN 扩展已退出，正在重新连接' : '');
     // A headless card has no authorization page or cancel button. A late
     // grant must never revive a request after this deadline.
@@ -262,6 +269,9 @@ export class VpnController {
       observeAuthorization(this.authorization);
       this.preparing = false;
       const request = vpnWant(this.bundle, session);
+      if (request.parameters && this.activationGuard) {
+        request.parameters['expectGuard'] = true;
+      }
       if (this.recoveryPending && request.parameters && member > 0 && revision > 0) {
         request.parameters['autoMember'] = member;
         request.parameters['autoCountry'] = country;
@@ -361,6 +371,7 @@ export class VpnController {
     this.cancelLoginRetry();
     this.restartSession = '';
     this.queued = '';
+    this.queuedGuard = false;
     this.requestStop('');
     return Promise.resolve();
   }
@@ -432,6 +443,7 @@ export class VpnController {
     }
     if (this.state === VpnState.Starting || this.state === VpnState.Reloading || this.awaitingBlock) {
       this.queued = replace || this.queued === 'replace' ? 'replace' : 'policy';
+      this.queuedGuard = this.queuedGuard || !!this.protectionRequested?.();
       return;
     }
     if (!this.connectedSession()) {
@@ -446,6 +458,10 @@ export class VpnController {
   }
 
   private requestReload(replace: boolean): void {
+    // Both deliveries of a marker must carry the same intent even if the
+    // settings page disappears while we wait for the acknowledgement.
+    const expectGuard = this.queuedGuard || !!this.protectionRequested?.();
+    this.queuedGuard = false;
     this.startReload();
     const marker = util.generateRandomUUID();
     const session = this.session;
@@ -456,10 +472,10 @@ export class VpnController {
     this.reloadRetry = setTimeout(() => {
       if (this.session === session && marker === this.waitingReload && this.state === VpnState.Reloading &&
         !this.awaitingBlock) {
-        notify(this.bundle, COMMAND, session, Signal.Reload, policy, marker);
+        notify(this.bundle, COMMAND, session, Signal.Reload, policy, marker, expectGuard);
       }
     }, 1200);
-    notify(this.bundle, COMMAND, session, Signal.Reload, policy, marker);
+    notify(this.bundle, COMMAND, session, Signal.Reload, policy, marker, expectGuard);
   }
 
   private startReload(): void {
@@ -683,12 +699,14 @@ export class VpnController {
         if (this.cardStart?.killSwitch) {
           this.guard = true;
         }
-        notify(this.bundle, COMMAND, id, Signal.Activate, typeof challenge === 'string' ? challenge : '');
+        notify(this.bundle, COMMAND, id, Signal.Activate, typeof challenge === 'string' ? challenge : '',
+          '', this.activationGuard);
       } else if (phase === Signal.Starting) {
         this.providerProgress(message.parameters?.['detail'] as string);
       } else if (ready) {
         this.providerOffer = '';
         this.cardStart = undefined;
+        this.activationGuard = false;
         this.checkingStart = true;
         if (!this.foreground) {
           notify(this.bundle, COMMAND, id, Signal.Visibility, 'hidden');
@@ -1097,6 +1115,7 @@ export class VpnController {
         // Lost IPC is neither evidence of a block nor permission to tear down
         // a potentially live VPN. Explicit disconnect still sends Stop below.
         this.queued = '';
+        this.queuedGuard = false;
         this.change(VpnState.Unconfirmed, 'VPN 扩展无响应，请检查系统 VPN 状态');
         this.requestStatus();
       } else {
@@ -1268,6 +1287,9 @@ export class VpnController {
     if (this.state !== state) {
       if (state === VpnState.Failed || state === VpnState.Unconfirmed) {
         this.incidents.failure(detail);
+      } else if (state === VpnState.Blocked && (detail === '请先添加订阅' || detail.startsWith('配置库暂时不可用') ||
+        detail.startsWith('暂时无法读取当前配置') || detail.startsWith('暂时无法读取连接设置'))) {
+        this.incidents.failure(detail);
       }
       hilog.info(0, 'Hiddify', 'VPN state=%{public}d foreground=%{public}d', state, this.foreground ? 1 : 0);
     }
@@ -1316,7 +1338,9 @@ export class VpnController {
     this.preparing = false;
     this.recoveredStartup = false;
     this.guard = false;
+    this.activationGuard = false;
     this.queued = '';
+    this.queuedGuard = false;
     this.routeKey = '';
     this.unanswered = 0;
     this.allowV6 = true;

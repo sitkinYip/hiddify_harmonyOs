@@ -3,6 +3,7 @@ import { SessionEvent } from '../profiles/Journal';
 
 // A card can fail before the page or even the native journal exists. Only
 // numeric times, codes and validated process memory counters go to disk.
+// Append only: indices are persisted across application upgrades.
 const LABELS: string[] = [
   'VPN 状态通知已移除', 'VPN 连接失败', 'VPN 扩展无响应', 'VPN 启动超时', '等待 VPN 授权超时',
   '卡片启动超时', '连接验证超时', 'HTTPS 检测失败', '检测流量未通过 VPN', '无法确认流量经过 VPN',
@@ -11,13 +12,28 @@ const LABELS: string[] = [
   '无法接收连接指令', '连接链式代理服务超时', 'VPN 扩展连接已中断',
   'VPN 扩展意外退出', 'VPN 扩展再次退出', 'VPN 恢复超时',
   'VPN 扩展已重连，隧道验证通过',
-  '系统已取消后台数据传输任务', '传输速率过低，系统已取消后台任务', '传输进度更新超时，系统已取消后台任务'
+  '系统已取消后台数据传输任务', '传输速率过低，系统已取消后台任务', '传输进度更新超时，系统已取消后台任务',
+  '系统已暂停后台数据传输任务', '传输速率过低，系统已暂停后台任务', '系统负载过高，后台任务已暂停',
+  '系统已恢复后台数据传输任务', '后台任务校验失败', '后台任务通知校验失败', '系统未找到 VPN 状态通知',
+  '后台任务权限不足', 'VPN 状态通知已禁用', '系统报告用户移除了后台任务通知',
+  '请先添加订阅', '配置库暂时不可用', '暂时无法读取当前配置', '节点测速暂未通过', '暂时无法读取连接设置'
 ];
 const LIMIT = 16;
 const RECOVERED = 25;
 const TASK_CANCELLED = 26;
 const TASK_LOW_SPEED = 27;
 const TASK_STALE = 28;
+const TASK_PAUSED = 29;
+const TASK_PAUSED_LOW_SPEED = 30;
+const TASK_PAUSED_HIGH_LOAD = 31;
+const TASK_RESUMED = 32;
+const TASK_INVALID = 33;
+const NOTICE_INVALID = 34;
+const NOTICE_MISSING = 35;
+const TASK_DENIED = 36;
+const NOTICE_DISABLED = 37;
+const NOTICE_DISMISSED = 38;
+const CHECKS_FAILED = 42;
 const SYSTEM_BASE = 100;
 // Append only. Keep in sync with vpnFaultKinds in native/go/journal.go.
 // LowMemory and MemoryLimit are legacy buckets. They cannot identify an
@@ -62,12 +78,17 @@ function memoryKB(value?: string | number): number | undefined {
 }
 
 function event(item: Incident): SessionEvent {
+  if (item.code === CHECKS_FAILED) {
+    // Latency checks alone cannot tell whether the tunnel has failed.
+    return { id: -item.at - 1, at: item.at, kind: 11, level: 3, source: 1, message: LABELS[item.code] };
+  }
   const recovery = item.code === RECOVERED;
   const system = item.code >= SYSTEM_BASE;
-  const warning = item.code === 0 || (item.code >= TASK_CANCELLED && item.code <= TASK_STALE) ||
+  const task = item.code >= TASK_CANCELLED && item.code <= NOTICE_DISMISSED;
+  const warning = item.code === 0 || (task && item.code !== TASK_RESUMED) ||
     (item.code >= SYSTEM_BASE + VpnFault.MemoryWarning &&
     item.code <= SYSTEM_BASE + VpnFault.OtherWarning);
-  const kind = system ? item.code : (recovery ? 1 : (warning ? 0 : 7));
+  const kind = system ? item.code : (recovery ? 1 : (warning || task ? 0 : 7));
   let message = system ? SYSTEM[item.code - SYSTEM_BASE] : LABELS[item.code];
   if (system && !warning) {
     if (item.pssKB !== undefined) {
@@ -78,7 +99,7 @@ function event(item: Incident): SessionEvent {
     }
   }
   return { id: -item.at - 1, at: item.at, kind: kind,
-    level: recovery ? 2 : (warning ? 3 : 4), source: 1, message: message };
+    level: recovery || item.code === TASK_RESUMED ? 2 : (warning ? 3 : 4), source: 1, message: message };
 }
 
 export class VpnIncidents {
@@ -116,12 +137,34 @@ export class VpnIncidents {
     this.add(code < 0 ? 1 : code);
   }
 
+  checksFailed(): void {
+    this.add(CHECKS_FAILED);
+  }
+
   noticeLost(reason: number = 0): void {
     switch (reason) {
       case 2: this.add(TASK_CANCELLED); break;
+      case 3: this.add(NOTICE_DISMISSED); break;
       case 4: this.add(TASK_LOW_SPEED); break;
       case 12: this.add(TASK_STALE); break;
+      case 201: this.add(TASK_DENIED); break;
+      case 9800005: this.add(TASK_INVALID); break;
+      case 9800006: this.add(NOTICE_INVALID); break;
+      case 1600007: this.add(NOTICE_MISSING); break;
+      case 1600004:
+      case 1600005:
+      case 1600020: this.add(NOTICE_DISABLED); break;
       default: this.add(0);
+    }
+  }
+
+  // Suspension and cancellation use different SDK enums. In particular,
+  // 12 means load pressure here and a progress timeout in noticeLost().
+  noticeSuspension(suspended: boolean, reason: number = 0): void {
+    if (!suspended) {
+      this.add(TASK_RESUMED);
+    } else {
+      this.add(reason === 4 ? TASK_PAUSED_LOW_SPEED : reason === 12 ? TASK_PAUSED_HIGH_LOAD : TASK_PAUSED);
     }
   }
 

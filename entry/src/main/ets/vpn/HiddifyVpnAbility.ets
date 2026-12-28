@@ -5,7 +5,7 @@ import { BusinessError, commonEventManager, systemDateTime } from '@kit.BasicSer
 import { VpnExtensionAbility, vpnExtension } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import core from 'libhiddify.so';
-import { AUTO_NODE, CHAIN_ERRORS, ProfileStore } from '../profiles/ProfileStore';
+import { AUTO_NODE, CHAIN_ERRORS, ProfileStore, SessionProfile } from '../profiles/ProfileStore';
 import { AppSettings, effectiveSettings, loadSettings, sourcePolicyIssue } from '../settings/SettingsStore';
 import { excludedRoutes } from '../settings/TunnelOptions';
 import { TunnelStats } from './HttpsProbe';
@@ -166,6 +166,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private fd: number = -1;
   private sourceRules: SourceRules = new SourceRules();
   private guard: boolean = false;
+  private expectGuard: boolean = false;
   private allowLan: boolean = false;
   private blockedReason: string = '';
   private blocking: boolean = false;
@@ -203,6 +204,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
     this.session = typeof id === 'string' ? id : '';
     this.ownerPid = typeof pid === 'number' ? pid : 0;
+    this.expectGuard = want.parameters?.['expectGuard'] === true;
     const member = want.parameters?.['autoMember'];
     const revision = want.parameters?.['profileRevision'];
     if (this.session && this.ownerPid && typeof member === 'number' && Number.isInteger(member) &&
@@ -338,6 +340,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     } else if (message.code === Signal.Reload) {
       const marker = message.parameters?.['marker'] as string;
       if (marker && validVpnId(marker) && marker !== this.reloadMarker && marker !== this.pendingMarker) {
+        this.expectGuard = this.expectGuard || message.parameters?.['expectGuard'] === true;
         this.reload(message.parameters?.['detail'] === 'replace', marker);
       }
     } else if (message.code === Signal.Verified && this.phase === Signal.Ready) {
@@ -360,6 +363,9 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       if (this.challenge && message.parameters?.['detail'] !== this.challenge) {
         return;
       }
+      // The authorization UI can recreate the Want without parameters.
+      // Accept the fallback only after validating this session's challenge.
+      this.expectGuard = this.expectGuard || message.parameters?.['expectGuard'] === true;
       clearTimeout(this.retryOwner);
       this.challenge = '';
       clearTimeout(this.deadline);
@@ -578,6 +584,31 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     return result;
   }
 
+  // A locked or busy database is not an empty profile list. Retry reads
+  // only, without starting another tunnel or refreshing the subscription.
+  private async readActive(store: ProfileStore): Promise<SessionProfile | undefined> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (this.phase !== Signal.Starting) {
+        return undefined;
+      }
+      try {
+        return await store.active();
+      } catch (error) {
+        const message = (error as Error)?.message;
+        if (message === '请先添加订阅') {
+          throw new Error('请先添加订阅');
+        }
+        const locked = message === '无法打开配置库，请解锁设备后重试';
+        if (attempt === 2 || (!locked && message !== '无法读取当前配置')) {
+          throw new Error(locked ? '配置库暂时不可用，请解锁设备后重试' : '暂时无法读取当前配置，请重试');
+        }
+        hilog.warn(0, 'Hiddify', 'Profile read retry=%{public}d open=%{public}d', attempt + 1, locked ? 1 : 0);
+        await new Promise<void>((resolve) => setTimeout(resolve, attempt === 0 ? 250 : 750));
+      }
+    }
+    return undefined;
+  }
+
   private async open(rebuild: boolean = true, retrying: boolean = false): Promise<void> {
     let step = '检查应用进程';
     try {
@@ -591,7 +622,18 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       step = '读取设置';
-      const settings = effectiveSettings(await loadSettings(this.context));
+      let missingSettings = false;
+      const settings = effectiveSettings(await loadSettings(this.context, (): void => { missingSettings = true; }));
+      // A missing row must not silently reset an existing protection policy.
+      // An explicit change in a valid settings row is still honored.
+      if (missingSettings && (this.guard || this.expectGuard)) {
+        throw new Error('Missing protection settings');
+      }
+      // A rules-only read can still be in flight when an authenticated
+      // replacement arrives. Its row cannot consume the queued request.
+      if (!this.pendingMarker) {
+        this.expectGuard = false;
+      }
       if (this.phase !== Signal.Starting) {
         return;
       }
@@ -623,12 +665,15 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       }
       step = '读取配置';
       const store = new ProfileStore(this.context);
-      const profile = await store.active();
+      const profile = await this.readActive(store);
+      if (!profile || this.phase !== Signal.Starting) {
+        return;
+      }
+      step = '读取链式代理';
       this.autoStart = profile.selected === AUTO_NODE;
       settings.bestIndex = profile.bestIndex ?? -1;
       this.ipv6 = settings.ipv6;
       this.systemDns = settings.dns === 'local';
-      step = '读取链式代理';
       const resume = this.autoStart && (settings.preferSameRegion || settings.autoRegions?.length) && this.recoveryRevision > 0 &&
         profile.updatedAt === this.recoveryRevision ? this.recoveryMember - 1 : -1;
       this.recoveryRevision = 0;
@@ -750,11 +795,13 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         return;
       }
       if (step === '读取配置') {
-        this.close('没有可用配置，请先导入或更新订阅');
+        const message = (err as Error)?.message;
+        this.close(message === '请先添加订阅' || message === '配置库暂时不可用，请解锁设备后重试' ?
+          message : '暂时无法读取当前配置，请重试');
         return;
       }
       if (step === '读取设置') {
-        this.close('请检查分流设置和应用列表');
+        this.close('暂时无法读取连接设置，请重试', true);
         return;
       }
       if (step === '读取链式代理') {

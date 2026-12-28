@@ -19,7 +19,7 @@ import { HdyLeakTest } from '../components/HdyLeakTest';
 import { HdyConnections } from '../components/HdyConnections';
 import { HdyNodeInfo } from '../components/HdyNodeInfo';
 import { HdyHealth } from '../components/HdyHealth';
-import { activeMember, eligibleDelays, failedPool, FlagInfo, flagFor, InfoReply, rememberFlag, statusDelay } from '../profiles/NodeDiagnostics';
+import { activeMember, eligibleDelays, failedChecks, FlagInfo, flagFor, InfoReply, rememberFlag, statusDelay } from '../profiles/NodeDiagnostics';
 import { HdyHomeNode } from '../components/HdyHomeNode';
 import { nodeLabel } from '../components/NodeRegion';
 import { HdyProfileCard, displaySize } from '../components/HdyProfileCard';
@@ -403,6 +403,7 @@ struct Index {
     this.controller.onProviderOffer = (token: string): void => this.offerDeepSearch(token);
     this.controller.onVpnLogin = (raw: string, session: string): void => this.failedLogin(raw, session);
     this.controller.proxyMode = (): boolean => this.config.serviceMode === 'proxy' && !this.config.killSwitch;
+    this.controller.protectionRequested = (): boolean => !!this.config.killSwitch;
     this.active = true;
     try {
       this.channel = installedChannel(this.inputContext());
@@ -422,6 +423,7 @@ struct Index {
     this.controller.incidents.onRecord = undefined;
     this.controller.onVpnLogin = undefined;
     this.controller.proxyMode = undefined;
+    this.controller.protectionRequested = undefined;
     this.pendingLogin = undefined;
     this.pendingLoginSession = '';
     this.promptSession = '';
@@ -504,12 +506,16 @@ struct Index {
       this.theme(this.config.theme);
       this.session = new NodeSession(context, this.store, this.controller, (view: NodeView, selected: string): void => {
         if (this.active) {
-          if (this.nodeView.testing && !view.testing && view.values.delays.length > 0) {
-            const count = view.values.delays.filter((ms: number): boolean => ms > 0).length;
-            this.record('可用节点 ' + count + ' / ' + view.values.delays.length);
+          if (this.nodeView.testing && !view.testing && view.freshDelays?.length) {
+            const count = eligibleDelays(view.freshDelays, view.sleeping, view.excluded)
+              .filter((ms: number): boolean => ms > 0).length;
+            this.record('可用节点 ' + count + ' / ' + view.freshDelays.length);
           }
           if (view.active >= 0 && this.nodeView.active !== view.active && selected === AUTO_NODE) {
             this.record('自动选择已更新');
+          }
+          if (this.checksFailed(view) && !this.checksFailed(this.nodeView)) {
+            this.controller.incidents.checksFailed();
           }
           this.nodeView = view;
           const current = this.profiles[0];
@@ -3465,6 +3471,10 @@ struct Index {
     return eligibleDelays(this.nodeView.values.delays, this.nodeView.sleeping, this.nodeView.excluded);
   }
 
+  private checksFailed(view: NodeView): boolean {
+    return failedChecks(view.freshDelays, this.profiles[0]?.nodes.length ?? 0, view.testing, view.sleeping, view.excluded);
+  }
+
   @Builder
   healthControls() {
     Row({ space: 4 }) {
@@ -3529,6 +3539,10 @@ struct Index {
         .textAlign(TextAlign.Center)
       if (this.profiles.length && this.vpnStatus === VpnState.Connected) {
         this.healthControls()
+      } else if (this.profiles.length && this.config.killSwitch && this.config.killSwitchHold !== false) {
+        // The middle column is vertically centred between the profile and
+        // the node. Retain the controls' slot through a protected hold.
+        Column().height(44).accessibilityLevel('no').hitTestBehavior(HitTestMode.None)
       }
       if (this.config.serviceMode === 'proxy' || this.config.allowConnectionFromLan || this.config.localProxyInVpn) {
         Button(this.config.serviceMode === 'proxy' ? this.text('手动设置代理', 'Set proxy manually') : this.text('代理连接信息', 'Proxy details'))
@@ -3536,9 +3550,10 @@ struct Index {
           .backgroundColor($r('app.color.ui_container')).systemMaterial(this.nodeSurface)
           .onClick((): void => this.openSetting(this.config.allowConnectionFromLan ? 'proxyLan' : 'proxyLocal'))
       }
-      if (this.profiles.length && failedPool(this.readyDelays(), this.profiles[0].nodes.length,
-        this.nodeView.testing)) {
-        Text(this.text('没有可用节点，点此重新测速', 'No available proxies. Retest')).fontSize(14).fontColor($r('app.color.ui_error'))
+      if (!this.vpnDetail && this.checksFailed(this.nodeView) && (this.vpnStatus === VpnState.Connected ||
+        this.vpnStatus === VpnState.Idle)) {
+        Text(this.text('节点测速暂未通过，点此重测', 'Latency checks failed. Retest')).fontSize(14)
+          .fontColor($r('app.color.ui_secondary'))
           .constraintSize({ minHeight: 44 }).id('hdy-no-available')
           .onClick((): void => { this.nodeAction('test', -1); })
       }

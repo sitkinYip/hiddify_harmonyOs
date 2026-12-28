@@ -1,7 +1,7 @@
 import { uiMaterial } from '@kit.ArkUI';
 import { NodeView } from '../profiles/NodeSession';
 import { AUTO_NODE, bestNode, VpnProfile } from '../profiles/ProfileStore';
-import { eligibleDelays, failedPool, infoError, InfoReply, NodeInfo, statusDelay } from '../profiles/NodeDiagnostics';
+import { eligibleDelays, failedChecks, infoError, InfoReply, NodeInfo, statusDelay } from '../profiles/NodeDiagnostics';
 import { AppSettings, autoModeLabel } from '../settings/SettingsStore';
 import { HdyPsiphonRegion } from '../settings/ChainProvider';
 import { nodeLabel } from './NodeRegion';
@@ -108,8 +108,8 @@ export struct HdyHealth {
   }
 
   private down(): boolean {
-    return failedPool(eligibleDelays(this.view.values.delays, this.view.sleeping, this.view.excluded),
-      this.profile.nodes.length, this.view.testing);
+    return failedChecks(this.view.freshDelays, this.profile.nodes.length, this.view.testing,
+      this.view.sleeping, this.view.excluded);
   }
 
   private chainIssue(): boolean {
@@ -125,7 +125,7 @@ export struct HdyHealth {
       return this.problem;
     }
     if (this.down()) {
-      return '没有可用节点';
+      return '节点测速暂未通过';
     }
     if (this.config.chainStatus === 'unblocker' && (this.chainIssue() || this.hop?.hop !== 'ready')) {
       return this.chainIssue() ? '前置代理未就绪' : '等待前置代理';

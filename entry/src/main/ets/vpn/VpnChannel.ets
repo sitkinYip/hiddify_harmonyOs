@@ -88,10 +88,14 @@ export function unlisten(subscriber?: commonEventManager.CommonEventSubscriber):
 }
 
 export function notify(bundle: string, event: string, session: string, signal: Signal, detail: string = '',
-  marker: string = ''): void {
+  marker: string = '', expectGuard: boolean = false): void {
   try {
+    const parameters: Record<string, Object> = { 'detail': detail, 'marker': marker };
+    if (expectGuard) {
+      parameters['expectGuard'] = true;
+    }
     commonEventManager.publish(event, {
-      bundleName: bundle, code: signal, data: session, parameters: { detail: detail, marker: marker }
+      bundleName: bundle, code: signal, data: session, parameters: parameters
     }, (err) => {
       if (err) {
         hilog.warn(0x0000, 'VpnChannel', 'Event delivery error %{public}d', err.code);

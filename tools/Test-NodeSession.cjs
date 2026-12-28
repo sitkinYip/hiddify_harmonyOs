@@ -110,6 +110,7 @@ async function main() {
     await session.run('clearSpeed',-1,{});
     assert.equal(app.cleared,true);
     assert.deepEqual(app.views.at(-1).values, {delays:[9,20],downloads:[],uploads:[]});
+    assert.deepEqual(app.views.at(-1).freshDelays,[9,20]);
     session.connect(true);
     app.replies.push(response({testing:true,usage:[1200,200],invalid:[1],downloads:[-2,-3]}));
     await session.run('speed',-1,{},plan);

@@ -6,6 +6,7 @@ import { VpnController } from '../vpn/VpnController';
 import { SpeedPlan } from './SpeedPlan';
 
 export interface NodeView {
+  freshDelays?: number[];
   usage?: number[];
   invalid?: number[];
   upgrades?: number[];
@@ -308,7 +309,7 @@ export class NodeSession {
     const recent = result.recent ?? -1;
     this.view = { values: data, active: serving && !distributed ? result.active : -1,
       usage: result.usage ?? this.view.usage, invalid: result.invalid ?? this.view.invalid,
-      upgrades: result.upgrades ?? this.view.upgrades,
+      upgrades: result.upgrades ?? this.view.upgrades, freshDelays: result.delays,
       freshDownloads: result.downloads, freshUploads: result.uploads,
       sleeping: this.online ? result.sleeping ?? [] : [], excluded: this.online ? result.excluded ?? [] : this.excluded,
       distributed: distributed, testing: result.testing,
@@ -353,7 +354,8 @@ export class NodeSession {
     this.last = '';
     this.stable = empty;
     const current = this.view;
-    this.view = { values: empty, active: current.active, testing: false, freshDownloads: [], freshUploads: [],
+    this.view = { values: empty, active: current.active, testing: false, freshDelays: current.freshDelays,
+      freshDownloads: [], freshUploads: [],
       usage: current.usage, invalid: current.invalid, upgrades: current.upgrades, sleeping: current.sleeping, excluded: current.excluded,
       distributed: current.distributed, recent: current.recent };
     this.update(this.view, '');

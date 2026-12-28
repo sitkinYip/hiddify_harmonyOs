@@ -31,6 +31,10 @@ function size(bytes: number): string {
 
 export class TunnelNotice {
   onRemoved?: (reason: number) => void;
+  set onSuspension(callback: (suspended: boolean, reason: number) => void) {
+    this.transfer.onSuspension = callback;
+  }
+
   set style(value: NoticeStyle) {
     this.transfer.style = value;
   }
@@ -79,7 +83,7 @@ export class TunnelNotice {
     return this.pending ?? Promise.resolve();
   }
 
-  private removed(event: string, reason: number = 0): void {
+  private removed(event: string, reason: number = 0, diagnostic: number = 0): void {
     if (this.event !== event || !this.bundle || !this.session) {
       return;
     }
@@ -89,7 +93,8 @@ export class TunnelNotice {
       this.hiddenSession = this.session;
     }
     hilog.info(0, 'Hiddify', 'Notice hidden');
-    this.onRemoved?.(reason);
+    // Diagnostic detail is never an instruction to repost a notification.
+    this.onRemoved?.(diagnostic || reason);
     this.close();
   }
 
@@ -166,7 +171,7 @@ export class TunnelNotice {
         this.owner = undefined;
         const event = this.event;
         const started = await this.transfer.start(owner, this.hold ? undefined : this.stopAgent,
-          (reason: number): void => this.removed(event, reason));
+          (reason: number, diagnostic: number): void => this.removed(event, reason, diagnostic));
         if (!this.bundle || this.session !== session) {
           return;
         }
@@ -212,7 +217,7 @@ export class TunnelNotice {
       const code = (err as BusinessError).code;
       hilog.warn(0, 'Hiddify', 'Notice publish failed code=%{public}d', code ?? 0);
       if (code === 1600007 && this.published) {
-        this.removed(this.event);
+        this.removed(this.event, 0, code);
       } else if (!this.stopAgent || [401, 1600004, 1600005, 1600014, 1600020].includes(code)) {
         this.bundle = '';
       } else {

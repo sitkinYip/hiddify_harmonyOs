@@ -158,6 +158,29 @@ export function failedPool(delays: number[], count: number, testing: boolean): b
   return count > 0 && !testing && delays.length === count && delays.every((ms: number) => ms === -1);
 }
 
+// Cached measurements fill zeroes in the list. Neither those values nor
+// a parked/excluded member are evidence of a current connection failure.
+export function failedChecks(delays: number[] | undefined, count: number, testing: boolean,
+  sleeping?: number[], excluded?: number[]): boolean {
+  if (!delays || testing || count < 1 || delays.length !== count) {
+    return false;
+  }
+  if (!sleeping?.length && !excluded?.length) {
+    return failedPool(delays, count, testing);
+  }
+  const omit = new Set<number>((sleeping ?? []).concat(excluded ?? []));
+  let tested = false;
+  for (let i = 0; i < count; i++) {
+    if (!omit.has(i)) {
+      if (delays[i] !== -1) {
+        return false;
+      }
+      tested = true;
+    }
+  }
+  return tested;
+}
+
 export function activeMember(selected: string, names: string[], auto: string, active: number,
   distributed: boolean, recent: number): number {
   const index = selected === auto ? (distributed ? recent : active) : names.indexOf(selected);

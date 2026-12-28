@@ -108,7 +108,7 @@ export struct HdyHomeNode {
       this.goal()
       SymbolGlyph($r('sys.symbol.chevron_right')).fontSize('16vp').fontColor([$r('app.color.ui_secondary')])
     }
-    .width('100%').padding({ top: 12, bottom: 12, left: 9, right: 12 })
+    .width('100%').constraintSize({ minHeight: 77 }).padding({ top: 12, bottom: 12, left: 9, right: 12 })
     .backgroundColor(this.surface ? Color.Transparent : $r('app.color.ui_surface'))
     .borderRadius(15).systemMaterial(this.surface).id('hdy-nodes')
     .accessibilityText(this.description)

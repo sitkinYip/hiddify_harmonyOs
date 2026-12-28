@@ -25,7 +25,7 @@ function matchesTask(item: backgroundTaskManager.ContinuousTaskInfo, ticket: Tra
 
 interface TransferRun {
   context: common.UIAbilityContext;
-  onCancel: (reason: number) => void;
+  onCancel: (reason: number, diagnostic: number) => void;
   stopAgent?: WantAgent;
   homeAgent?: WantAgent;
   listener?: (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void;
@@ -70,6 +70,7 @@ export function noticeTitle(mode: string, tx: number, rx: number, style?: Notice
 // corresponding notification. A swipe must never create a replacement.
 export class TransferTask {
   style?: NoticeStyle;
+  onSuspension?: (suspended: boolean, reason: number) => void;
   // A recovered extension can have a new session ID while the owner has
   // stayed in the background. That must not override an OS suspension.
   private deferred: boolean = false;
@@ -86,7 +87,7 @@ export class TransferTask {
   }
 
   async start(context: common.UIAbilityContext, stopAgent: WantAgent | undefined,
-    onCancel: (reason: number) => void): Promise<boolean> {
+    onCancel: (reason: number, diagnostic: number) => void): Promise<boolean> {
     if (this.current?.ready) {
       return this.current.ready;
     }
@@ -105,7 +106,7 @@ export class TransferTask {
       if (run.releaseFailed) {
         // A task which failed both its first update and stop can still own
         // the system notification. Do not publish a second one over it.
-        run.onCancel(0);
+        run.onCancel(0, 0);
       }
     }
     return started && this.current === run;
@@ -151,7 +152,8 @@ export class TransferTask {
           this.deferred = system;
           // The OS has already stopped this task. Never stop a subsequent task on its behalf.
           run.ticket = undefined;
-          this.cancelled(run, system ? (detail === 4 || detail === 12 ? detail : 2) : 0);
+          const reason = system ? (detail === 4 || detail === 12 ? detail : 2) : 0;
+          this.cancelled(run, reason, info.reason === 1 && detail === 3 ? 3 : reason);
         });
       };
       backgroundTaskManager.on('continuousTaskCancel', listener);
@@ -165,6 +167,7 @@ export class TransferTask {
             this.deferred = false;
             run.last = undefined;
             hilog.warn(0, 'Hiddify', 'Transfer task resumed');
+            this.suspension(false);
           }
         });
       };
@@ -174,6 +177,7 @@ export class TransferTask {
             run.suspended = true;
             this.deferred = true;
             hilog.warn(0, 'Hiddify', 'Transfer task suspended reason=%{public}d', info.suspendReason);
+            this.suspension(true, info.suspendReason);
           }
         });
       };
@@ -218,10 +222,18 @@ export class TransferTask {
       const code = (err as BusinessError).code ?? 0;
       hilog.warn(0, 'Hiddify', 'Transfer task start failed code=%{public}d', code);
       if (code === 201 || code === 9800006) {
-        this.cancelled(run);
+        this.cancelled(run, 0, code);
       }
     }
     return false;
+  }
+
+  private suspension(suspended: boolean, reason: number = 0): void {
+    try {
+      this.onSuspension?.(suspended, reason === 4 || reason === 12 ? reason : 0);
+    } catch {
+      // Recording an event must not change the task or its notification.
+    }
   }
 
   private async checkTask(run: TransferRun): Promise<void> {
@@ -311,7 +323,7 @@ export class TransferTask {
         const code = (reason as BusinessError).code ?? 0;
         hilog.warn(0, 'Hiddify', 'Transfer progress failed code=%{public}d', code);
         if (code === 201 || code === 9800005 || code === 9800006 || code === NOTICE_MISSING) {
-          this.cancelled(run);
+          this.cancelled(run, 0, code);
           return false;
         }
         if (code === 9800004 || code === 9800007) {
@@ -358,7 +370,7 @@ export class TransferTask {
       // A disabled notification or slot also forbids a regular notice on
       // startup. A device refusing only the live template can still fall back.
       if (code === NOTICE_MISSING || code === 1600004 || code === 1600005 || code === 1600020) {
-        this.cancelled(run);
+        this.cancelled(run, 0, code);
         return false;
       }
       // Only retry service errors, throttling and resource shortages.
@@ -370,11 +382,11 @@ export class TransferTask {
     }
   }
 
-  private cancelled(run: TransferRun, reason: number = 0): void {
+  private cancelled(run: TransferRun, reason: number = 0, diagnostic: number = 0): void {
     if (this.current === run) {
       this.close();
       try {
-        run.onCancel(reason);
+        run.onCancel(reason, diagnostic);
       } catch {
         hilog.warn(0, 'Hiddify', 'Transfer task cancellation callback failed');
       }
