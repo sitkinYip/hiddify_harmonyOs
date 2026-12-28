@@ -2,14 +2,26 @@
 
 [下载未签名 HAP](https://github.com/sitkinYip/hiddify_harmonyOs/releases/download/v0.1.0/Hiddify-HarmonyOS-v0.1.0-unsigned.hap) · [全部附件](https://github.com/sitkinYip/hiddify_harmonyOs/releases/tag/v0.1.0) · [在线安装指南](https://github.com/sitkinYip/hiddify_harmonyOs/blob/main/docs/installation.md)
 
-最低要求 **HarmonyOS API 26**。HAP 需要在电脑上用自己的调试证书签名，直接在手机上点开无法安装。应用包名是 `com.sitkinyip.hiddify`，桌面名称为「Hiddify」。
+最低要求 **HarmonyOS API 26**。下载的 HAP 需要先签名，直接在手机上点开无法安装。应用包名是 `com.sitkinyip.hiddify`，桌面名称为「Hiddify」。
 
 **已经装过？** 请先确认能找回订阅链接和手动添加的节点。用原来的签名覆盖安装。遇到签名冲突时先停下，卸载可能让本地加密数据无法恢复。
 
 ## 选择安装方式
 
+- **希望用图形界面**，可以了解[小白调试助手](#小白调试助手)。这是第三方工具，使用前请确认自己接受它的账号和证书处理方式。
 - **已有个人调试证书和 Profile**，按下文给下载的 HAP 签名。无需编译 Go 核心。
 - **没有签名材料**，可以从[本版源码](https://github.com/sitkinYip/hiddify_harmonyOs/tree/v0.1.0#从源码构建)构建。按[开发环境说明](https://github.com/sitkinYip/hiddify_harmonyOs/blob/v0.1.0/docs/development.md#准备构建环境)准备工具链和核心。用 DevEco Studio 打开工程，连接手机，在 File → Project Structure → Project → Signing Configs 选择 default，启用自动签名，按提示登录华为开发者账号，选择目标设备后运行 entry。自动签名针对工程生效。
+
+## 小白调试助手
+
+[小白调试助手（Auto-Installer）](https://github.com/likuai2010/auto-installer)是社区开发的图形化签名和安装工具。作者提供 Windows 和 macOS 版本。首次安装建议在电脑上操作。
+
+1. 从本项目发布页下载文件名以 `-unsigned.hap` 结尾的附件，按下文[核对文件](#1-核对文件)。无需解压 HAP。
+2. 从[助手作者的发布页](https://github.com/likuai2010/auto-installer/releases)选择与电脑系统匹配的压缩包。助手自己的 `.hap` 是手机端工具。
+3. 在手机上打开开发者模式和 USB 调试，连接自己的电脑并确认信任。打开助手，核对目标设备。选择本地 HAP，按提示为这台手机配置个人调试签名，再安装。只有已签名的包才适合直接安装。
+4. 若无法取得匹配的签名、出现证书冲突或要求先卸载，停止操作。可以改用下文的 DevEco Studio 方式。安装完成后可关闭 USB 调试。
+
+作者在 [3.1 版说明](https://github.com/likuai2010/auto-installer/releases/tag/3.1.0)中提到会保留登录状态，并创建账号和备份文件。请勿使用公用电脑、分享这些文件或把签名材料发给代签服务。本文按作者公开说明整理，尚未用该工具实测本项目的安装与续签。
 
 ## 给下载的 HAP 签名
 
