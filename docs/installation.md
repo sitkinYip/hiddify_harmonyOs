@@ -1,16 +1,18 @@
-# 在手机上安装 Hiddify v0.1.1
+# 在手机上安装 Hiddify v0.1.2
 
-[下载未签名 HAP](https://github.com/sitkinYip/hiddify_harmonyOs/releases/download/v0.1.1/Hiddify-HarmonyOS-v0.1.1-arm64-v8a-unsigned.hap) · [全部附件](https://github.com/sitkinYip/hiddify_harmonyOs/releases/tag/v0.1.1) · [在线安装指南](https://github.com/sitkinYip/hiddify_harmonyOs/blob/main/docs/installation.md)
+[下载未签名 HAP](https://github.com/sitkinYip/hiddify_harmonyOs/releases/download/v0.1.2/Hiddify-HarmonyOS-v0.1.2-arm64-v8a-unsigned.hap) · [全部附件](https://github.com/sitkinYip/hiddify_harmonyOs/releases/tag/v0.1.2) · [在线安装指南](https://github.com/sitkinYip/hiddify_harmonyOs/blob/main/docs/installation.md)
 
-本版适用于 **ARM64 手机，HarmonyOS API 26 起**。HAP 下载约 38.5 MB。安装时系统会解压原生库，请预留足够空间。下载页面的源码包只供开发使用。下载的 HAP 需要先签名，直接在手机上点开无法安装。应用包名是 `com.sitkinyip.hiddify`，桌面名称为「Hiddify」。
+本版适用于 **ARM64 手机，HarmonyOS API 26 起**。HAP 下载约 38.6 MB。安装时系统会解压原生库，请预留足够空间。下载页面的源码包只供开发使用。下载的 HAP 需要先签名，直接在手机上点开无法安装。应用包名是 `com.sitkinyip.hiddify`，桌面名称为「Hiddify」。
 
 **已经装过？** 请先确认能找回订阅链接和手动添加的节点。用原来的签名覆盖安装。遇到签名冲突时先停下，卸载可能让本地加密数据无法恢复。
+
+如需核对旧版本，见 [v0.1.1 安装指南和校验值](https://github.com/sitkinYip/hiddify_harmonyOs/blob/be02541393ef5801dcbe6c3471e52affbabc03a1/docs/installation.md)。
 
 ## 选择安装方式
 
 - **希望用图形界面**，可以了解[小白调试助手](#小白调试助手)。这是第三方工具，使用前请确认自己接受它的账号和证书处理方式。
 - **已有个人调试证书和 Profile**，按下文给下载的 HAP 签名。无需编译 Go 核心。
-- **没有签名材料**，可以从[本版源码](https://github.com/sitkinYip/hiddify_harmonyOs/tree/v0.1.1#从源码构建)构建。按[开发环境说明](https://github.com/sitkinYip/hiddify_harmonyOs/blob/v0.1.1/docs/development.md#准备构建环境)准备工具链和核心。用 DevEco Studio 打开工程，连接手机，在 File → Project Structure → Project → Signing Configs 选择 default，启用自动签名，按提示登录华为开发者账号，选择目标设备后运行 entry。自动签名针对工程生效。
+- **没有签名材料**，可以从[本版源码](https://github.com/sitkinYip/hiddify_harmonyOs/tree/v0.1.2#从源码构建)构建。按[开发环境说明](https://github.com/sitkinYip/hiddify_harmonyOs/blob/v0.1.2/docs/development.md#准备构建环境)准备工具链和核心。用 DevEco Studio 打开工程，连接手机，在 File → Project Structure → Project → Signing Configs 选择 default，启用自动签名，按提示登录华为开发者账号，选择目标设备后运行 entry。自动签名针对工程生效。
 
 ## 小白调试助手
 
@@ -32,14 +34,14 @@
 在一个本机专用文件夹里放好 HAP，在该文件夹打开 PowerShell。以下命令在同一个窗口执行。
 
 ```powershell
-$unsigned = '.\Hiddify-HarmonyOS-v0.1.1-arm64-v8a-unsigned.hap'
-$expected = '41d20af406c0e4edb87e27343868f4c54dff417f57a39ea23e9397571d888b40'
+$unsigned = '.\Hiddify-HarmonyOS-v0.1.2-arm64-v8a-unsigned.hap'
+$expected = '1229aeed3c9319285e3bbe28a2d9b2570805cd8fde9461b469194c68bbaa2a24'
 if ((Get-FileHash -LiteralPath $unsigned -Algorithm SHA256).Hash -ne $expected) {
     throw '校验失败，请从本项目的 GitHub 发布页重新下载'
 }
 ```
 
-这串 SHA-256 只适用于 v0.1.1 的原始未签名包。签名后文件会变化。
+这串 SHA-256 只适用于 v0.1.2 的原始未签名包。签名后文件会变化。
 
 ### 2. 准备个人签名材料
 
@@ -64,7 +66,7 @@ $java = Join-Path $studio 'jbr\bin\java.exe'
 $tools = Join-Path $studio 'sdk\default\openharmony\toolchains'
 $jar = Join-Path $tools 'lib\hap-sign-tool.jar'
 $hdc = Join-Path $tools 'hdc.exe'
-$signed = '.\Hiddify-HarmonyOS-v0.1.1-signed.hap'
+$signed = '.\Hiddify-HarmonyOS-v0.1.2-signed.hap'
 
 $signArgs = @(
     'sign-app', '-mode', 'localSign', '-keyAlias', $keyAlias,
@@ -102,4 +104,4 @@ $device = '替换为目标设备标识'
 
 在首页点「＋」导入可信的订阅或节点，点连接并确认系统 VPN 授权。项目不提供订阅。默认情况下，连接会接管手机流量。返回桌面可以保持连接，从最近任务划掉 Hiddify 会断开。详见[首次连接与分应用设置](https://github.com/sitkinYip/hiddify_harmonyOs#第一次连接)。
 
-本版已在本地用临时测试材料验证签名和验签。真机联测使用开发调试包。不同账号、证书和设备的安装结果以系统校验为准。
+真机验证使用同一份 ARM64 发布构建，由开发者在本地签名后覆盖安装。不同账号、证书和设备的安装结果以系统校验为准。

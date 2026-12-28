@@ -4,7 +4,7 @@
 
 上游应用使用 Flutter，鸿蒙版用 ArkTS 和 ArkUI 重写了界面。订阅解析和流量转发仍由 [Hiddify Core v6.2.1](https://github.com/hiddify/hiddify-core/tree/bb574df75ae6f703420e1748657eecc2e9fff9ce) 负责。连接时，这个 Go 核心运行在 HarmonyOS 的 VPN 扩展中。
 
-当前为 [v0.1.1 预发布版](https://github.com/sitkinYip/hiddify_harmonyOs/releases/tag/v0.1.1)，最低要求 **HarmonyOS API 26**。可[下载 ARM64 手机包（未签名，38.5 MB）](https://github.com/sitkinYip/hiddify_harmonyOs/releases/download/v0.1.1/Hiddify-HarmonyOS-v0.1.1-arm64-v8a-unsigned.hap)，按[自签名安装教程](docs/installation.md)装到手机，也可以[从源码构建](#从源码构建)。应用在桌面上显示为「Hiddify」。
+当前为 [v0.1.2 预发布版](https://github.com/sitkinYip/hiddify_harmonyOs/releases/tag/v0.1.2)，最低要求 **HarmonyOS API 26**。可[下载 ARM64 手机包（未签名，38.6 MB）](https://github.com/sitkinYip/hiddify_harmonyOs/releases/download/v0.1.2/Hiddify-HarmonyOS-v0.1.2-arm64-v8a-unsigned.hap)，按[自签名安装教程](docs/installation.md)装到手机，也可以[从源码构建](#从源码构建)。应用在桌面上显示为「Hiddify」。
 
 <p align="center">
   <img src="docs/images/home.jpeg" width="30%" alt="首页，显示当前订阅、连接按钮和所选节点">
@@ -31,7 +31,7 @@
 ## 功能与兼容性
 
 - 在[订阅管理](docs/proxy.md#订阅管理)中批量更新订阅，按名称、协议或地区筛选节点。导入和刷新时可查看可用、跳过和筛除的节点数。应用在前台时会检查哪些订阅需要更新，更新失败时保留原配置。
-- 节点页可以测延迟和带宽。[自动选择](docs/proxy.md#节点自动选择与切换)有 8 种策略，包括保持稳定、首个可用和负载均衡。
+- 节点页可以测延迟和带宽。[自动选择](docs/proxy.md#节点自动选择与切换)有 8 种策略，包括保持稳定、首个可用和负载均衡。在「设置 → 自动选择」可以限定地区，或让应用优先保留当前出口地区。
 - 已连接时，在首页点[连接健康](docs/proxy.md#连接健康和活动连接)查看各跳状态，点国旗检查实际出口或服务可用性。右上角的「活动连接」可查每条连接的应用、规则、流量和实际节点。
 - 在「活动连接」输入目标可[试算路由](docs/proxy.md#路由试算与泄漏检查)。首页盾牌提供泄漏检查，断开后可以检查当前网络。
 - 在节点列表设置 [Keep Top](docs/proxy.md#keep-top)。可按订阅保留最快的几个节点、手选节点，或让休眠节点重新参加测速。
