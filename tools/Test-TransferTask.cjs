@@ -33,7 +33,7 @@ function simulation() {
       return id;
     },
     async getAllContinuousTasks() {
-      return s.list ?? (s.progress ? [] : [{notificationId:901, continuousTaskId:1, backgroundModes:['dataTransfer']}]);
+      return s.list ?? [{notificationId:901, continuousTaskId:1, backgroundModes:['dataTransfer']}];
     },
     updateDataTransferProgress(ctx, progress) {
       s.progressAttempts.push(progress.continuousTaskId);
@@ -73,43 +73,23 @@ function simulation() {
   };
   const log = (...args) => s.logs.push(args);
   const modules = {
-    '@kit.ArkTS': { util: { generateRandomUUID: require('node:crypto').randomUUID } },
     '@kit.BasicServicesKit': { deviceInfo: { apiAvailable: version => version === '26.0.1' && !!s.progress } },
     '@kit.AbilityKit': { wantAgent: agents }, '@kit.BackgroundTasksKit': { backgroundTaskManager: tasks },
     '@kit.NotificationKit': { notificationManager: notifications }, '@kit.PerformanceAnalysisKit': { hilog: { info: log, warn: log } }
   };
   const exports = {};
-  const timers = new Map();
-  let seq = 0;
-  new Function('exports', 'require', 'Date', 'setTimeout', 'clearTimeout', js)(
-    exports, name => modules[name], { now: () => s.now },
-    (callback, delay) => { timers.set(++seq, { callback, due: s.now + delay }); return seq; },
-    id => timers.delete(id));
-  s.tick = ms => {
-    s.now += ms;
-    for (const [id, timer] of timers) {
-      if (s.now >= timer.due) {
-        timers.delete(id);
-        timer.callback();
-      }
-    }
-  };
-  s.tap = want => exports.receiveTransferTap(want);
+  new Function('exports', 'require', 'Date', js)(exports, name => modules[name], { now: () => s.now });
   s.task = new exports.TransferTask();
   s.start = (withButton = true) => s.task.start(context, withButton ? stopAgent : undefined, () => { s.cancelled++; });
   s.cancel = id => [...s.watchers].forEach(listener => listener({ id, reason: 1, detailedReason: 3 }));
-  s.advance = (ms, up, down) => { s.tick(ms); s.task.sample(up, down); };
+  s.advance = (ms, up, down) => { s.now += ms; s.task.sample(up, down); };
   s.check = () => {
-    assert.equal(timers.size, 0);
     assert.equal(s.watchers.size, 0);
     assert.equal(s.actions.length, s.cancelledAgents.length);
     assert.ok(s.cancelledAgents.every(agent => agent.kind === 'home'));
     for (const action of s.actions) {
       assert.equal(action.actionType, agents.OperationType.START_ABILITY);
-      const {action: token, ...home} = action.wants[0];
-      assert.deepEqual(home, {bundleName:'test.local', abilityName:'EntryAbility'});
-      if (s.progress) assert.match(token, /^hdy\.open\.[0-9a-f-]{36}$/);
-      else assert.equal(token, undefined);
+      assert.deepEqual(action.wants, [{bundleName:'test.local', abilityName:'EntryAbility'}]);
     }
     for (const progress of s.progress ?? []) {
       assert.equal(progress.wantAgent.kind, 'home');
@@ -173,7 +153,6 @@ function simulation() {
     assert.match(s.progress[1].progressInfo.title, /1\.0 KB\/s.*2\.0 KB\/s/);
     assert.equal(s.publications.length, 0);
     s.cancel(1);
-    s.tick(1600);
     await flush();
     s.advance(10000, 0, 0);
     assert.equal(s.progress.length, 2);
@@ -187,30 +166,6 @@ function simulation() {
     held.check();
     console.log('PASS API 26.0.1 managed transfer always opens the app on body taps');
   }
-  for (const mode of ['before', 'after', 'close', 'swipe', 'unrelated', 'expired', 'otherReason']) {
-    const s = simulation();
-    s.progress = [];
-    assert.ok(await s.start());
-    const want = s.actions[0].wants[0];
-    if (['before','expired','otherReason'].includes(mode)) assert.ok(s.tap(want));
-    if (mode === 'expired') s.tick(1700);
-    if (mode === 'otherReason') [...s.watchers][0]({id:1, detailedReason:12});
-    else s.cancel(1);
-    if (mode === 'unrelated') assert.equal(s.tap({action:'hdy.open.stale'}), false);
-    if (['after','close'].includes(mode)) assert.ok(s.tap(want));
-    if (mode === 'close') await s.task.close();
-    s.advance(1800, 10, 20);
-    await flush();
-    const restored = ['before','after'].includes(mode);
-    assert.equal(s.starts.length, restored ? 2 : 1, mode);
-    assert.equal(s.cancelled, restored || mode === 'close' ? 0 : 1, mode);
-    assert.equal(s.tap(want), false);
-    assert.deepEqual(s.stops, []);
-    await s.task.close();
-    assert.deepEqual(s.stops, restored ? [2] : []);
-    s.check();
-  }
-  console.log('PASS only an actual tap can renew a dismissed task, with both event orders');
   for (const withButton of [true, false]) {
     const s = simulation();
     s.progress = [];

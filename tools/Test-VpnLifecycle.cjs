@@ -30,7 +30,8 @@ function simulation(options = {}) {
   const samples = [];
   const api = { states, samples, alive: true, probes: 0, sockets: 0, destroyed: 0, stopped: 0, holdProbe: options.holdFirst,
     starts: [], reloads: [], signals: [], key: routeKey, content: 'PRIVATE_CONTENT',
-    selected: options.auto ? -1 : 0, saved: '', commands: [], resultParts: 0, notices: 0, noticeClosed: 0, uplink: 11 };
+    selected: options.auto ? -1 : 0, saved: '', commands: [], resultParts: 0, uplink: 11,
+    notifying: false, notices: 0, noticeOpens: 0, noticeClosed: 0, duplicateNotices: 0 };
   const nodeCount = options.count ?? 3;
   const names = Array.from({ length: nodeCount }, (_, index) => 'PRIVATE_NODE' + index);
   const network = {};
@@ -347,16 +348,32 @@ function simulation(options = {}) {
     'libhiddify.so': { default: core },
     '@kit.ArkData': {},
     '../notifications/TunnelNotice': { TunnelNotice: class {
-      enable(bundle, enabled, _proxy, _session, _context, stop, hold) {
+      enable(bundle, enabled, proxy, session, _context, stop, hold) {
         assert.equal(bundle, app.applicationInfo.name);
-        api.notifying = enabled;
+        if (!enabled) return this.close();
+        if (api.notifying || this.closing) api.duplicateNotices++;
+        api.notifying = true;
+        api.noticeSession = session;
+        api.noticeProxy = proxy;
         api.noticeStop = stop;
         api.noticeHold = hold;
-        api.noticeOpens = (api.noticeOpens ?? 0) + 1;
+        api.noticeOpens++;
         if (options.gateNotice) return new Promise(resolve => { api.releaseNotice = resolve; });
+        return Promise.resolve();
       }
       sample() { if (api.notifying) api.notices++; }
-      async close() { if (api.notifying) api.notifying = false; api.noticeClosed++; }
+      async close() {
+        // The real TunnelNotice serializes cancellation of the shared notification ID.
+        if (this.closing) return this.closing;
+        if (!api.notifying) return;
+        api.notifying = false;
+        api.noticeClosed++;
+        if (api.holdNoticeClose) {
+          this.closing = new Promise(resolve => { api.releaseNoticeClose = resolve; });
+          await this.closing;
+          this.closing = undefined;
+        }
+      }
     } },
     '../profiles/ProfileStore': { AUTO_NODE: '#hdy-auto#', CHAIN_ERRORS: ['请在链式代理设置中确认服务商授权'], ProfileStore: class {
       async measurementKey() { return api.key; }
@@ -478,6 +495,7 @@ async function check(name, options, test) {
   }
   assert.equal(app.destroyed, app.sockets);
   assert.equal(app.stopped, app.starts.length);
+  assert.equal(app.duplicateNotices, 0);
   app.ui.detach();
   console.log('PASS', name);
   pendingTest = '';
@@ -493,7 +511,7 @@ async function main() {
     assert.equal(app.starts[0].fd, -2);
     assert.equal(app.starts[0].config.lanSharingPassword, 'PRIVATE_SECRET');
     assert.equal(app.ui.activeRoute(), routeKey);
-    assert.equal(app.notifying, true);
+    assert.equal(app.noticeOpens, 0);
     assert.deepEqual(app.samples.at(-1), [120, 190]);
     const session = app.ui.settingsSession();
     assert.equal(app.ui.noticeMatches(session), true);
@@ -512,7 +530,15 @@ async function main() {
     app.background();
     app.network(12);
     await app.advance(1900);
+    assert.equal(app.notifying, true);
+    assert.equal(app.noticeOpens, 1);
+    assert.equal(app.noticeProxy, true);
+    assert.equal(app.noticeSession, session);
     app.foreground();
+    await app.advance(0);
+    assert.equal(app.notifying, false);
+    assert.equal(app.noticeClosed, 1);
+    assert.equal(app.ui.settingsSession(), session);
     assert.equal(app.probes, 0);
     assert.ok(app.commands.includes('network'));
     app.removed();
@@ -680,7 +706,7 @@ async function main() {
   await check('card: disabled notifications stay disabled', {card:true, settings:{notify:false}}, async app => {
     app.expect('Connected');
     assert.equal(app.noticeAtDispatch, false);
-    assert.equal(app.noticeOpens, undefined);
+    assert.equal(app.noticeOpens, 0);
   });
   await check('late startup events cannot restart a disconnected card', {card:true, settings:{notify:true}}, async app => {
     app.expect('Connected');
@@ -1108,7 +1134,7 @@ async function main() {
       assert.equal(manual.recent, -1);
       assert.equal((await app.node('select', -1)).distributed, true);
     });
-  await check('automatic start waits for first usable route', { auto: true, pathReadyAt: 2100,
+  await check('automatic start waits for first usable route', { card: true, auto: true, pathReadyAt: 2100,
     settings: { notify: true } }, async app => {
     app.expect('Starting');
     await app.advance(2000);
@@ -1271,13 +1297,17 @@ async function main() {
     app.expect('Connected');
     assert.deepEqual(app.config.trustedApplications, ['PRIVATE_APP', 'test.local']);
     assert.equal(app.config.blockedApplications, undefined);
+    assert.equal(app.noticeOpens, 0);
+    app.background();
     await app.advance(1800);
     assert.ok(app.notices > 0);
     await app.ui.disconnect();
     await app.advance(0);
     assert.equal(app.noticeClosed, 1);
   });
-  await check('verification failure releases the transfer task with the TUN', { settings: { notify: true }, noReply: true }, app => {
+  await check('verification failure releases the transfer task with the TUN', {
+    card: true, settings: { notify: true }, noReply: true
+  }, app => {
     app.expect('Failed');
     assert.equal(app.notifying, false);
     assert.equal(app.noticeClosed, 1);
@@ -1484,8 +1514,147 @@ async function main() {
     await app.advance(10);
     app.expect('Failed');
   });
+  await noticeVisibilityTests();
   await guardTests();
   await reloadTests();
+}
+
+async function noticeVisibilityTests() {
+  await check('foreground VPN publishes no notice until background, removal still stops the tunnel',
+    { settings: { notify: true } }, async app => {
+      const session = app.ui.connectedSession();
+      app.foreground();
+      await app.advance(3200);
+      app.expect('Connected');
+      assert.equal(app.noticeAtDispatch, false);
+      assert.equal(app.noticeOpens, 0);
+      assert.equal(app.notices, 0);
+      assert.deepEqual(app.samples.at(-1), [120, 190]);
+      app.background();
+      app.background();
+      await app.advance(2200);
+      assert.equal(app.noticeOpens, 1);
+      assert.equal(app.noticeSession, session);
+      assert.equal(app.noticeProxy, false);
+      assert.ok(app.notices > 0);
+      const samples = app.notices;
+      const oldStop = app.noticeStop;
+      app.foreground();
+      app.foreground();
+      await app.advance(2200);
+      assert.equal(app.noticeClosed, 1);
+      assert.equal(app.notifying, false);
+      assert.equal(app.notices, samples);
+      oldStop();
+      await app.advance(0);
+      app.expect('Connected');
+      assert.equal(app.ui.connectedSession(), session);
+      assert.equal(app.sockets, 1);
+      assert.equal(app.destroyed, 0);
+      assert.equal(app.stopped, 0);
+      app.background();
+      await app.advance(0);
+      assert.equal(app.noticeOpens, 2);
+      app.removed();
+      await app.advance(10000);
+      app.expect('Idle');
+      assert.equal(app.noticeClosed, 2);
+      assert.equal(app.sockets, 1);
+      assert.equal(app.destroyed, 1);
+    });
+  await check('switch visibility during initial route verification without aborting the pending VPN',
+    { holdFirst: true, settings: { notify: true } }, async app => {
+      app.expect('Starting');
+      assert.equal(app.noticeOpens, 0);
+      app.background();
+      await app.advance(0);
+      assert.equal(app.noticeOpens, 1);
+      assert.equal(app.notifying, true);
+      app.foreground();
+      await app.advance(0);
+      app.expect('Starting');
+      assert.equal(app.noticeClosed, 1);
+      app.resumeProbe();
+      await app.advance(0);
+      app.expect('Connected');
+      assert.equal(app.notifying, false);
+      assert.equal(app.noticeOpens, 1);
+      assert.equal(app.sockets, 1);
+      assert.equal(app.stopped, 0);
+    });
+  for (const serviceMode of ['tun', 'proxy']) {
+    await check('rapid visibility changes wait for the old notice and publish only once: ' + serviceMode,
+      { settings: { serviceMode, notify: true } }, async app => {
+        const session = app.ui.connectedSession();
+        app.background();
+        app.foreground();
+        await app.advance(0);
+        assert.equal(app.noticeOpens, 0);
+        app.background();
+        app.foreground();
+        app.background();
+        await app.advance(0);
+        assert.equal(app.noticeOpens, 1);
+        const oldStop = app.noticeStop;
+        app.holdNoticeClose = true;
+        app.foreground();
+        app.background();
+        app.foreground();
+        app.background();
+        await app.advance(0);
+        assert.equal(app.noticeClosed, 1);
+        assert.equal(app.noticeOpens, 1);
+        app.holdNoticeClose = false;
+        app.releaseNoticeClose();
+        await app.advance(0);
+        assert.equal(app.noticeOpens, 2);
+        assert.equal(app.noticeSession, session);
+        assert.equal(app.notifying, true);
+        if (serviceMode === 'tun') oldStop();
+        await app.advance(0);
+        app.expect('Connected');
+        assert.equal(app.ui.connectedSession(), session);
+        assert.equal(app.starts.length, 1);
+        assert.equal(app.stopped, 0);
+        await app.ui.disconnect();
+        await app.advance(0);
+        app.expect('Idle');
+        assert.equal(app.noticeClosed, 2);
+      });
+    await check('visibility never enables a disabled notice: ' + serviceMode,
+      { settings: { serviceMode, notify: false } }, async app => {
+        app.background();
+        await app.advance(2200);
+        app.foreground();
+        await app.advance(2200);
+        app.background();
+        await app.advance(2200);
+        app.expect('Connected');
+        assert.equal(app.noticeOpens, 0);
+        assert.equal(app.notices, 0);
+        await app.ui.disconnect();
+        await app.advance(0);
+        app.expect('Idle');
+      });
+  }
+  await check('headless card prepares before dispatch, opening the app retires only the task',
+    { card: true, settings: { notify: true } }, async app => {
+      const session = app.ui.connectedSession();
+      assert.equal(app.noticeAtDispatch, true);
+      assert.equal(app.noticeOpens, 1);
+      app.foreground();
+      await app.advance(2000);
+      app.expect('Connected');
+      assert.equal(app.noticeClosed, 1);
+      assert.equal(app.notifying, false);
+      app.background();
+      await app.advance(2000);
+      assert.equal(app.noticeOpens, 2);
+      assert.equal(app.noticeSession, session);
+      assert.equal(app.ui.connectedSession(), session);
+      assert.equal(app.sockets, 1);
+      assert.equal(app.stopped, 0);
+    });
 }
 
 function expectBlock(app, allowLan = true) {
@@ -1660,7 +1829,7 @@ async function guardTests() {
         assert.notEqual(app.requested.session, old);
         assert.equal(app.sockets, 2);
         assert.equal(app.probes, 4);
-        assert.equal(app.notifying, true);
+        assert.equal(app.notifying, card);
         assert.equal(app.extensionStops || 0, 0);
         app.killExtension();
         await app.advance(50000);
@@ -1726,6 +1895,9 @@ async function guardTests() {
     assert.equal(app.starts[1].fd, app.starts[0].fd);
     assert.equal(app.starts[1].config.cnDirect, false);
     assert.equal(app.settings.cnDirect, true);
+    assert.equal(app.noticeOpens, 0);
+    app.background();
+    await app.advance(0);
     assert.equal(app.notifying, true);
     assert.equal(app.probes, 2);
   });
@@ -1801,7 +1973,7 @@ async function guardTests() {
   const bypass = { settings: protectedSettings };
   await check('unexpected IPv6 bypass replaces the proxy, never the system routes', bypass, async app => {
     app.expect('Connected');
-    assert.equal(app.notifying, true);
+    assert.equal(app.noticeOpens, 0);
     bypass.address6 = '2001:db8::1';
     app.ui.recheck();
     await app.advance(0);
@@ -1811,7 +1983,7 @@ async function guardTests() {
     await app.advance(0);
     app.expect('Connected');
     assert.equal(app.sockets, 1);
-    assert.equal(app.notifying, true);
+    assert.equal(app.noticeOpens, 0);
     assert.equal(app.starts.length, 3);
   });
   for (const action of ['removed', 'kill', 'revoke']) {
@@ -1874,6 +2046,9 @@ async function guardTests() {
 
 async function reloadTests() {
   await check('the visible notification can stop an in-flight reload', {settings:{notify:true}}, async app => {
+    app.background();
+    await app.advance(0);
+    assert.equal(app.notifying, true);
     app.holdProbe = true;
     app.ui.reload();
     await app.advance(0);
@@ -1893,6 +2068,10 @@ async function reloadTests() {
       app.dropCommands = app.dropStatus = true;
       await app.advance(40000);
       app.expect('Unconfirmed');
+      assert.equal(app.noticeOpens, 0);
+      app.background();
+      await app.advance(0);
+      assert.equal(app.notifying, true);
       app.dropCommands = app.dropStatus = false;
       assert.equal(app.noticeHold, hold);
       app.noticeStop();
@@ -1918,20 +2097,24 @@ async function reloadTests() {
     app.expect('Reloading');
     assert.equal(app.ui.activeRoute(), '');
     assert.equal((await app.node('test')).code, 19);
-    assert.equal(app.notifying, true);
+    assert.equal(app.noticeOpens, 0);
     app.resumeProbe();
     await app.advance(0);
     app.expect('Connected');
-    assert.equal(app.notifying, true);
+    assert.equal(app.noticeOpens, 0);
     assert.equal(app.ui.connectedSession(), session);
     assert.equal(app.ui.activeRoute(), app.key);
     assert.equal(app.probes, 4);
     assert.equal(app.reloads[0].dns, 'quad9');
     assert.equal(app.reloads[0].rules[0].name, 'PRIVATE_UPDATED');
+    app.background();
+    await app.advance(0);
+    assert.equal(app.notifying, true);
     app.settings.notify = false;
     app.ui.reload();
     await app.advance(1000);
     assert.equal(app.notifying, false);
+    assert.equal(app.noticeClosed, 1);
     assert.deepEqual(app.samples.at(-1), [120, 190]);
     assert.deepEqual(app.commands, ['reload', 'reload']);
     assert.equal(app.starts.length, 1);

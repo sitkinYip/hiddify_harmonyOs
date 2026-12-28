@@ -66,6 +66,7 @@ export class VpnController {
   private notifyEnabled: boolean = false;
   private noticeHold: boolean = false;
   private notifiedSession: string = '';
+  private noticeRevision: number = 0;
   private releasing: Promise<void> = Promise.resolve();
   private context?: common.UIAbilityContext;
   private local?: LocalProxy;
@@ -262,6 +263,7 @@ export class VpnController {
     this.session = session;
     const local = new LocalProxy(context, session);
     local.noticeStyle = this.style;
+    local.visibility(this.foreground);
     this.local = local;
     local.onRules = (): void => {
       if (this.local === local) {
@@ -493,9 +495,16 @@ export class VpnController {
       return;
     }
     this.foreground = visible;
-    if (!this.session || this.local) {
+    if (this.local) {
+      this.local.visibility(visible);
       return;
     }
+    if (!this.session) {
+      return;
+    }
+    // The system owns the dataTransfer notification. Scope the task to
+    // the background, independent of the lifetime of the VPN itself.
+    this.updateNotice(this.session, this.noticeHold);
     notify(this.bundle, COMMAND, this.session, Signal.Visibility, visible ? 'visible' : 'hidden');
     if (this.state !== VpnState.Connected && this.state !== VpnState.Blocked &&
       this.state !== VpnState.Unconfirmed) {
@@ -1136,22 +1145,32 @@ export class VpnController {
     }
   }
 
+  private needsBackgroundNotice(): boolean {
+    return !this.foreground && this.notifyEnabled && (this.state === VpnState.Starting ||
+      this.state === VpnState.Connected || this.state === VpnState.Reloading || this.state === VpnState.Unconfirmed);
+  }
+
   private async updateNotice(id: string, hold: boolean): Promise<void> {
-    if (!this.notifyEnabled) {
+    if (id !== this.session) {
+      return;
+    }
+    const unchanged = hold === this.noticeHold;
+    this.noticeHold = hold;
+    if (!this.needsBackgroundNotice()) {
       this.stopNotice();
       return;
     }
-    if (this.notifiedSession === id && this.noticeHold === hold) {
+    if (this.notifiedSession === id && unchanged) {
       return;
     }
     this.stopNotice();
+    const revision = ++this.noticeRevision;
     this.notifiedSession = id;
-    this.noticeHold = hold;
     await this.releasing;
-    if (this.notifiedSession === id && this.session === id && this.context && this.noticeHold === hold &&
-      this.state !== VpnState.Stopping) {
+    if (revision === this.noticeRevision && this.notifiedSession === id && this.session === id && this.context &&
+      this.needsBackgroundNotice()) {
       await this.notice.enable(this.bundle, true, false, id, this.context, (): void => {
-        if (this.session === id && this.notifiedSession === id && !this.noticeHold &&
+        if (revision === this.noticeRevision && this.session === id && this.notifiedSession === id && !this.noticeHold &&
           (this.state === VpnState.Connected || this.state === VpnState.Starting ||
             this.state === VpnState.Reloading || this.state === VpnState.Unconfirmed)) {
           hilog.info(0, 'Hiddify', 'Transfer stop requested');
@@ -1163,6 +1182,7 @@ export class VpnController {
 
   private stopNotice(): void {
     if (this.notifiedSession) {
+      this.noticeRevision++;
       this.notifiedSession = '';
       this.releasing = this.notice.close();
     }

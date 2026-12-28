@@ -434,9 +434,11 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 
 长按菜单的[静态快捷方式](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/application-startup-process)会打开 Hiddify 首页，执行「连接」「断开连接」或「切换连接」后停留在应用内。想留在桌面时，点服务卡片上的电源按钮。通过系统提供的[启动原因](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-app-ability-abilityconstant/)或[桌面调用方](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/faqs-ability-99/)确认来源。公开订阅链接不能携带 VPN 命令。
 
-开启「VPN 状态通知」后，UIAbility 按[华为 VPN 保活指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-faqs/network-kit-faq-0015)申请 `dataTransfer` 长时任务。从桌面卡片连接时，应用在启动 VPN 扩展前申请任务，减少快速重连时主进程被冻结的风险。从应用内连接时，应用在隧道建立后、双栈 HTTPS 验证前申请任务。两种方式都只使用一条长时任务通知。API 26.0.1 起通过 [startContinuousTask](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerstartcontinuoustask) 在申请时直接提供速率和流量信息，避免快速断开后残留系统默认通知。后续用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress) 更新同一任务，省略百分比。点通知正文打开 Hiddify。这个版本的[进度接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#progressinfo)没有独立按钮。在调试机上，系统不允许应用改写托管模板。可在首页或桌面卡片上断开。防误断开启时请回到应用长按断开。
+开启「VPN 状态通知」后，前台在首页显示速率。按[华为长时任务指南](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/continuous-task)，应用退到后台时由 UIAbility 申请 `dataTransfer` 长时任务，系统显示一条速率通知。回到前台时结束这项任务，VPN 继续运行。从桌面卡片无窗口启动时，应用在启动 VPN 扩展前申请任务，减少快速重连期间主进程被冻结的风险。点通知正文回到应用。再次退到后台时才申请下一项任务。
 
-部分系统点开通知后会取消长时任务。仅在本次任务的专用打开事件与系统移除回调相隔不超过 1.5 秒时，应用才在释放旧任务后恢复速率任务。单独划掉、普通打开应用、撤销授权或主动断开不会触发恢复。API 26.0.0 的旧模板和普通速率通知保留独立「断开连接」按钮，实际显示取决于系统。
+API 26.0.1 起通过 [startContinuousTask](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerstartcontinuoustask) 在申请时直接提供速率和流量信息，避免快速断开后残留系统默认通知。后续用 [updateDataTransferProgress](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#backgroundtaskmanagerupdatedatatransferprogress) 更新同一任务，省略百分比。这个版本的[进度接口](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-resourceschedule-backgroundtaskmanager#progressinfo)没有独立按钮。在调试机上，系统不允许应用改写托管模板。可在首页或桌面卡片上断开。防误断开启时请回到应用长按断开。
+
+API 26.0.0 的旧模板和普通速率通知保留独立「断开连接」按钮，实际显示取决于系统。
 
 本地代理模式以及长时任务未获准时使用普通速率通知。手动删除通知后不补发，系统可能一并取消长时任务。系统还会依据资源和更新情况决定是否继续运行，长时任务无法保证永不掉线。测试时要分别检查长时任务、通知条数、VPN 扩展、虚拟网卡、双栈 HTTPS 回包和断开后的资源回收。
 
@@ -449,13 +451,13 @@ ARM64 真机以模拟节点验证长名称、旗帜切换和断开复位。短�
 | 服务商 | 前置和落地分别打开 WARP、Psiphon 参数，未接受新授权。联网路径使用 Windows 受控回环模拟 |
 | 代理 | 纯代理无 VPN 网卡。VPN 共用混合端口时双栈隧道检查通过。两种模式均仅监听 IPv4 和 IPv6 回环，USB 转发经 HTTP、SOCKS5 各收到 HTTPS 204。未向局域网开放端口 |
 | 迁移与快捷项 | 匿名设置经剪贴板和 JSON 文件导入。启用并恢复服务模式、共享、前置、落地四个快捷项，不导出真实凭据 |
-| 桌面与通知 | 长按菜单从设置页直达首页，三枚图标无裁切。卡片可连接和断开，再次连接后从速率通知断开，核心同秒返回成功 |
+| 桌面与通知 | 长按菜单从设置页直达首页，三枚图标无裁切。卡片可连接和断开，再次连接后从速率通知断开，核心同秒返回成功（旧版点按断开逻辑） |
 | 加密配置 | 多次覆盖安装后设备公钥一致。临时回环配置使用本机公钥整份加密，压缩后生成二维码，随后删除临时配置并验证原选择。回环测试额外覆盖 256 份无前缀密文与编码密码提示 |
 
 ### 卡片与长时任务复测
 
+- v0.1.1 在前台连接时无速率通知，回桌面后系统只有一项数据传输任务和一条速率通知。点正文回到应用后任务结束，速率通知消失。快速切到后台再回前台两次，进程未换，每次双栈 HTTPS 均通过。最后退到后台仍只有一项任务和一条通知。
 - v0.1.1 在 ARM64 真机通过一次仅限调试包的扩展退出测试。主进程未变，系统收回网卡和路由，应用核对扩展进程后自动重连，约 9.1 秒后两路隧道 HTTPS 均返回 204。此项测试验证主进程存活时的恢复能力，无法推断系统终止进程的原因。
-- 移除退出测试代码后，在应用内和桌面分别点速率通知。两次均进入应用且 VPN 进程未变。系统随后取消旧任务，应用识别本次点按后恢复一个任务。通知栏只有一条速率通知。
 
 在 API 26 真机上用 HDC 的 `uitest` 定位 Hiddify 的桌面图标，从「卡片」添加 2×4 卡片，保留原 2×2 卡片。通过标题、控件 ID 和区域确认目标，避免依赖固定坐标。只移除 Hiddify 的最近任务。
 

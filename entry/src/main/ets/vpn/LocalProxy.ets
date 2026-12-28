@@ -45,6 +45,10 @@ export class LocalProxy {
   private watching: boolean = false;
   private updates?: commonEventManager.CommonEventSubscriber;
   private notice: TunnelNotice = new TunnelNotice();
+  private foreground: boolean = true;
+  private notifyEnabled: boolean = false;
+  private noticeRevision: number = 0;
+  private resetDismissal: boolean = false;
 
   set noticeStyle(value: NoticeStyle) {
     this.notice.style = value;
@@ -65,6 +69,35 @@ export class LocalProxy {
     this.context = context;
     this.session = session;
     this.watchRules();
+  }
+
+  visibility(visible: boolean): void {
+    if (this.closed || this.foreground === visible) {
+      return;
+    }
+    this.foreground = visible;
+    if (this.notifyEnabled) {
+      this.updateNotice();
+    }
+  }
+
+  private async updateNotice(): Promise<void> {
+    const revision = ++this.noticeRevision;
+    // The old publish/cancel may still own the same system notification ID.
+    await this.notice.close();
+    if (this.closed || revision !== this.noticeRevision) {
+      return;
+    }
+    const bundle = this.context.applicationInfo.name;
+    if (this.resetDismissal) {
+      // Only an explicit settings change may undo a manual swipe. Keep the
+      // reset across rapid off/on changes while cancellation is in flight.
+      this.resetDismissal = false;
+      this.notice.enable(bundle, false, true, this.session);
+    }
+    if (this.notifyEnabled && !this.foreground) {
+      this.notice.enable(bundle, true, true, this.session);
+    }
   }
 
   private async watchRules(): Promise<void> {
@@ -225,11 +258,16 @@ export class LocalProxy {
         }
         throw new Error(issue);
       }
-      await this.notice.close();
       if (!this.closed) {
         this.nodes = new SessionNodes(store, profile, (): void => this.onFailure('节点切换未能保存，请重新连接'));
         this.lastLogin = '';
-        this.notice.enable(this.context.applicationInfo.name, settings.notify, true, this.session);
+        if (this.notifyEnabled !== settings.notify) {
+          this.notifyEnabled = settings.notify;
+          if (!settings.notify) {
+            this.resetDismissal = true;
+          }
+          this.updateNotice();
+        }
         if (!this.watching) {
           this.network.start();
           this.watching = true;
@@ -315,8 +353,9 @@ export class LocalProxy {
   }
 
   private async release(): Promise<boolean> {
+    const notice = this.notice.close();
     const closed = !this.invoked || await this.stopCore();
-    await this.notice.close();
+    await notice;
     return closed;
   }
 }

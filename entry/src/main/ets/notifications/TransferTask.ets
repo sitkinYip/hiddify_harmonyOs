@@ -1,5 +1,4 @@
-import { common, Want, wantAgent, WantAgent } from '@kit.AbilityKit';
-import { util } from '@kit.ArkTS';
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { notificationManager } from '@kit.NotificationKit';
@@ -9,26 +8,6 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 // even after the delay expires, without creating a timer or another task.
 const UPDATE_DELAYS_MS: number[] = [3000, 3000, 3000, 6000, 12000, 24000, 30000];
 const NOTICE_MISSING = 1600007;
-const TAP_WINDOW_MS = 1500;
-
-// HarmonyOS can report the same dismissal reason for opening and swiping.
-// A stage callback for this exact, one-use Want is the additional evidence.
-interface NoticeTap {
-  action: string;
-  opened?: number;
-}
-
-let currentTap: NoticeTap | undefined = undefined;
-
-export function receiveTransferTap(want: Want): boolean {
-  const tap = currentTap;
-  if (!tap || want.action !== tap.action) {
-    return false;
-  }
-  tap.opened = Date.now();
-  hilog.info(0, 'Hiddify', 'Transfer notice opened');
-  return true;
-}
 
 // startContinuousTask returns the task ID only. On 26.0.0 the template
 // instead needs the notification ID and the task ID may be absent.
@@ -49,8 +28,6 @@ interface TransferRun {
   onCancel: () => void;
   stopAgent?: WantAgent;
   homeAgent?: WantAgent;
-  tap?: NoticeTap;
-  dismissTimer?: number;
   listener?: (info: backgroundTaskManager.ContinuousTaskCancelInfo) => void;
   ticket?: TransferTicket;
   ready?: Promise<boolean>;
@@ -131,14 +108,8 @@ export class TransferTask {
     }
     try {
       const managed = deviceInfo.apiAvailable('26.0.1');
-      const home: Want = { bundleName: run.context.applicationInfo.name, abilityName: 'EntryAbility' };
-      if (managed) {
-        run.tap = { action: 'hdy.open.' + util.generateRandomUUID() };
-        currentTap = run.tap;
-        home.action = run.tap.action;
-      }
       run.homeAgent = await wantAgent.getWantAgent({
-        wants: [home],
+        wants: [{ bundleName: run.context.applicationInfo.name, abilityName: 'EntryAbility' }],
         requestCode: 26220, actionType: wantAgent.OperationType.START_ABILITY,
         actionFlags: [wantAgent.WantAgentFlags.CONSTANT_FLAG]
       });
@@ -148,7 +119,7 @@ export class TransferTask {
       // A dismissal can arrive before the OS returns the task ID.
       const early: backgroundTaskManager.ContinuousTaskCancelInfo[] = [];
       const listener = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
-        if (this.current !== run || run.dismissTimer !== undefined) {
+        if (this.current !== run) {
           return;
         }
         if (!run.ticket) {
@@ -157,13 +128,7 @@ export class TransferTask {
           hilog.info(0, 'Hiddify', 'Transfer task cancelled code=%{public}d', info.detailedReason ?? info.reason);
           // The OS has already stopped this task. Never stop a subsequent task on its behalf.
           run.ticket = undefined;
-          if (run.tap && (info.detailedReason ?? info.reason) === 3 && run.pending === undefined) {
-            // onNewWant and the system cancellation can arrive in either order.
-            const removed = Date.now();
-            run.dismissTimer = setTimeout(() => this.resolveDismissal(run, removed), TAP_WINDOW_MS);
-          } else {
-            this.cancelled(run);
-          }
+          this.cancelled(run);
         }
       };
       backgroundTaskManager.on('continuousTaskCancel', listener);
@@ -220,31 +185,9 @@ export class TransferTask {
     }
   }
 
-  private async resolveDismissal(run: TransferRun, removed: number): Promise<void> {
-    if (this.current !== run) {
-      return;
-    }
-    const opened = run.tap?.opened;
-    if (opened === undefined || Math.abs(removed - opened) > TAP_WINDOW_MS) {
-      this.cancelled(run);
-      return;
-    }
-    // The OS ended the old task. Queue one replacement behind its cleanup,
-    // within this same VPN session. A simultaneous disconnect cancels both.
-    hilog.info(0, 'Hiddify', 'Transfer resuming after tap');
-    this.close();
-    const ready = this.start(run.context, run.stopAgent, run.onCancel);
-    const replacement = this.current;
-    this.sample(run.up, run.down);
-    if (!await ready && replacement && !this.current) {
-      run.onCancel();
-    }
-  }
-
   sample(up: number, down: number): void {
     const run = this.current;
-    if (!run || run.dismissTimer !== undefined || !Number.isFinite(up) || !Number.isFinite(down) ||
-      up < 0 || down < 0) {
+    if (!run || !Number.isFinite(up) || !Number.isFinite(down) || up < 0 || down < 0) {
       return;
     }
     const now = Date.now();
@@ -410,12 +353,6 @@ export class TransferTask {
   }
 
   private async release(run: TransferRun): Promise<void> {
-    if (run.dismissTimer !== undefined) {
-      clearTimeout(run.dismissTimer);
-    }
-    if (currentTap === run.tap) {
-      currentTap = undefined;
-    }
     await run.pending;
     if (run.listener) {
       try {

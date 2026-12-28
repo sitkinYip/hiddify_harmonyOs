@@ -503,9 +503,7 @@ console.log('PASS system shortcuts, widget ticket, stale sessions, foreground di
   // The text of every notification is a navigation target, including the
   // first modern task notification and all subsequent speed updates.
   const checkBody = want => {
-    const {action, ...home} = want;
-    if (action) assert.match(action, /^hdy\.open\.[0-9a-f-]{36}$/);
-    assert.deepEqual(home, {bundleName:'org.example', abilityName:'EntryAbility'});
+    assert.deepEqual(want, {bundleName:'org.example', abilityName:'EntryAbility'});
     assert.equal(receiveSystemAction(context, want, {}), false);
     assert.equal(takeSystemAction(() => true), undefined);
   };
