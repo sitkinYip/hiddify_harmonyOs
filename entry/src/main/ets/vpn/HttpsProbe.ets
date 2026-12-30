@@ -23,6 +23,8 @@ function tunnelSource(address: string): boolean {
 // getDefaultNet() describes a physical network on HarmonyOS. Inspect the
 // actual HTTPS connection instead. Never use the extension's protected process.
 export class HttpsProbe {
+  // Only a whitelisted category may leave the probe for persistent diagnostics.
+  issue: string = '';
   private active?: http.HttpRequest;
   private allowV6: boolean;
   private systemDns: boolean;
@@ -111,8 +113,9 @@ export class HttpsProbe {
         // A successful HTTP exchange on either physical interface is fatal,
         // even if the other family returned a valid response via the tunnel.
         if (!confirmed || (source && !matched)) {
-          detail = source ? '检测流量未通过 VPN，请重新连接' : '无法确认流量经过 VPN，请重试';
           bypass = !!source && !matched;
+          this.issue = bypass ? 'bypass' : 'unconfirmed';
+          detail = bypass ? '检测流量未通过 VPN，请重新连接' : '无法确认流量经过 VPN，请重试';
           break;
         }
         if (matched && ipv6 !== isV6) {
@@ -141,6 +144,9 @@ export class HttpsProbe {
     }
     if (!this.cancelled) {
       const partial = !detail && this.allowV6 && ok4 !== ok6 ? (ok4 ? 'IPv6' : 'IPv4') + ' 暂时不可用' : '';
+      if (partial) {
+        this.issue = ok4 ? 'ipv6' : 'ipv4';
+      }
       complete(detail, bypass, partial);
     }
   }

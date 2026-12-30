@@ -126,6 +126,7 @@ struct Index {
   @State private routeLink: string = '';
   @State private nodeView: NodeView = idleView();
   @State private events: SessionEvent[] = [];
+  @State private incidentVersion: number = 0;
   private eventId: number = 0;
   private logCapacity: number = 1000;
   @State private catalog: NodeCatalog = { types: [], warnings: [] };
@@ -361,6 +362,10 @@ struct Index {
         return;
       }
       this.logCapacity = result.journal.settings.capacity;
+      if (last?.previousAt && last.previousAt * 1000 > result.journal.settings.since) {
+        this.controller.incidents.open(this.inputContext().filesDir);
+        this.controller.incidents.mainExit(last);
+      }
       // Launch metadata is historical. Recording it now would create a false live incident.
       const details = exitDetails(result.journal.settings);
       if (details && result.journal.prompt && this.visible && !this.sheetVisible) {
@@ -493,10 +498,8 @@ struct Index {
         }
         this.attached = true;
         const history = this.controller.incidents;
-        this.events = history.rows.concat(this.events.filter((row: SessionEvent): boolean => row.id > 0));
-        history.onRecord = (row: SessionEvent): void => {
-          this.events = [row].concat(this.events.slice(0, this.logCapacity - 1));
-        };
+        this.incidentVersion++;
+        history.onRecord = (): void => { this.incidentVersion++; };
       }
       // Resolve the settings namespace first. A failed startup must not
       // cache an old profile or catalog handle before the recovery choice.
@@ -3216,6 +3219,7 @@ struct Index {
             chained: this.config.chainStatus !== 'off'
           }),
           events: this.events, connected: this.vpnStatus === VpnState.Connected, foreground: this.visible,
+          incidentVersion: this.incidentVersion, incidents: (): SessionEvent[] => this.controller.incidents.rows,
           onCapacity: (n: number): void => { this.logCapacity = n; this.events = this.events.slice(0, n); },
           onToast: (message: string): void => this.toast(message),
           onCheck: (): void => {
@@ -3224,6 +3228,7 @@ struct Index {
           },
           onClear: (): void => {
             this.controller.incidents.clear();
+            this.incidentVersion++;
             this.events = [];
           }
         })

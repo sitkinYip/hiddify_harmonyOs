@@ -56,6 +56,7 @@ type logEntry struct {
 type logPage struct {
 	Settings logSettings `json:"settings"`
 	Rows     []logEntry  `json:"rows,omitempty"`
+	History  []logEntry  `json:"history,omitempty"`
 	Version  string      `json:"version"`
 	Prompt   bool        `json:"prompt"`
 }
@@ -114,6 +115,26 @@ func wordIndex(s string, list []string) int {
 		}
 	}
 	return 0
+}
+
+// A probe can include its server tag or a wrapped dial error. Attribute
+// the failure to its operation, never to a keyword in the tag.
+func classifyLine(raw string) (int, int) {
+	if strings.Contains(raw, "watch rule-set files") || strings.Contains(raw, "create rule-set file watcher") {
+		return wordIndex("rule-set", areaHints), wordIndex(raw, reasonHints)
+	}
+	if _, result, ok := strings.Cut(raw, "monitoring result "); ok {
+		_, detail, failed := strings.Cut(result, ": failed")
+		if failed {
+			reason := wordIndex(detail, reasonHints)
+			if reason == 0 {
+				reason = wordIndex("failed", reasonHints)
+			}
+			return wordIndex("urltest", areaHints), reason
+		}
+		return wordIndex("urltest", areaHints), wordIndex("ping", reasonHints)
+	}
+	return wordIndex(raw, areaHints), wordIndex(raw, reasonHints)
 }
 
 type logWriter struct {
@@ -180,6 +201,7 @@ func (w *logWriter) run() {
 	_ = os.WriteFile(marker, []byte(strconv.Itoa(os.Getpid())), 0600)
 	defer os.Remove(marker)
 	var sink *os.File
+	var openedAt int64
 	var size int
 	var prev int64
 	var buf []byte
@@ -202,6 +224,15 @@ func (w *logWriter) run() {
 		if len(buf) == 0 {
 			return
 		}
+		keepPathHistory(w.dir, buf)
+		// The UI may clear the journal between settings polls. On Unix an
+		// open descriptor stays writable even after its name disappears.
+		if sink != nil {
+			if _, err := os.Stat(sink.Name()); os.IsNotExist(err) {
+				sink.Close()
+				sink = nil
+			}
+		}
 		if sink != nil && size+len(buf) > 2*logLimit*recordBytes {
 			sink.Close()
 			sink = nil
@@ -209,6 +240,7 @@ func (w *logWriter) run() {
 		}
 		if sink == nil {
 			var err error
+			openedAt = time.Now().UnixMicro()
 			sink, err = os.OpenFile(segment(w.dir, 0), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 			if err != nil {
 				buf = buf[:0]
@@ -269,7 +301,7 @@ func (w *logWriter) run() {
 			if now.Unix() != prev {
 				prev = now.Unix()
 				next := loadJournal(w.dir)
-				if next.Since > prefs.Since && sink != nil {
+				if next.Since > prefs.Since && next.Since > openedAt && sink != nil {
 					sink.Close()
 					sink = nil
 				}
@@ -284,7 +316,8 @@ func (w *logWriter) run() {
 				continue
 			}
 			raw := strings.ToLower(line.Message[:min(2048, len(line.Message))])
-			buf = w.encode(buf, int(line.Level), int(line.Type), wordIndex(raw, areaHints), wordIndex(raw, reasonHints))
+			area, reason := classifyLine(raw)
+			buf = w.encode(buf, int(line.Level), int(line.Type), area, reason)
 			if len(buf) >= recordBytes*256 || line.Level >= hcore.LogLevel_ERROR {
 				flush()
 			}
@@ -293,7 +326,69 @@ func (w *logWriter) run() {
 }
 
 func readSegment(dir string, n int, since int64, limit int) []logEntry {
-	f, err := os.Open(segment(dir, n))
+	return readLogFile(segment(dir, n), since, limit)
+}
+
+// Today's UTC bucket plus seven complete days. Core restarts rotate run-*.bin
+// independently. Only the journal goroutine writes these numeric records.
+const historyDays = 8
+const historyLimit = 256
+const dayMicros = int64(24 * time.Hour / time.Microsecond)
+
+func pathSlot(dir string, day int64) string {
+	return filepath.Join(dir, fmt.Sprintf("path-%d.bin", day%historyDays))
+}
+
+func keepPathHistory(dir string, buf []byte) {
+	var records []byte
+	var day int64
+	var path string
+	save := func() {
+		if len(records) > historyLimit*recordBytes {
+			records = records[len(records)-historyLimit*recordBytes:]
+		}
+		temp := path + ".tmp"
+		if os.WriteFile(temp, records, 0600) != nil || os.Rename(temp, path) != nil {
+			_ = os.Remove(temp)
+		}
+	}
+	for len(buf) >= recordBytes {
+		b := buf[:recordBytes]
+		buf = buf[recordBytes:]
+		if b[8] != pathMarker && b[8] != switchMarker || b[9] >= firstRuleScope {
+			continue
+		}
+		next := int64(binary.LittleEndian.Uint64(b)) / dayMicros
+		if next != day || path == "" {
+			if path != "" {
+				save()
+			}
+			day, path = next, pathSlot(dir, next)
+			records, _ = os.ReadFile(path)
+			if len(records) < recordBytes || len(records)%recordBytes != 0 ||
+				int64(binary.LittleEndian.Uint64(records))/dayMicros != day {
+				records = nil
+			}
+		}
+		records = append(records, b...)
+	}
+	if path != "" {
+		save()
+	}
+}
+
+func pathHistory(dir string, since int64) []logEntry {
+	today := time.Now().UnixMicro() / dayMicros
+	since = max(since, (today-historyDays+1)*dayMicros-1)
+	var history []logEntry
+	for day := today; day > today-historyDays; day-- {
+		history = append(history, readLogFile(pathSlot(dir, day), since, historyLimit)...)
+	}
+	return history
+}
+
+func readLogFile(path string, since int64, limit int) []logEntry {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
@@ -349,10 +444,56 @@ var vpnFaultKinds = [...]string{
 	"PSS 超过后台检测阈值的两倍", "RSS 超限", "虚拟内存区域异常（VMA）", "休眠时 JS 堆超限",
 }
 
+// 200+ is the app's persisted codebook from VpnIncidents, separate from
+// the coarser UI event kinds. Never accept event text or process details.
+var incidentKinds = [...]string{
+	"VPN 状态通知已移除", "VPN 连接失败", "VPN 扩展无响应", "VPN 启动超时", "等待 VPN 授权超时",
+	"卡片启动超时", "连接验证超时", "HTTPS 检测失败", "检测流量未通过 VPN", "无法确认流量经过 VPN",
+	"未获得 VPN 授权", "VPN 扩展启动失败", "核心已停止接收流量", "Go 核心启动失败",
+	"无法监测应用进程", "VPN 停止超时", "VPN 停止失败", "本地代理启动超时", "已有 VPN 连接",
+	"无法接收连接指令", "连接链式代理服务超时", "VPN 扩展连接已中断",
+	"VPN 扩展意外退出", "VPN 扩展再次退出", "VPN 恢复超时", "VPN 扩展已重连，隧道验证通过",
+	"系统已取消后台数据传输任务", "传输速率过低，系统已取消后台任务", "传输进度更新超时，系统已取消后台任务",
+	"系统已暂停后台数据传输任务", "传输速率过低，系统已暂停后台任务", "系统负载过高，后台任务已暂停",
+	"系统已恢复后台数据传输任务", "后台任务校验失败", "后台任务通知校验失败", "系统未找到 VPN 状态通知",
+	"后台任务权限不足", "VPN 状态通知已禁用", "系统报告用户移除了后台任务通知",
+	"请先添加订阅", "配置库暂时不可用", "暂时无法读取当前配置", "节点测速暂未通过", "暂时无法读取连接设置",
+	"系统判定长时任务使用不合规，后台任务已暂停", "长时任务未获用户授权，后台任务已暂停",
+	"隧道验证未通过，正在重试", "隧道连续验证失败", "隧道验证恢复正常", "IPv4 暂时不可用", "IPv6 暂时不可用",
+	"底层网络已断开", "底层网络已恢复", "未确认隧道回包", "检测到物理网卡直接回包",
+	"主应用无响应", "主应用原生进程崩溃", "主应用脚本异常", "主应用受系统性能管控", "主应用受系统资源管控",
+	"主应用收到终止信号", "主应用因系统内存不足退出", "主应用内存超限", "主应用 CPU 负载过高",
+	"主应用受系统读写管控", "主应用受系统温控", "主应用被省电策略清理", "主应用后台任务受限", "主应用因交换空间不足退出",
+}
+
 type appLine struct {
-	At    int64 `json:"at"`
-	Level int   `json:"level"`
-	Kind  int   `json:"kind"`
+	At          int64 `json:"at"`
+	Level       int   `json:"level"`
+	Kind        int   `json:"kind"`
+	Reason      int   `json:"reason"`
+	Age         *int  `json:"age"`
+	ProgressAge *int  `json:"progressAge"`
+	Idle        *int  `json:"idle"`
+}
+
+func (a appLine) incidentLabel() string {
+	code := a.Kind - 200
+	message := incidentKinds[code]
+	if code != 29 && code != 30 && code != 31 && code != 44 && code != 45 {
+		return message
+	}
+	if a.Reason > 0 && a.Reason <= 21 {
+		message += fmt.Sprintf(" · 原因 %d", a.Reason)
+	}
+	for _, v := range []struct {
+		name    string
+		seconds *int
+	}{{"运行", a.Age}, {"距进度更新", a.ProgressAge}, {"空闲", a.Idle}} {
+		if v.seconds != nil && *v.seconds >= 0 && *v.seconds <= 86400*365 {
+			message += fmt.Sprintf(" · %s %d 秒", v.name, *v.seconds)
+		}
+	}
+	return message
 }
 
 // Never pass actual settings through to the report. Only booleans are
@@ -370,15 +511,19 @@ type logConfig struct {
 
 func archiveLogs(dir string, p logSettings, q request, rows []logEntry) ([]byte, error) {
 	var app []appLine
-	if len(q.Content) > 1<<20 || (q.Content != "" && json.Unmarshal([]byte(q.Content), &app) != nil) || len(app) > logLimit {
+	const maxAppLines = logLimit + 3*historyDays*historyLimit + 16
+	if len(q.Content) > 1<<20 || (q.Content != "" && json.Unmarshal([]byte(q.Content), &app) != nil) || len(app) > maxAppLines {
 		return nil, fmt.Errorf("invalid app logs")
 	}
+	incidents := pathHistory(dir, p.Since)
 	for _, a := range app {
 		if a.At <= p.Since || a.At > time.Now().Add(time.Minute).UnixMicro() || a.Level < 0 || a.Level >= len(logLevels) {
 			continue
 		}
 		var message string
 		switch {
+		case a.Kind >= 200 && a.Kind < 200+len(incidentKinds):
+			message = a.incidentLabel()
 		case a.Kind >= 100 && a.Kind < 100+len(vpnFaultKinds):
 			message = "VPN 扩展 · " + vpnFaultKinds[a.Kind-100]
 		case a.Kind >= 0 && a.Kind < len(appKinds):
@@ -386,7 +531,11 @@ func archiveLogs(dir string, p logSettings, q request, rows []logEntry) ([]byte,
 		default:
 			continue
 		}
-		rows = append(rows, logEntry{a.At, a.Level, len(sourceNames), message})
+		line := logEntry{a.At, a.Level, len(sourceNames), message}
+		rows = append(rows, line)
+		if a.Kind >= 100 {
+			incidents = append(incidents, line)
+		}
 	}
 	slices.SortStableFunc(rows, func(a, b logEntry) int { return int(b.At - a.At) })
 	var result bytes.Buffer
@@ -429,6 +578,12 @@ func archiveLogs(dir string, p logSettings, q request, rows []logEntry) ([]byte,
 	}
 	if err := writeLines("events.log", rows[:min(p.Capacity, len(rows))]); err != nil {
 		return nil, err
+	}
+	if len(incidents) > 0 {
+		slices.SortStableFunc(incidents, func(a, b logEntry) int { return int(b.At - a.At) })
+		if err := writeLines("incidents.log", incidents); err != nil {
+			return nil, err
+		}
 	}
 	for i := 1; i <= 3; i++ {
 		prev := readSegment(dir, i, p.Since, p.Capacity)
@@ -494,6 +649,9 @@ func journalCommand(q request) status {
 		for i := 0; i <= 3; i++ {
 			_ = os.Remove(segment(dir, i))
 		}
+		for i := range int64(historyDays) {
+			_ = os.Remove(pathSlot(dir, i))
+		}
 	case "logSet":
 		var next logSettings
 		if len(q.Settings) > 1024 || json.Unmarshal([]byte(q.Settings), &next) != nil || !next.valid() {
@@ -532,7 +690,13 @@ func journalCommand(q request) status {
 		return reply
 	}
 	var version strings.Builder
-	fmt.Fprintf(&version, "%d.%d", prefs.Since, prefs.Capacity)
+	today := now.UnixMicro() / dayMicros
+	fmt.Fprintf(&version, "%d.%d.%d", prefs.Since, prefs.Capacity, today)
+	// Path history has its own writer and lifetime. It may change even
+	// when there is no visible run segment (notably just after a clear).
+	if f, err := os.Stat(pathSlot(dir, today)); err == nil {
+		fmt.Fprintf(&version, ".path.%d.%d", f.ModTime().UnixNano(), f.Size())
+	}
 	for i := 0; i <= 3; i++ {
 		if f, err := os.Stat(segment(dir, i)); err == nil {
 			fmt.Fprintf(&version, ".%d.%d", f.ModTime().UnixNano(), f.Size())
@@ -555,5 +719,6 @@ func journalCommand(q request) status {
 		rows = append(rows, readSegment(dir, i, prefs.Since, prefs.Capacity-len(rows))...)
 	}
 	page.Rows = rows
+	page.History = pathHistory(dir, prefs.Since)
 	return reply
 }

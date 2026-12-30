@@ -7,6 +7,12 @@ export interface SessionEvent {
   source: number;
   level: number;
   kind: number;
+  group?: number;
+  reportKind?: number;
+  reason?: number;
+  age?: number;
+  progressAge?: number;
+  idle?: number;
 }
 
 export interface ExitRecord {
@@ -34,6 +40,7 @@ export interface NativeLog {
 export interface LogPage {
   settings: LogOptions;
   rows?: NativeLog[];
+  history?: NativeLog[];
   prompt?: boolean;
   version: string;
 }
@@ -47,6 +54,7 @@ export interface LogReply {
 export const LEVELS: string[] = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'];
 export const SOURCES: string[] = ['全部来源', '应用', 'Core', 'sing-box', '启动'];
 export const SIZES: number[] = [1000, 2500, 5000];
+export const GROUPS: string[] = ['关键事件', '连接与退出', '网络与节点', '后台通知'];
 
 export function defaultLogs(): LogOptions {
   return { capacity: 1000, source: 0, level: 0, collect: 2, until: 0, since: 0, previous: 0 };
@@ -142,27 +150,59 @@ export function normalizeLog(row: NativeLog): SessionEvent {
     message: row.message, kind: 0 };
 }
 
-const eventDate: Date = new Date();
+export function eventDay(at: number): string {
+  const date = new Date(Math.floor(at / 1000));
+  return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' +
+    String(date.getDate()).padStart(2, '0');
+}
+
 export function eventTime(at: number): string {
-  eventDate.setTime(Math.floor(at / 1000));
-  return eventDate.toTimeString().slice(0, 8);
+  return eventDay(at) + ' ' + new Date(Math.floor(at / 1000)).toTimeString().slice(0, 8);
 }
 
 export function logLine(row: SessionEvent): string {
   return eventTime(row.at) + ' [' + LEVELS[row.level] + '] [' + SOURCES[row.source] + '] ' + row.message;
 }
 
-export function combinedLogs(local: SessionEvent[], native: SessionEvent[], settings: LogOptions): SessionEvent[] {
-  return local.concat(native).filter((item: SessionEvent) => item.at > settings.since)
+export function combinedLogs(local: SessionEvent[], native: SessionEvent[], settings: LogOptions,
+  history: SessionEvent[] = []): SessionEvent[] {
+  // Path checks and switches occur in both the current core log and its
+  // independent daily files. Deduplicate only across those two sources.
+  const seen = new Set<number>();
+  history.forEach((row: SessionEvent): void => {
+    if (row.source !== 1) {
+      seen.add(row.at);
+    }
+  });
+  const recent = local.concat(native.filter((row: SessionEvent) => !seen.has(row.at)))
+    .filter((item: SessionEvent) => item.at > settings.since)
     .sort((a: SessionEvent, b: SessionEvent) => b.at - a.at || b.id - a.id).slice(0, settings.capacity);
+  return recent.concat(history.filter((row: SessionEvent) => row.at > settings.since))
+    .sort((a: SessionEvent, b: SessionEvent) => b.at - a.at || b.id - a.id);
 }
 
-export function filterLogs(items: SessionEvent[], settings: LogOptions, query: string): SessionEvent[] {
+export function filterLogs(items: SessionEvent[], settings: LogOptions, query: string, day: string = '',
+  group: number = -1): SessionEvent[] {
   const term = query.trim().toLowerCase();
-  return items.filter((v: SessionEvent): boolean => (!settings.source || v.source === settings.source) &&
+  return items.filter((v: SessionEvent): boolean => (group === -1 ? !settings.source || v.source === settings.source :
+    (group === 0 ? !!v.group : v.group === group)) && (!day || eventDay(v.at) === day) &&
     v.level >= settings.level && (!term || logLine(v).toLowerCase().includes(term)));
 }
 
-export function appReport(events: SessionEvent[]): string {
-  return JSON.stringify(events.slice(0, 5000), ['at', 'level', 'kind']);
+interface ReportEntry {
+  at: number;
+  level: number;
+  kind: number;
+  reason?: number;
+  age?: number;
+  progressAge?: number;
+  idle?: number;
+}
+
+export function appReport(events: SessionEvent[], incidents: SessionEvent[] = []): string {
+  const entries = events.slice(0, 5000).concat(incidents).map((row: SessionEvent): ReportEntry => {
+    return { at: row.at, level: row.level, kind: row.reportKind ?? row.kind, reason: row.reason,
+      age: row.age, progressAge: row.progressAge, idle: row.idle };
+  });
+  return JSON.stringify(entries);
 }

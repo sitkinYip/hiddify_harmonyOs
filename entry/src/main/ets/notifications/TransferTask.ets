@@ -8,6 +8,13 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 // even after the delay expires, without creating a timer or another task.
 const UPDATE_DELAYS_MS: number[] = [3000, 3000, 3000, 6000, 12000, 24000, 30000];
 const NOTICE_MISSING = 1600007;
+// Bound idle live-view IPC. Use real samples only and keep the reporting
+// interval well below the system's ten-minute progress timeout.
+const IDLE_REPORT_MS = 60000;
+
+function secondsSince(now: number, at?: number): number {
+  return at === undefined || at > now ? -1 : Math.floor((now - at) / 1000);
+}
 
 // startContinuousTask returns the task ID only. On 26.0.0 the template
 // instead needs the notification ID and the task ID may be absent.
@@ -37,6 +44,12 @@ interface TransferRun {
   pending?: Promise<boolean>;
   up: number;
   down: number;
+  started: number;
+  previousUp?: number;
+  previousDown?: number;
+  activity?: number;
+  reported?: number;
+  idleView?: NoticeStyle;
   last?: number;
   // Undefined until the first successful update. Startup still requires
   // confirmation that the system can display our progress.
@@ -70,7 +83,7 @@ export function noticeTitle(mode: string, tx: number, rx: number, style?: Notice
 // corresponding notification. A swipe must never create a replacement.
 export class TransferTask {
   style?: NoticeStyle;
-  onSuspension?: (suspended: boolean, reason: number) => void;
+  onSuspension?: (suspended: boolean, reason: number, age?: number, progressAge?: number, idle?: number) => void;
   // A recovered extension can have a new session ID while the owner has
   // stayed in the background. That must not override an OS suspension.
   private deferred: boolean = false;
@@ -91,7 +104,8 @@ export class TransferTask {
     if (this.current?.ready) {
       return this.current.ready;
     }
-    const run: TransferRun = { context: context, stopAgent: stopAgent, onCancel: onCancel, up: 0, down: 0 };
+    const run: TransferRun = { context: context, stopAgent: stopAgent, onCancel: onCancel,
+      up: 0, down: 0, started: Date.now() };
     this.current = run;
     run.ready = this.initialize(run);
     return run.ready;
@@ -160,24 +174,33 @@ export class TransferTask {
       run.listener = listener;
       // Register activation first so a partial registration cannot leave
       // an unresumable suspended task. No progress updates while suspended.
+      const resume = (): void => {
+        if (run.suspended) {
+          run.suspended = false;
+          this.deferred = false;
+          run.last = undefined;
+          run.previousUp = undefined;
+          run.previousDown = undefined;
+          run.activity = undefined;
+          run.idleView = undefined;
+          hilog.warn(0, 'Hiddify', 'Transfer task resumed');
+          this.suspension(run, false);
+        }
+      };
       const activate = (info: backgroundTaskManager.ContinuousTaskActiveInfo): void => {
-        dispatch(info.id, (): void => {
-          if (run.suspended) {
-            run.suspended = false;
-            this.deferred = false;
-            run.last = undefined;
-            hilog.warn(0, 'Hiddify', 'Transfer task resumed');
-            this.suspension(false);
-          }
-        });
+        dispatch(info.id, resume);
       };
       const suspend = (info: backgroundTaskManager.ContinuousTaskSuspendInfo): void => {
         dispatch(info.continuousTaskId, (): void => {
-          if (info.suspendState && !run.suspended) {
+          if (info.suspendState === false) {
+            resume();
+          } else if (info.suspendState && !run.suspended) {
             run.suspended = true;
             this.deferred = true;
-            hilog.warn(0, 'Hiddify', 'Transfer task suspended reason=%{public}d', info.suspendReason);
-            this.suspension(true, info.suspendReason);
+            const detail = info.suspendMessage?.reason;
+            const code = detail !== undefined && Number.isInteger(detail) && detail > 0 && detail <= 21 ?
+              detail : info.suspendReason;
+            this.suspension(run, true, Number.isInteger(code) && code > 0 && code <= 21 ? code : 0);
           }
         });
       };
@@ -189,6 +212,7 @@ export class TransferTask {
       } catch {
         hilog.warn(0, 'Hiddify', 'Transfer suspension callbacks unavailable');
       }
+      run.started = Date.now();
       if (managed) {
         // A separate default notification can arrive after a short-lived
         // task has stopped. Supply the speed view in the start request.
@@ -199,6 +223,7 @@ export class TransferTask {
         request.progressInfo = this.progress(0, 0, 0, 0);
         const id = await backgroundTaskManager.startContinuousTask(run.context, request);
         run.ticket = { continuousTaskId: id };
+        run.reported = Date.now();
         run.updateFailures = 0;
       } else {
         const ticket = await backgroundTaskManager.startBackgroundRunning(run.context, ['dataTransfer'], run.homeAgent);
@@ -228,9 +253,18 @@ export class TransferTask {
     return false;
   }
 
-  private suspension(suspended: boolean, reason: number = 0): void {
+  private suspension(run: TransferRun, suspended: boolean, reason: number = 0): void {
+    const now = Date.now();
+    const age = secondsSince(now, run.started);
+    const progress = secondsSince(now, run.reported);
+    const idle = secondsSince(now, run.activity);
+    if (suspended) {
+      hilog.warn(0, 'Hiddify',
+        'Transfer task suspended reason=%{public}d age=%{public}d progress=%{public}d idle=%{public}d',
+        reason, age, progress, idle);
+    }
     try {
-      this.onSuspension?.(suspended, reason === 4 || reason === 12 ? reason : 0);
+      this.onSuspension?.(suspended, reason, age, progress, idle);
     } catch {
       // Recording an event must not change the task or its notification.
     }
@@ -256,6 +290,13 @@ export class TransferTask {
       return;
     }
     const now = Date.now();
+    // Measure counter changes independently of (possibly throttled or
+    // rejected) notification updates. A reset begins a new observation.
+    if (run.previousUp !== up || run.previousDown !== down) {
+      run.activity = now;
+      run.previousUp = up;
+      run.previousDown = down;
+    }
     if (run.last === undefined && up === 0 && down === 0) {
       run.last = now;
       return;
@@ -265,6 +306,13 @@ export class TransferTask {
       return;
     }
     if (run.pending && run.last !== undefined) {
+      return;
+    }
+    if (run.idleView && run.idleView.names === (this.style?.names ?? '') &&
+      run.idleView.speed === (this.style?.speed !== false) &&
+      run.reported !== undefined && now >= run.reported && now - run.reported < IDLE_REPORT_MS &&
+      run.updateFailures === 0 && up === run.up && down === run.down) {
+      run.last = now;
       return;
     }
     const tx = elapsed > 0 ? Math.floor(Math.max(0, up - run.up) * 1000 / elapsed) : 0;
@@ -305,6 +353,10 @@ export class TransferTask {
     if (this.current !== run || !run.ticket) {
       return false;
     }
+    // Capture what was submitted. A node or privacy setting may change
+    // while the service is publishing the previous view.
+    const idle: NoticeStyle | undefined = tx === 0 && rx === 0 ?
+      { speed: this.style?.speed !== false, names: this.style?.names ?? '' } : undefined;
     // API 26.0.1 owns the live view. Publishing custom actions against its
     // notification ID is system-only (202), even when the ID is visible.
     if (run.ticket.notificationId === undefined) {
@@ -317,6 +369,8 @@ export class TransferTask {
           wantAgent: run.homeAgent,
           progressInfo: this.progress(up, down, tx, rx)
         });
+        run.reported = Date.now();
+        run.idleView = idle;
         run.updateFailures = 0;
         return true;
       } catch (reason) {
@@ -352,6 +406,8 @@ export class TransferTask {
     }
     try {
       await notificationManager.publish(request);
+      run.reported = Date.now();
+      run.idleView = idle;
       run.updateFailures = 0;
       return true;
     } catch (err) {

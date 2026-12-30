@@ -31,7 +31,8 @@ function size(bytes: number): string {
 
 export class TunnelNotice {
   onRemoved?: (reason: number) => void;
-  set onSuspension(callback: (suspended: boolean, reason: number) => void) {
+  set onSuspension(callback: (suspended: boolean, reason: number, age?: number, progressAge?: number,
+    idle?: number) => void) {
     this.transfer.onSuspension = callback;
   }
 
@@ -216,9 +217,9 @@ export class TunnelNotice {
     } catch (err) {
       const code = (err as BusinessError).code;
       hilog.warn(0, 'Hiddify', 'Notice publish failed code=%{public}d', code ?? 0);
-      if (code === 1600007 && this.published) {
+      if ((code === 1600007 && this.published) || [1600004, 1600005, 1600020].includes(code)) {
         this.removed(this.event, 0, code);
-      } else if (!this.stopAgent || [401, 1600004, 1600005, 1600014, 1600020].includes(code)) {
+      } else if (!this.stopAgent || [401, 1600014].includes(code)) {
         this.bundle = '';
       } else {
         this.next = Date.now() + 10000;

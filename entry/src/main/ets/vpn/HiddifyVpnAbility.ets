@@ -151,6 +151,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   private network: NetworkWatch = new NetworkWatch((online: boolean, reason: number) => this.uplink(online, reason));
   private stall: RouteStall = new RouteStall();
   private netRevision: number = 0;
+  private reportedOffline: boolean = false;
   private ipv6: boolean = true;
   private systemDns: boolean = false;
   private visible: boolean = true;
@@ -305,7 +306,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       if (message.data && marker && validVpnId(marker)) {
         notify(this.bundle, STATUS, this.session, Signal.PeerAck, marker);
       }
-      this.visible = message.parameters?.['detail'] !== 'hidden';
+      this.updateVisibility(message.parameters?.['detail'] !== 'hidden');
       this.report('', !message.data && marker && validVpnId(marker) ? marker : '');
       this.reportNetwork();
       return;
@@ -351,7 +352,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
         this.reload(replace);
       }
     } else if (message.code === Signal.Visibility) {
-      this.visible = message.parameters?.['detail'] === 'visible';
+      this.updateVisibility(message.parameters?.['detail'] === 'visible');
       if (this.visible && this.providerStage.startsWith('offer:')) {
         this.report();
       }
@@ -375,13 +376,27 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
   }
 
-  private reportNetwork(): void {
-    if (this.visible && this.netRevision !== 0 && this.phase === Signal.Ready) {
-      notify(this.bundle, STATUS, this.session, Signal.Network, this.netRevision.toString());
+  private updateVisibility(visible: boolean): void {
+    if (this.visible !== visible) {
+      this.memory.interruptIdle();
+      this.visible = visible;
     }
   }
 
+  private reportNetwork(changed: boolean = false): void {
+    // Keep an outage that starts and ends while the UI is hidden, without
+    // waking it for background queries or online-to-online route changes.
+    const offline = this.netRevision < 0;
+    if (!this.watching || this.netRevision === 0 || (!changed && this.phase !== Signal.Ready) ||
+      (!this.visible && (!changed || offline === this.reportedOffline))) {
+      return;
+    }
+    this.reportedOffline = offline;
+    notify(this.bundle, STATUS, this.session, Signal.Network, this.netRevision.toString());
+  }
+
   private async recheckPath(reason: number): Promise<void> {
+    this.memory.interruptIdle();
     try {
       hilog.info(0, 'Hiddify', 'Path check reason=%{public}d', reason);
       const task: Promise<string> = core.command(JSON.stringify({ op: 'network', index: reason }));
@@ -392,19 +407,22 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   }
 
   private async uplink(online: boolean, reason: number): Promise<void> {
-    if (this.phase !== Signal.Ready) {
+    // The watcher outlives a reload or a guard. Keep its revision current
+    // even when the core cannot accept a network command yet.
+    if (!this.watching) {
       return;
     }
     this.stall.reset();
+    this.memory.interruptIdle();
     const next = Math.abs(this.netRevision) + 1;
     this.netRevision = online ? next : -next;
-    if (online) {
+    if (online && this.phase === Signal.Ready) {
       await this.recheckPath(reason);
-    } else {
+    } else if (!online) {
       hilog.info(0, 'Hiddify', 'Uplink offline');
     }
     if (Math.abs(this.netRevision) === next) {
-      this.reportNetwork();
+      this.reportNetwork(true);
     }
   }
 
@@ -535,6 +553,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       return;
     }
     this.reloadMarker = marker;
+    this.memory.interruptIdle();
     const rebuild = replace || this.phase === Signal.Blocked;
     this.reloading = true;
     this.phase = Signal.Starting;
@@ -893,6 +912,8 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
       if (this.netRevision >= 0 && this.stall.sample(systemDateTime.getUptime(systemDateTime.TimeType.STARTUP),
         stats.answered, counters.failures, counters.lastError)) {
         this.recheckPath(5);
+      } else if (!this.visible && this.verified && this.netRevision >= 0) {
+        this.memory.background(stats.up, stats.down, stats.answered, counters.failures);
       }
       if (!this.hasReply && stats.answered > 0) {
         this.hasReply = true;
@@ -990,6 +1011,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
   }
 
   private close(detail: string = '', protectReload: boolean = false): void {
+    this.memory.interruptIdle();
     if (this.phase === Signal.Closing || this.phase === Signal.Closed) {
       return;
     }
@@ -1019,6 +1041,7 @@ export default class HiddifyVpnAbility extends VpnExtensionAbility {
     }
     this.memory.stop();
     clearVpnLive(this.context.filesDir, this.session);
+    this.watching = false;
     this.network.stop();
     this.phase = Signal.Closing;
     this.report();

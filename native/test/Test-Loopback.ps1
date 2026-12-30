@@ -102,23 +102,26 @@ func retryableListenError(err error) bool { return errors.Is(err, windows.WSAEAD
 '@, [Text.UTF8Encoding]::new($false))
     $testOverlay = Get-Content -LiteralPath $overlay -Raw | ConvertFrom-Json -AsHashtable
     $testOverlay.Replace[$winPolicy] = $noPolicy
+    $testOverlay.Replace["$core\hiddify-sing-box\common\monitoring\ohos_passive_test.go"] = "$PSScriptRoot\monitoring\passive_test.go"
     [IO.File]::WriteAllText($overlay, ($testOverlay | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
     if (!$StacksOnly -and !$MemoryOnly) {
         # Run the fork's original local failure fixtures with our hooks compiled
         # in, then exercise the Harmony-specific path through the virtual TUN.
         go test -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags `
-            -run '^TestH_FailureCheck' -count=1 -timeout=90s github.com/sagernet/sing-box/common/monitoring
+            -run '^TestH_FailureCheck|^TestHarmonyPassiveMonitor$' -count=1 -timeout=90s github.com/sagernet/sing-box/common/monitoring
         if ($LASTEXITCODE) { throw 'Upstream failure checks failed.' }
         # Only the route tests need this additional overlay. The fork's
         # unrelated wake-pace fixture calls Unix Recvfrom(int) on Windows.
         $route = "$core\hiddify-sing-box\route"
         $testOverlay.Replace["$route\h_wake_pace_test.go"] = ''
         $testOverlay.Replace["$route\ohos_observer_test.go"] = "$PSScriptRoot\answerwatch\observer_test.go"
+        $testOverlay.Replace["$route\rule\ohos_snapshot_test.go"] = "$PSScriptRoot\rulesnapshot\snapshot_test.go"
         $routeOverlay = "$dest\route-test-overlay.json"
         [IO.File]::WriteAllText($routeOverlay, ($testOverlay | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
         go test -overlay $routeOverlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags `
-            -run '^(TestH_DialObserver|TestHarmonyAnswerWatch)' -count=1 -timeout=60s github.com/sagernet/sing-box/route
-        if ($LASTEXITCODE) { throw 'First-byte observer checks failed.' }
+            -run '^(TestH_DialObserver|TestHarmonyAnswerWatch|TestHarmonyRuleSnapshot)' -count=1 -timeout=60s `
+            github.com/sagernet/sing-box/route github.com/sagernet/sing-box/route/rule
+        if ($LASTEXITCODE) { throw 'First-byte observer or rule-set watcher checks failed.' }
     }
     go build -overlay $overlay -mod=readonly -trimpath -buildvcs=false -p=6 -ldflags '-checklinkname=0' -tags $tags -o "$dest\loopback.exe" @files
     if ($LASTEXITCODE) { throw 'Host test build failed.' }

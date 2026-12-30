@@ -42,6 +42,13 @@ const SLOTS = 1024;
 const RECORD_BYTES = 256;
 const NO_ADJ = -1001;
 
+// Admit small keepalives only. Neither a foreground transition nor a long
+// scheduler pause is evidence that a user connection has gone idle.
+const QUIET_MS = 20000;
+const MAX_GAP_MS = 5000;
+const QUIET_BYTES = 8 * 1024;
+const FILE_COOLDOWN_MS = 120000;
+
 // procfs files can report size zero. Read a bounded prefix directly, without
 // retaining the raw text or assuming that the sandbox exposes either file.
 async function procValue(path: string): Promise<string> {
@@ -111,6 +118,15 @@ export class VpnMemory {
   private nextTrim: number = 0;
   private nextEviction: number = 0;
   private trimming: boolean = false;
+  private idleDone: boolean = false;
+  private idlePending: boolean = false;
+  private quietSince: number = -1;
+  private lastSample: number = -1;
+  private lastUp: number = 0;
+  private lastDown: number = 0;
+  private lastAnswers: number = 0;
+  private lastFailures: number = 0;
+  private quietBytes: number = 0;
   private path: string = '';
   private writing: boolean[] = [false, false];
 
@@ -119,6 +135,8 @@ export class VpnMemory {
       return;
     }
     this.path = dir ? dir + '/hdy-vpn-memory-v1.bin' : '';
+    this.idleDone = false;
+    this.interruptIdle();
     const observer: EnvironmentCallback = {
       onConfigurationUpdated: () => {},
       onMemoryLevel: (level: AbilityConstant.MemoryLevel) => this.onLevel(level)
@@ -132,6 +150,7 @@ export class VpnMemory {
   }
 
   stop(): void {
+    this.interruptIdle();
     const app = this.app;
     this.app = undefined;
     this.path = '';
@@ -149,6 +168,45 @@ export class VpnMemory {
     if (sample.mapped !== undefined) {
       traceMemory(sample);
       this.record(0, goFields(sample));
+    }
+  }
+
+  interruptIdle(): void {
+    this.quietSince = -1;
+  }
+
+  // Use the extension's existing verified, background traffic snapshots.
+  // Budget a single file-page request per extension, even across reloads.
+  // Reserve expensive Go collections and transport cleanup for OS pressure.
+  background(up: number, down: number, answered: number, failures: number): void {
+    if (this.idleDone || !this.path) {
+      return;
+    }
+    if (this.trimming || counter(up) < 0 || counter(down) < 0 || counter(answered) < 0 || counter(failures) < 0) {
+      this.interruptIdle();
+      return;
+    }
+    const now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+    const delta = (up - this.lastUp) + (down - this.lastDown);
+    if (this.quietSince < 0 || now <= this.lastSample || now - this.lastSample > MAX_GAP_MS ||
+      up < this.lastUp || down < this.lastDown || answered !== this.lastAnswers || failures !== this.lastFailures ||
+      this.quietBytes + delta > QUIET_BYTES) {
+      this.quietSince = now;
+      this.quietBytes = 0;
+    } else {
+      this.quietBytes += delta;
+    }
+    this.lastUp = up;
+    this.lastDown = down;
+    this.lastAnswers = answered;
+    this.lastFailures = failures;
+    this.lastSample = now;
+    if (!this.idlePending && delta === 0 && now - this.quietSince >= QUIET_MS &&
+      now >= this.nextEviction && now >= this.nextTrim) {
+      this.idlePending = true;
+      this.evict(true);
+    } else if (this.idlePending && delta > 0) {
+      this.interruptIdle();
     }
   }
 
@@ -195,8 +253,7 @@ export class VpnMemory {
     }
     const now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
     if (critical && now >= this.nextEviction) {
-      this.nextEviction = now + 120000;
-      this.evict();
+      this.evict(false);
     }
     if (this.trimming || now < this.nextTrim) {
       return;
@@ -224,14 +281,35 @@ export class VpnMemory {
     }
   }
 
-  private async evict(): Promise<void> {
+  private async evict(idle: boolean): Promise<void> {
     try {
+      const start = this.quietSince;
+      const before = idle ? field(await procValue('/proc/self/status'), 'RssFile') : -1;
+      const now = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+      // Foregrounding, stopping, a network change or a pressure callback can
+      // overtake the asynchronous counter read. Never act on that stale window.
+      if (idle && (this.idleDone || start !== this.quietSince || start < 0 || now - this.lastSample > MAX_GAP_MS ||
+        now < this.nextEviction || now < this.nextTrim || this.trimming)) {
+        return;
+      }
+      this.idleDone = true;
+      this.nextEviction = now + FILE_COOLDOWN_MS;
       // The OS decides which clean code pages can be discarded. Do not
       // unload the shared library or touch the active tunnel descriptor.
       await appMemoryOptimizer.evictFilePages(['libhdygo.so']);
-      hilog.info(0, 'HdyMemory', 'File reclamation requested');
+      if (idle) {
+        const after = field(await procValue('/proc/self/status'), 'RssFile');
+        hilog.info(0, 'HdyMemory', 'Idle file reclamation requested beforeKB=%{public}d afterKB=%{public}d',
+          before, after);
+      } else {
+        hilog.info(0, 'HdyMemory', 'File reclamation requested');
+      }
     } catch {
       hilog.warn(0, 'HdyMemory', 'File reclamation unavailable');
+    } finally {
+      if (idle) {
+        this.idlePending = false;
+      }
     }
   }
 }

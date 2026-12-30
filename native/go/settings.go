@@ -436,8 +436,8 @@ func (s settings) platformProfile(ctx context.Context, offline bool, dir string)
 		}
 	}
 	// v6.2.1 always monitors selected nodes. Empty URLs restore a default
-	// external probe. Reject that URL before any dial and schedule our own
-	// explicit tests instead. Our loopback regression checks for extra dials.
+	// external probe. The pinned overlay treats :disabled as registry-only
+	// mode. HarmonyHealth and the platform scheduler own the actual tests.
 	profile := fields{
 		"log":          fields{"disabled": true},
 		"experimental": fields{"monitoring": fields{"urls": []string{":disabled"}}},

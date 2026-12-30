@@ -1,5 +1,5 @@
 import { fileIo } from '@kit.CoreFileKit';
-import { SessionEvent } from '../profiles/Journal';
+import { ExitRecord, SessionEvent } from '../profiles/Journal';
 
 // A card can fail before the page or even the native journal exists. Only
 // numeric times, codes and validated process memory counters go to disk.
@@ -16,9 +16,21 @@ const LABELS: string[] = [
   '系统已暂停后台数据传输任务', '传输速率过低，系统已暂停后台任务', '系统负载过高，后台任务已暂停',
   '系统已恢复后台数据传输任务', '后台任务校验失败', '后台任务通知校验失败', '系统未找到 VPN 状态通知',
   '后台任务权限不足', 'VPN 状态通知已禁用', '系统报告用户移除了后台任务通知',
-  '请先添加订阅', '配置库暂时不可用', '暂时无法读取当前配置', '节点测速暂未通过', '暂时无法读取连接设置'
+  '请先添加订阅', '配置库暂时不可用', '暂时无法读取当前配置', '节点测速暂未通过', '暂时无法读取连接设置',
+  '系统判定长时任务使用不合规，后台任务已暂停', '长时任务未获用户授权，后台任务已暂停',
+  '隧道验证未通过，正在重试', '隧道连续验证失败', '隧道验证恢复正常', 'IPv4 暂时不可用', 'IPv6 暂时不可用',
+  '底层网络已断开', '底层网络已恢复', '未确认隧道回包', '检测到物理网卡直接回包',
+  '主应用无响应', '主应用原生进程崩溃', '主应用脚本异常', '主应用受系统性能管控', '主应用受系统资源管控',
+  '主应用收到终止信号', '主应用因系统内存不足退出', '主应用内存超限', '主应用 CPU 负载过高',
+  '主应用受系统读写管控', '主应用受系统温控', '主应用被省电策略清理', '主应用后台任务受限', '主应用因交换空间不足退出'
 ];
-const LIMIT = 16;
+// Separate UTC day slots prevent a busy hour or a burst of notification
+// callbacks from evicting the previous seven days of exit evidence.
+const DAYS = 8;
+const LANES = 3;
+const DAY_US = 86400000000;
+const PER_DAY = 256;
+const LEGACY_LIMIT = 16;
 const RECOVERED = 25;
 const TASK_CANCELLED = 26;
 const TASK_LOW_SPEED = 27;
@@ -34,6 +46,12 @@ const TASK_DENIED = 36;
 const NOTICE_DISABLED = 37;
 const NOTICE_DISMISSED = 38;
 const CHECKS_FAILED = 42;
+const TASK_POLICY = 44;
+const TASK_NOT_AUTHORIZED = 45;
+const NETWORK_BASE = 46;
+const NETWORK: string[] = ['retry', 'failed', 'recovered', 'ipv4', 'ipv6', 'offline', 'online', 'unconfirmed', 'bypass'];
+const MAIN_BASE = 55;
+const MAIN_REASONS: number[] = [1, 3, 4, 6, 7, 10];
 const SYSTEM_BASE = 100;
 // Append only. Keep in sync with vpnFaultKinds in native/go/journal.go.
 // LowMemory and MemoryLimit are legacy buckets. They cannot identify an
@@ -65,6 +83,38 @@ interface Incident {
   code: number;
   pssKB?: number;
   rssKB?: number;
+  reason?: number;
+  age?: number;
+  progressAge?: number;
+  idle?: number;
+}
+
+function lane(code: number): number {
+  if (code === 0 || (code >= TASK_CANCELLED && code <= NOTICE_DISMISSED) ||
+    code === TASK_POLICY || code === TASK_NOT_AUTHORIZED) {
+    return 2;
+  }
+  return (code >= NETWORK_BASE && code < MAIN_BASE) || code === CHECKS_FAILED ||
+    (code >= 6 && code <= 9) ? 1 : 0;
+}
+
+function day(at: number): number {
+  return Math.floor(at / DAY_US);
+}
+
+function slot(row: Incident): number {
+  return (day(row.at) % DAYS) * LANES + lane(row.code);
+}
+
+function duration(value?: number): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 && value <= 86400 * 365 ? value : undefined;
+}
+
+function normalize(row: Incident): Incident {
+  const reason = row.reason ?? 0;
+  return { at: row.at, code: row.code, pssKB: memoryKB(row.pssKB), rssKB: memoryKB(row.rssKB),
+    reason: Number.isInteger(reason) && reason >= 1 && reason <= 21 ? reason : undefined,
+    age: duration(row.age), progressAge: duration(row.progressAge), idle: duration(row.idle) };
 }
 
 // APP_KILLED.last_exit_detail_info uses decimal strings in KB. Do not
@@ -78,17 +128,16 @@ function memoryKB(value?: string | number): number | undefined {
 }
 
 function event(item: Incident): SessionEvent {
-  if (item.code === CHECKS_FAILED) {
-    // Latency checks alone cannot tell whether the tunnel has failed.
-    return { id: -item.at - 1, at: item.at, kind: 11, level: 3, source: 1, message: LABELS[item.code] };
-  }
-  const recovery = item.code === RECOVERED;
+  const recovery = item.code === RECOVERED || item.code === TASK_RESUMED ||
+    item.code === NETWORK_BASE + 2 || item.code === NETWORK_BASE + 6;
   const system = item.code >= SYSTEM_BASE;
-  const task = item.code >= TASK_CANCELLED && item.code <= NOTICE_DISMISSED;
-  const warning = item.code === 0 || (task && item.code !== TASK_RESUMED) ||
+  const task = lane(item.code) === 2;
+  const network = item.code >= NETWORK_BASE && item.code < MAIN_BASE;
+  const warning = task || item.code === CHECKS_FAILED ||
+    (network && item.code !== NETWORK_BASE + 1 && item.code !== NETWORK_BASE + 8) ||
     (item.code >= SYSTEM_BASE + VpnFault.MemoryWarning &&
     item.code <= SYSTEM_BASE + VpnFault.OtherWarning);
-  const kind = system ? item.code : (recovery ? 1 : (warning || task ? 0 : 7));
+  const kind = system ? item.code : (item.code === CHECKS_FAILED ? 11 : (task ? 0 : (network ? 2 : (recovery ? 1 : 7))));
   let message = system ? SYSTEM[item.code - SYSTEM_BASE] : LABELS[item.code];
   if (system && !warning) {
     if (item.pssKB !== undefined) {
@@ -98,38 +147,112 @@ function event(item: Incident): SessionEvent {
       message += ` · RSS ${item.rssKB} KB`;
     }
   }
-  return { id: -item.at - 1, at: item.at, kind: kind,
-    level: recovery || item.code === TASK_RESUMED ? 2 : (warning ? 3 : 4), source: 1, message: message };
+  if (item.reason !== undefined) {
+    message += ' · 原因 ' + item.reason;
+  }
+  if (item.age !== undefined) {
+    message += ' · 运行 ' + item.age + ' 秒';
+  }
+  if (item.progressAge !== undefined) {
+    message += ' · 距进度更新 ' + item.progressAge + ' 秒';
+  }
+  if (item.idle !== undefined) {
+    message += ' · 空闲 ' + item.idle + ' 秒';
+  }
+  return { id: -item.at - 1, at: item.at, kind: kind, group: lane(item.code) + 1,
+    reportKind: system ? item.code : 200 + item.code,
+    reason: item.reason, age: item.age, progressAge: item.progressAge, idle: item.idle,
+    level: recovery ? 2 : (warning ? 3 : 4), source: 1, message: message };
 }
 
 export class VpnIncidents {
   private path: string = '';
-  private items: Incident[] = [];
+  private buckets: Map<number, Incident[]> = new Map<number, Incident[]>();
+  private last: number = 0;
   onRecord?: (row: SessionEvent) => void;
 
   get rows(): SessionEvent[] {
-    return this.items.map(event);
+    const items: Incident[] = [];
+    const earliest = day(Date.now() * 1000) - DAYS + 1;
+    for (let key = 0; key < DAYS * LANES; key++) {
+      this.load(key);
+    }
+    this.buckets.forEach((rows: Incident[], key: number): void => {
+      if (key < 0 || (rows.length && day(rows[0].at) >= earliest)) {
+        items.push(...rows);
+      }
+    });
+    return items.sort((a: Incident, b: Incident): number => b.at - a.at).map(event);
+  }
+
+  private filename(key: number): string {
+    return this.path + (key < 0 ? '' : '-' + key) + '.json';
   }
 
   open(dir: string): void {
     if (!dir || this.path) {
       return;
     }
-    this.path = dir + '/hdy-vpn-incidents.json';
+    this.path = dir + '/hdy-vpn-incidents';
+    // Slot -1 is the original 16-entry file, read-only until explicit clear.
+    // Load old days only for a delayed report or when diagnostics are open.
+    this.load(-1);
+    const first = (day(Date.now() * 1000) % DAYS) * LANES;
+    for (let i = 0; i < LANES; i++) {
+      this.load(first + i);
+    }
+  }
+
+  private load(key: number): void {
+    if (!this.path || this.buckets.has(key)) {
+      return;
+    }
+    this.buckets.set(key, []);
     try {
-      const raw = fileIo.readTextSync(this.path);
+      const path = this.filename(key);
+      if (!fileIo.accessSync(path)) {
+        return;
+      }
+      const raw = fileIo.readTextSync(path);
+      if (raw.length > 65536) {
+        return;
+      }
       const rows = JSON.parse(raw) as Incident[];
-      if (Array.isArray(rows) && rows.length <= LIMIT) {
-        this.items = rows.filter((row: Incident): boolean => !!row && Number.isSafeInteger(row.at) &&
-          row.at > 0 && row.at <= (Date.now() + 60000) * 1000 && Number.isInteger(row.code) &&
-          ((row.code >= 0 && row.code < LABELS.length) ||
-            (row.code >= SYSTEM_BASE && row.code < SYSTEM_BASE + SYSTEM.length))).map((row: Incident): Incident => {
-          return { at: row.at, code: row.code, pssKB: memoryKB(row.pssKB), rssKB: memoryKB(row.rssKB) };
-        });
+      if (!Array.isArray(rows) || rows.length > (key < 0 ? LEGACY_LIMIT : PER_DAY)) {
+        return;
+      }
+      const now = Date.now() * 1000;
+      const valid = rows.filter((row: Incident): boolean => !!row && Number.isSafeInteger(row.at) &&
+        row.at > 0 && row.at <= now + 60000000 && Number.isInteger(row.code) &&
+        ((row.code >= 0 && row.code < LABELS.length) ||
+          (row.code >= SYSTEM_BASE && row.code < SYSTEM_BASE + SYSTEM.length)) &&
+        (key < 0 || (slot(row) === key && day(row.at) > day(now) - DAYS))).map(normalize);
+      if (valid.length) {
+        this.buckets.set(key, valid);
+        this.last = Math.max(this.last, valid[0].at);
       }
     } catch {
-      // No previous incidents, or diagnostics unavailable.
+      // One unreadable file must not discard the other days and categories.
     }
+  }
+
+  network(reason: string): void {
+    const index = NETWORK.indexOf(reason);
+    if (index >= 0) {
+      this.add(NETWORK_BASE + index);
+    }
+  }
+
+  mainExit(record: ExitRecord): void {
+    const index = MAIN_REASONS.indexOf(record.previous === 5 ? 1 : record.previous);
+    const time = record.previousAt ?? 0;
+    if (index < 0 || !Number.isSafeInteger(time) || time <= 0 || time > Date.now()) {
+      return;
+    }
+    const detail = record.previousKind ?? 0;
+    const code = MAIN_BASE + (index >= 3 && index <= 4 && Number.isInteger(detail) && detail >= 1 && detail <= 8 ?
+      MAIN_REASONS.length + detail - 1 : index);
+    this.add(code, time * 1000 + code);
   }
 
   failure(detail: string): void {
@@ -160,12 +283,15 @@ export class VpnIncidents {
 
   // Suspension and cancellation use different SDK enums. In particular,
   // 12 means load pressure here and a progress timeout in noticeLost().
-  noticeSuspension(suspended: boolean, reason: number = 0): void {
+  noticeSuspension(suspended: boolean, reason: number = 0, age?: number, progressAge?: number, idle?: number): void {
     if (!suspended) {
       this.add(TASK_RESUMED);
-    } else {
-      this.add(reason === 4 ? TASK_PAUSED_LOW_SPEED : reason === 12 ? TASK_PAUSED_HIGH_LOAD : TASK_PAUSED);
+      return;
     }
+    const code = reason === 4 ? TASK_PAUSED_LOW_SPEED : reason === 12 ? TASK_PAUSED_HIGH_LOAD :
+      reason === 11 ? TASK_POLICY : reason === 19 ? TASK_NOT_AUTHORIZED : TASK_PAUSED;
+    this.store({ at: 0, code: code, reason: code === TASK_PAUSED ? reason : undefined,
+      age: age, progressAge: progressAge, idle: idle });
   }
 
   recovered(): void {
@@ -179,41 +305,88 @@ export class VpnIncidents {
     }
     const code = SYSTEM_BASE + reason;
     // Stable sub-millisecond offset for delayed, repeated and simultaneous reports.
-    const at = timeMs * 1000 + code;
-    if (!this.items.some((item: Incident) => item.at === at && item.code === code)) {
-      this.add(code, at, memoryKB(pss), memoryKB(rss));
-    }
+    this.add(code, timeMs * 1000 + code, memoryKB(pss), memoryKB(rss));
   }
 
   clear(): void {
-    this.items = [];
+    this.buckets.clear();
+    this.last = 0;
+    if (this.path) {
+      for (let key = -1; key < DAYS * LANES; key++) {
+        const path = this.filename(key);
+        this.remove(path);
+        this.remove(path + '.tmp');
+      }
+    }
+  }
+
+  private remove(path: string): void {
     try {
-      fileIo.unlinkSync(this.path);
+      if (fileIo.accessSync(path)) {
+        fileIo.unlinkSync(path);
+      }
     } catch {
       // The journal's clear timestamp also suppresses older rows.
     }
   }
 
   private add(code: number, at: number = 0, pssKB?: number, rssKB?: number): void {
-    let stamp = at || Math.max(Date.now() * 1000, (this.items[0]?.at ?? 0) + 1);
-    while (this.items.some((other: Incident) => other.at === stamp)) {
-      stamp++;
-    }
-    const item: Incident = { at: stamp, code: code, pssKB: pssKB, rssKB: rssKB };
-    this.items = [item].concat(this.items).sort((a: Incident, b: Incident) => b.at - a.at).slice(0, LIMIT);
-    if (!this.items.includes(item)) {
+    this.store({ at: at, code: code, pssKB: pssKB, rssKB: rssKB });
+  }
+
+  private store(input: Incident): void {
+    const item = normalize(input);
+    const now = Date.now() * 1000;
+    if (!item.at) {
+      item.at = Math.max(now, this.last + 1);
+    } else if (day(item.at) <= day(now) - DAYS) {
       return;
     }
+    const key = slot(item);
+    this.load(key);
+    const rows = (this.buckets.get(key) ?? []).filter((row: Incident): boolean => day(row.at) === day(item.at));
+    if (rows.some((row: Incident): boolean => row.at === item.at && row.code === item.code) ||
+      this.buckets.get(-1)?.some((row: Incident): boolean => row.at === item.at && row.code === item.code)) {
+      return;
+    }
+    this.last = Math.max(this.last, item.at);
+    rows.push(item);
+    rows.sort((a: Incident, b: Incident): number => b.at - a.at);
+    if (rows.length > PER_DAY) {
+      // Prefer dropping a duplicate category over the only report of a kill.
+      const seen = new Set<number>();
+      let victim = rows.length - 1;
+      rows.forEach((row: Incident, i: number): void => {
+        if (seen.has(row.code)) {
+          victim = i;
+        }
+        seen.add(row.code);
+      });
+      rows.splice(victim, 1);
+    }
+    this.buckets.set(key, rows);
+    if (this.path) {
+      this.persist(key, rows);
+    }
+    this.onRecord?.(event(item));
+  }
+
+  private persist(key: number, rows: Incident[]): void {
+    const path = this.filename(key);
+    const temp = path + '.tmp';
     try {
-      const file = fileIo.openSync(this.path, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+      const raw = JSON.stringify(rows);
+      const file = fileIo.openSync(temp, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
       try {
-        fileIo.writeSync(file.fd, JSON.stringify(this.items));
+        if (fileIo.writeSync(file.fd, raw) !== raw.length) {
+          throw new Error('incomplete');
+        }
       } finally {
         fileIo.closeSync(file);
       }
+      fileIo.renameSync(temp, path);
     } catch {
-      // A missing or read-only journal must never delay recovery.
+      this.remove(temp);
     }
-    this.onRecord?.(event(item));
   }
 }

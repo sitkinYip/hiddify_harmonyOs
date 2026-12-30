@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,18 @@ import (
 )
 
 func testJournal() error {
+	for _, sample := range []struct{ line, area, reason string }{
+		{"router: watch rule-set files: permission denied", "rule-set", "permission denied"},
+		{"monitoring result private-dns: failed: timeout", "urltest", "timeout"},
+		{"monitoring result private-dns: failed: unspecified", "urltest", "failed"},
+		{"monitoring result private-dns: 52 ms", "urltest", "ping"},
+		{"router: permission denied", "router", "permission denied"},
+	} {
+		area, reason := classifyLine(sample.line)
+		if areaHints[area] != sample.area || reasonHints[reason] != sample.reason {
+			return fmt.Errorf("incorrect journal classification: %d / %d", area, reason)
+		}
+	}
 	dir, err := os.MkdirTemp("", "hdy-log-")
 	if err != nil {
 		return err
@@ -97,6 +110,12 @@ func testJournal() error {
 	if bytes.Contains(rows, []byte(ownerPrefix)) || bytes.Contains(rows, []byte("org.fixture.private")) {
 		return fmt.Errorf("application identity in journal")
 	}
+	if len(page.History) < 1 {
+		return fmt.Errorf("missing switch history")
+	}
+	if err := testPathHistory(logPath(dir)); err != nil {
+		return err
+	}
 	r = journalCommand(request{Op: "logArchive", Dir: dir,
 		Settings: `{"ipv6":true,"server":"private-fixture","rules":[{"packageNames":["org.fixture.private"]}]}`,
 		Content:  fmt.Sprintf(`[{"at":%[1]d,"kind":2},{"at":%[1]d,"kind":102,"message":"private-fixture"}]`, time.Now().UnixMicro())})
@@ -125,10 +144,57 @@ func testJournal() error {
 		return fmt.Errorf("trace active")
 	}
 	cleared := journalCommand(request{Op: "logClear", Dir: dir}).Journal
-	if len(cleared.Rows) > 0 || cleared.Settings.Previous != 0 || cleared.Settings.PreviousAt != 0 || cleared.Settings.PreviousKind != 0 || journalCommand(resource).Journal.Prompt {
+	if len(cleared.Rows) > 0 || len(cleared.History) > 0 || cleared.Settings.Previous != 0 || cleared.Settings.PreviousAt != 0 || cleared.Settings.PreviousKind != 0 || journalCommand(resource).Journal.Prompt {
 		return fmt.Errorf("log clear failed")
 	}
+	newest := new(logWriter).encodePath(nil, pathRecord{reason: pathStall, outcome: 2})
+	binary.LittleEndian.PutUint64(newest, uint64(cleared.Settings.Since+1))
+	keepPathHistory(logPath(dir), newest)
+	after := journalCommand(request{Op: "logGet", Dir: dir, ID: cleared.Version}).Journal
+	if after.Version == cleared.Version || len(after.History) != 1 || len(after.Rows) != 0 {
+		return fmt.Errorf("new path record after log clear not observed")
+	}
 	fmt.Fprintln(output, "Journal: hcore and sing-box, capacity, trace expiry, crash notice, safe zip and clear passed")
+	return nil
+}
+
+func testPathHistory(dir string) error {
+	now := time.Now().UnixMicro()
+	week := now - 7*dayMicros
+	w := new(logWriter)
+	var batch []byte
+	for _, stamp := range []int64{week - dayMicros, week} {
+		record := w.encodePath(nil, pathRecord{reason: pathStall, outcome: 2})
+		binary.LittleEndian.PutUint64(record, uint64(stamp))
+		batch = append(batch, record...)
+	}
+	for range historyLimit + 1 {
+		batch = w.encodePath(batch, pathRecord{reason: pathBusiness, outcome: 4})
+	}
+	keepPathHistory(dir, batch)
+	if h := pathHistory(dir, 0); len(h) != historyLimit+1 || h[len(h)-1].At != week {
+		return fmt.Errorf("incorrect path history after rollover: %d", len(h))
+	}
+	request := request{Content: fmt.Sprintf(`[{"at":%d,"level":3,"kind":244,"age":8,"idle":456789012,"reason":11,"message":"private-fixture"}]`, week)}
+	raw, err := archiveLogs(dir, logSettings{Capacity: 1}, request, []logEntry{{At: now}})
+	if err != nil {
+		return err
+	}
+	report, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return err
+	}
+	fd, err := report.Open("incidents.log")
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	txt, err := io.ReadAll(fd)
+	if err != nil || !bytes.Contains(txt, []byte("持续断流")) || !bytes.Contains(txt, []byte("多站点访问失败")) ||
+		!bytes.Contains(txt, []byte("原因 11 · 运行 8 秒")) || bytes.Contains(txt, []byte("456789012")) ||
+		bytes.Contains(txt, []byte("private-fixture")) {
+		return fmt.Errorf("incident history truncated or leaked")
+	}
 	return nil
 }
 

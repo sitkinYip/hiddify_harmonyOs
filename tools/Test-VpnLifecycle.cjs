@@ -47,14 +47,20 @@ function simulation(options = {}) {
   const names = Array.from({ length: nodeCount }, (_, index) => 'PRIVATE_NODE' + index);
   const network = {};
   const connection = {
-    NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 0, BEARER_ETHERNET: 3 },
+    NetBearType: { BEARER_WIFI: 1, BEARER_CELLULAR: 0, BEARER_ETHERNET: 3, BEARER_VPN: 4 },
+    getAllNets: async () => {
+      api.routeChecks = (api.routeChecks ?? 0) + 1;
+      if (api.routeUnavailable) throw Error('unavailable');
+      if (api.holdRoute) await new Promise(resolve => { api.continueRoute = resolve; });
+      return api.otherVpn ? [{ netId: api.uplink }, { netId: 99 }] : [{ netId: api.uplink }];
+    },
     createNetConnection: () => ({
       on(name, listener) { network[name] = listener; },
       register(cb) { cb(); },
       unregister(cb) { for (const key of Object.keys(network)) delete network[key]; cb(); }
     }),
     getDefaultNet: async () => ({ netId: api.uplink }),
-    getNetCapabilities: async () => ({ bearerTypes: [api.uplink === 11 ? 1 : 0] })
+    getNetCapabilities: async net => ({ bearerTypes: [net.netId === 99 ? 4 : api.uplink === 11 ? 1 : 0] })
   };
   api.network = id => {
     const old = api.uplink;
@@ -113,6 +119,9 @@ function simulation(options = {}) {
           api.losePhase = '';
           return;
         }
+        if (event === channel.STATUS && data.code === channel.Signal.Network) {
+          api.networkReports = (api.networkReports ?? 0) + 1;
+        }
         if (event === channel.COMMAND) {
           api.signals.push(channel.Signal[data.code]);
           if (api.dropCommands) return;
@@ -165,6 +174,7 @@ function simulation(options = {}) {
       offAuthorizationResult: () => { api.off = true; observer = undefined; }
     }),
     startVpnExtensionAbility: async want => {
+      api.dispatches = (api.dispatches ?? 0) + 1;
       rejectLeak(want);
       api.noticeAtDispatch = !!api.notifying;
       if (options.deny) return observer(false);
@@ -361,7 +371,11 @@ function simulation(options = {}) {
       VpnPresence: { Unknown: 0, Alive: 1, Absent: 2 },
       markVpnLive: (_, session) => { api.live = session; api.gone = false; },
       clearVpnLive: (_, session) => { if (api.live === session) api.live = ''; },
-      inspectVpn: async (_, session) => api.live === session ? (api.gone ? 2 : 1) : 0
+      inspectVpn: async (_, session) => {
+        api.inspections = (api.inspections ?? 0) + 1;
+        if (api.holdInspection) await new Promise(resolve => { api.continueInspection = resolve; });
+        return api.live === session ? (api.gone ? 2 : 1) : 0;
+      }
     },
     '@kit.AbilityKit': {
       AbilityConstant: { MemoryLevel: { MEMORY_LEVEL_LOW:1, MEMORY_LEVEL_CRITICAL:2,
@@ -699,7 +713,19 @@ async function main() {
   });
   await check('IPv6 bypass', { address6: '2001:db8::1' }, app => app.expect('Failed'));
   await check('no verified local port', { noPort: true }, app => app.expect('Failed'));
-  await check('ambient counters cannot confirm a probe', { noReply: true }, app => app.expect('Failed'));
+  await check('missing core confirmation with a TUN address is not proof of bypass', { noReply: true }, app => {
+    app.expect('Failed');
+    assert.match(app.detail, /无法确认/);
+    assert.doesNotMatch(app.detail, /未通过 VPN/);
+    assert.ok(app.ui.incidents.rows.some(row => row.message.includes('未确认隧道回包')));
+    assert.ok(app.ui.incidents.rows.every(row => !row.message.includes('物理网卡')));
+  });
+  await check('physical source remains a bypass even when the core cannot confirm it',
+    { address: '10.0.0.2', noReply: true }, app => {
+      app.expect('Failed');
+      assert.match(app.detail, /未通过 VPN/);
+      assert.ok(app.ui.incidents.rows.some(row => row.message.includes('物理网卡')));
+    });
   await check('IPv4 with no IPv6 connectivity', { unreachable6: true }, app => {
     app.expect('Connected');
     assert.equal(app.probes, 3);
@@ -720,12 +746,14 @@ async function main() {
     await app.advance(2600);
     assert.equal(app.detail, '');
     assert.equal(app.probes, 7);
+    assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['隧道验证恢复正常', 'IPv6 暂时不可用']);
     app.expect('Connected');
   });
   await check('permanent missing family cannot create a retry loop', { unreachable6: true }, async app => {
     await app.advance(60000);
     assert.equal(app.probes, 6);
     assert.equal(app.detail, 'IPv6 暂时不可用');
+    assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['IPv6 暂时不可用']);
   });
   await check('system resolver keeps both address families on the proven site',
     { settings: { dns: 'local' }, googleTimeout: true }, app => {
@@ -1643,6 +1671,7 @@ async function main() {
     app.network(12);
     app.network(13);
     await app.advance(2500);
+    assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已恢复', '底层网络已断开']);
     assert.deepEqual(app.commands, ['network']);
     assert.equal(app.probes, 4);
     assert.equal(app.detail, '');
@@ -1650,6 +1679,92 @@ async function main() {
     assert.equal(app.stopped, 0);
     app.expect('Connected');
   });
+  for (const killSwitch of [true, false]) {
+    await check('known offline before background waits for a new network on resume, guard=' + killSwitch,
+      { settings: { killSwitch } }, async app => {
+        app.offline = true;
+        app.network(0);
+        await app.advance(2000);
+        assert.match(app.detail, /等待恢复/);
+        app.background();
+        await app.advance(5000);
+        app.foreground();
+        await app.advance(30000);
+        app.ui.recheck();
+        await app.advance(30000);
+        app.expect('Connected');
+        assert.match(app.detail, /等待恢复/);
+        assert.equal(app.probes, 2, 'offline is not evidence that the tunnel failed');
+        assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已断开']);
+        app.offline = false;
+        app.network(11);
+        await app.advance(3000);
+        app.expect('Connected');
+        assert.equal(app.detail, '');
+        assert.equal(app.probes, 4);
+        assert.equal(app.sockets, 1);
+        assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已恢复', '底层网络已断开']);
+      });
+  }
+  for (const restored of [true, false]) {
+    await check('record offline edges in background without extra probes or handoff reports, restored=' + restored,
+      { settings: { killSwitch: true } }, async app => {
+        app.background();
+        const changes = app.states.length;
+        app.network(0);
+        await app.advance(2000);
+        assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已断开']);
+        if (restored) {
+          app.network(11);
+          await app.advance(2000);
+          app.network(12);
+          await app.advance(2000);
+          assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已恢复', '底层网络已断开']);
+        }
+        await app.advance(30000);
+        assert.equal(app.networkReports, restored ? 2 : 1);
+        assert.equal(app.states.length, changes);
+        assert.equal(app.probes, 2);
+        app.foreground();
+        await app.advance(30000);
+        if (!restored) {
+          assert.equal(app.probes, 2);
+          assert.match(app.detail, /等待恢复/);
+          app.network(11);
+          await app.advance(3000);
+        }
+        app.expect('Connected');
+        assert.equal(app.detail, '');
+        assert.equal(app.probes, 4);
+        assert.equal(app.sockets, 1);
+        assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已恢复', '底层网络已断开']);
+      });
+  }
+  for (const hidden of [true, false]) {
+    await check('link recovery during a settings reload clears the offline revision, hidden=' + hidden,
+      { delayReload: true }, async app => {
+        app.network(0);
+        await app.advance(2000);
+        if (hidden) app.background();
+        app.ui.reload();
+        await app.advance(0);
+        app.network(11);
+        await app.advance(2000);
+        app.expect('Reloading');
+        assert.equal(app.probes, 2);
+        assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['底层网络已恢复', '底层网络已断开']);
+        app.resumeReload();
+        await app.advance(2000);
+        app.expect('Connected');
+        assert.equal(app.probes, 4);
+        assert.ok(app.ui.networkRevision() > 0);
+        if (hidden) app.foreground();
+        else app.ui.recheck();
+        await app.advance(2000);
+        assert.equal(app.probes, 6);
+        assert.equal(app.sockets, 1);
+      });
+  }
   await check('sustained no-route failures in background recheck the path without a fake handoff', {}, async app => {
     app.background();
     app.counters.failures = 0;
@@ -1695,6 +1810,25 @@ async function main() {
     assert.equal(app.sockets, 2);
     assert.equal(app.extensionStops || 0, 0);
     assert.ok(!app.states.includes('Failed'));
+  });
+  await check('queued samples do not postpone the two PID checks on resume', {}, async app => {
+    app.background();
+    app.killExtension();
+    app.sleepMs = 12 * 60 * 1000;
+    app.staleSample();
+    app.foreground();
+    await app.advance(500);
+    app.staleSample();
+    app.staleStatus('Verified');
+    app.staleStatus('PeerAck');
+    await app.advance(750);
+    assert.equal(app.sockets, 1, 'a single missing PID is insufficient');
+    assert.equal(app.probes, 2, 'no requests before replacement');
+    await app.advance(300);
+    app.expect('Connected');
+    assert.equal(app.sockets, 2);
+    assert.equal(app.probes, 4);
+    assert.equal(app.routeChecks, 1);
   });
   await check('resume waits for fresh peer proof despite queued status and an explicit recheck', {}, async app => {
     app.background();
@@ -1769,6 +1903,7 @@ async function main() {
     app.offline = false;
     await app.advance(2600);
     assert.equal(app.detail, '');
+    assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['隧道验证恢复正常', '隧道验证未通过，正在重试']);
     app.expect('Connected');
   });
   await check('manual check after foreground recovery exhausted', {}, async app => {
@@ -1779,10 +1914,12 @@ async function main() {
     await app.advance(20000);
     app.expect('Connected');
     assert.match(app.detail, /HTTPS/);
+    assert.deepEqual(app.ui.incidents.rows.map(r => r.message), ['隧道连续验证失败', '隧道验证未通过，正在重试']);
     app.offline = false;
     app.ui.recheck();
     await app.advance(100);
     assert.equal(app.detail, '');
+    assert.equal(app.ui.incidents.rows[0].message, '隧道验证恢复正常');
     assert.equal(app.sockets, 1);
   });
   await check('recheck uses the new path even with an older probe in flight', {}, async app => {
@@ -2065,7 +2202,7 @@ async function guardTests() {
     assert.equal(app.sockets, 1);
     assert.equal(app.probes, 4);
   });
-  await check('confirmed extension loss after a status outage still recovers once', {}, async app => {
+  await check('confirmed extension loss after a status outage still recovers', {}, async app => {
     app.dropStatus = true;
     await app.advance(45000);
     app.expect('Unconfirmed');
@@ -2079,9 +2216,9 @@ async function guardTests() {
     assert.equal(app.sockets, 2);
     assert.equal(app.extensionStops || 0, 0);
     app.killExtension();
-    await app.advance(12000);
-    app.expect('Failed');
-    assert.equal(app.sockets, 2);
+    await app.advance(16000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 3);
   });
   for (const action of ['disconnect', 'remove', 'revoke', 'guard']) {
     await check('no recovery from unconfirmed status after ' + action,
@@ -2127,46 +2264,132 @@ async function guardTests() {
       });
   }
   for (const card of [false, true]) {
-    await check('recover only one rapid extension loss, card=' + card,
+    await check('bounded immediate, 5 s and 15 s recovery after double confirmation, card=' + card,
       {card, settings: {notify: true}}, async app => {
-        const old = app.requested.session;
-        app.killExtension();
-        if (card) app.lostPeer();
-        await app.advance(7500);
-        app.expect('Connected');
-        assert.notEqual(app.requested.session, old);
-        assert.equal(app.sockets, 2);
-        assert.equal(app.probes, 4);
-        assert.equal(app.notifying, card);
-        assert.equal(app.extensionStops || 0, 0);
+        for (const [i, delay] of [0, 5000, 15000].entries()) {
+          const old = app.requested.session;
+          app.killExtension();
+          app.lostPeer();
+          await app.advance(1300 + delay - 1);
+          assert.equal(app.dispatches, i + 1);
+          if (delay) app.expect('Starting');
+          await app.advance(100);
+          app.expect('Connected');
+          assert.notEqual(app.requested.session, old);
+          assert.equal(app.sockets, i + 2);
+          assert.equal(app.probes, (i + 2) * 2);
+          assert.equal(app.notifying, card);
+          assert.equal(app.extensionStops || 0, 0);
+        }
         app.killExtension();
         await app.advance(50000);
         app.expect('Failed');
-        assert.equal(app.sockets, 2);
+        assert.match(app.detail, /再次退出/);
+        assert.equal(app.sockets, 4);
+        assert.equal(app.dispatches, 4);
         assert.equal(app.notifying, false);
       });
   }
+  for (const action of ['disconnect', 'remove', 'revoke', 'missing', 'replacement', 'mode', 'late-stop']) {
+    await check('cancel pending recovery after ' + action, { card: true, settings: { notify: true } }, async app => {
+      app.killExtension();
+      app.lostPeer();
+      await app.advance(1500);
+      app.killExtension();
+      app.lostPeer();
+      await app.advance(1800);
+      app.expect('Starting');
+      assert.equal(app.notifying, false);
+      if (action === 'disconnect') await app.ui.disconnect();
+      if (action === 'remove') app.removed();
+      if (action === 'revoke') app.staleStatus('Closing');
+      if (action === 'missing') app.live = '';
+      if (action === 'replacement') app.gone = false;
+      if (action === 'mode') app.settings.serviceMode = 'proxy';
+      if (action === 'late-stop') {
+        app.holdInspection = true;
+        await app.advance(5000);
+        await app.ui.disconnect();
+        app.continueInspection();
+      }
+      await app.advance(30000);
+      app.expect('Idle');
+      assert.equal(app.dispatches, 2);
+      assert.equal(app.extensionStops || 0, 0);
+    });
+  }
+  for (const action of ['another-vpn', 'unavailable', 'brief-overlap', 'stop', 'remove']) {
+    await check('check system routes before resuming after ' + action, {}, async app => {
+      app.killExtension();
+      app.otherVpn = action === 'another-vpn' || action === 'brief-overlap';
+      app.routeUnavailable = action === 'unavailable';
+      app.holdRoute = action === 'stop' || action === 'remove';
+      app.lostPeer();
+      await app.advance(1400);
+      assert.equal(app.dispatches, 1);
+      if (action === 'brief-overlap') app.otherVpn = false;
+      if (action === 'stop') await app.ui.disconnect();
+      if (action === 'remove') app.removed();
+      app.continueRoute?.();
+      await app.advance(6000);
+      app.expect(action === 'brief-overlap' ? 'Connected' : (app.holdRoute ? 'Idle' : 'Failed'));
+      assert.equal(app.dispatches, action === 'brief-overlap' ? 2 : 1);
+      assert.equal(app.extensionStops || 0, 0);
+    });
+  }
+  await check('socket close, foreground resume and periodic inspection share one confirmation', {}, async app => {
+    app.background();
+    await app.advance(4100);
+    const before = app.inspections;
+    app.killExtension();
+    app.lostPeer();
+    app.foreground();
+    await app.advance(1100);
+    assert.equal(app.inspections, before + 1);
+    assert.equal(app.dispatches, 1);
+    await app.advance(500);
+    assert.equal(app.inspections, before + 3, 'two checks plus baseline for replacement');
+    assert.equal(app.dispatches, 2);
+    app.expect('Connected');
+  });
+  await check('late owner socket close cannot override a confirmed pending retry', {}, async app => {
+    app.killExtension();
+    app.lostPeer();
+    await app.advance(1500);
+    app.background();
+    app.killExtension();
+    app.foreground();
+    await app.advance(1500);
+    app.expect('Starting');
+    app.lostPeer();
+    await app.advance(5500);
+    app.expect('Connected');
+    assert.equal(app.dispatches, 3);
+    assert.equal(app.extensionStops || 0, 0);
+  });
   await check('rearm recovery only after five verified minutes, then rate limit the next loss', {
     card:true, settings:{notify:true}
   }, async app => {
     app.killExtension();
     app.lostPeer();
-    await app.advance(7500);
+    await app.advance(1500);
     app.expect('Connected');
-    await app.advance(5 * 60 * 1000);
+    await app.advance(5 * 60 * 1000 + 4500); // Next live-PID sample after the stability window.
     app.killExtension();
     app.lostPeer();
-    await app.advance(7500);
+    await app.advance(1500);
     app.expect('Connected');
     assert.equal(app.sockets, 3);
     assert.equal(app.probes, 6);
     assert.equal(app.ui.incidents.rows.filter(r => r.message.includes('验证通过')).length, 2);
     app.killExtension();
     app.lostPeer();
-    await app.advance(50000);
-    app.expect('Failed');
-    assert.equal(app.sockets, 3);
-    assert.equal(app.notifying, false);
+    await app.advance(2000);
+    app.expect('Starting');
+    await app.advance(5000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 4);
+    assert.equal(app.notifying, true);
   });
   await check('delayed discovery cannot turn a short-lived recovery into five healthy minutes', {}, async app => {
     app.background();
@@ -2178,11 +2401,13 @@ async function guardTests() {
     app.killExtension();
     app.sleepMs = 30 * 60 * 1000;
     app.foreground();
-    await app.advance(8500);
-    app.expect('Failed');
-    assert.match(app.detail, /再次退出/);
+    await app.advance(4000);
+    app.expect('Starting');
     assert.equal(app.probes, 4);
     assert.equal(app.sockets, 2);
+    await app.advance(3000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 3);
   });
   await check('a failed replacement cannot restart itself after the stability window', {auto:true}, async app => {
     app.killExtension();
@@ -2201,10 +2426,12 @@ async function guardTests() {
     await app.advance(6 * 60 * 1000);
     app.expect('Unconfirmed');
     app.killExtension();
-    await app.advance(10000);
-    app.expect('Failed');
-    assert.match(app.detail, /再次退出/);
+    app.dropStatus = false;
+    await app.advance(6100);
     assert.equal(app.sockets, 2);
+    await app.advance(5000);
+    app.expect('Connected');
+    assert.equal(app.sockets, 3);
   });
   await check('disconnect wins the foreground PID confirmation race after rearming', {}, async app => {
     app.background();
@@ -2221,7 +2448,7 @@ async function guardTests() {
     assert.equal(app.sockets, 2);
     assert.equal(app.probes, 4);
   });
-  for (const lag of [500, 2100, 3900, 4300]) {
+  for (const lag of [500, 2100, 3900, 4300, 4501, 6200]) {
     await check('process list lags socket closure by ' + lag + 'ms', {card:true}, async app => {
       app.killExtension();
       app.gone = false;
@@ -2234,6 +2461,52 @@ async function guardTests() {
       assert.equal(app.probes, 4);
       assert.equal(app.extensionStops || 0, 0);
       assert.match(app.ui.incidents.rows[0].message, /重连.*验证通过/);
+    });
+  }
+  for (const late of ['first', 'second']) {
+    await check('socket timeout yields to a late ' + late + ' PID observation', { card: true }, async app => {
+      app.killExtension();
+      app.holdInspection = late === 'first';
+      app.lostPeer();
+      await app.advance(1000);
+      app.holdInspection = true;
+      await app.advance(late === 'first' ? 5000 : 6100);
+      app.holdInspection = false;
+      app.continueInspection();
+      await app.advance(3000);
+      app.expect('Connected');
+      assert.equal(app.sockets, 2);
+      assert.equal(app.extensionStops || 0, 0);
+      assert.ok(!app.states.includes('Failed'));
+    });
+  }
+  for (const action of ['disconnect', 'remove', 'timeout']) {
+    await check('bounded final PID check respects ' + action, { card: true }, async app => {
+      app.killExtension();
+      app.gone = false;
+      app.lostPeer();
+      await app.advance(6000);
+      app.gone = true;
+      app.holdInspection = true;
+      await app.advance(800);
+      assert.equal(app.dispatches, 1);
+      assert.ok(!app.states.includes('Stopping'));
+      if (action === 'disconnect') await app.ui.disconnect();
+      if (action === 'remove') {
+        app.removed();
+        app.ui.detach();
+      }
+      if (action === 'timeout') {
+        await app.advance(6000);
+        app.expect('Failed');
+        assert.match(app.detail, /扩展连接已中断/);
+      }
+      app.holdInspection = false;
+      app.continueInspection();
+      await app.advance(30000);
+      assert.equal(app.dispatches, 1);
+      if (action === 'disconnect') app.expect('Idle');
+      if (action === 'remove') assert.equal(app.extensionStops || 0, 0);
     });
   }
   await check('explicit disconnect during death confirmation wins', {}, async app => {
@@ -2357,6 +2630,7 @@ async function guardTests() {
     await app.advance(1);
     expectBlock(app);
     assert.equal(app.probes - probes, 8);
+    assert.equal(app.ui.incidents.rows[0].message, '隧道连续验证失败');
   });
   const bypass = { settings: protectedSettings };
   await check('unexpected IPv6 bypass replaces the proxy, never the system routes', bypass, async app => {

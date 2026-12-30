@@ -5,7 +5,7 @@ import { fileIo, picker } from '@kit.CoreFileKit';
 import core from 'libhiddify.so';
 import { copyProfileText, saveTextFile } from '../profiles/ProfileOutput';
 import { appReport, combinedLogs, defaultLogs, exitDetails, exitTitle, filterLogs, eventTime, logLine, normalizeLog,
-  LEVELS, SOURCES, SIZES, LogOptions, LogReply, LogPage, SessionEvent } from '../profiles/Journal';
+  eventDay, GROUPS, LEVELS, SOURCES, SIZES, LogOptions, LogReply, LogPage, SessionEvent } from '../profiles/Journal';
 import { nodeMaterial } from './Material';
 
 class LogSource implements IDataSource {
@@ -65,6 +65,8 @@ async function saveReport(ctx: common.UIAbilityContext, archive: string): Promis
 @Component
 export struct HdyLog {
   @Prop @Watch('eventsChanged') events: SessionEvent[];
+  @Prop @Watch('historyChanged') incidentVersion: number = 0;
+  incidents: () => SessionEvent[] = (): SessionEvent[] => [];
   @Prop connected: boolean;
   @Prop @Watch('logVisibility') foreground: boolean;
   onClear: () => void = (): void => {};
@@ -77,6 +79,8 @@ export struct HdyLog {
   @State private remaining: number = 0;
   @State private count: number = 0;
   @State private query: string = '';
+  @State private day: string = '';
+  @State private group: number = -1;
   @State private expanded: boolean = false;
   @State private busy: boolean = false;
   @State private exporting: boolean = false;
@@ -84,6 +88,8 @@ export struct HdyLog {
   private source: LogSource = new LogSource();
   private snapshot: SessionEvent[] = [];
   private nativeRows: SessionEvent[] = [];
+  private coreHistory: SessionEvent[] = [];
+  private appHistory: SessionEvent[] = [];
   private version: string = '';
   private mounted: boolean = false;
   private timer: number = -1;
@@ -92,6 +98,7 @@ export struct HdyLog {
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.appHistory = this.incidents();
     this.logVisibility();
   }
 
@@ -127,7 +134,7 @@ export struct HdyLog {
     const raw = JSON.stringify({ op: op, dir: this.context().filesDir, query: value,
       id: op === 'logGet' ? this.version : '', settings: options ? JSON.stringify(options) :
         (op === 'logArchive' ? this.reportConfig() : ''),
-      content: op === 'logArchive' ? appReport(this.events) : '' });
+      content: op === 'logArchive' ? appReport(this.events, this.incidents()) : '' });
     const output: Promise<string> = core.command(raw);
     const reply = JSON.parse(await output) as LogReply;
     if (reply.code !== 0 || !reply.journal) {
@@ -142,6 +149,8 @@ export struct HdyLog {
       this.version = page.version;
       this.prefs = page.settings;
       this.nativeRows = (page.rows ?? []).map(normalizeLog);
+      this.coreHistory = (page.history ?? []).map(normalizeLog);
+      this.coreHistory.forEach((row: SessionEvent): void => { row.group = 2; });
       if (this.paused) {
         this.filter();
       } else {
@@ -176,15 +185,22 @@ export struct HdyLog {
     }
   }
 
+  private historyChanged(): void {
+    if (this.mounted) {
+      this.appHistory = this.incidents();
+      this.eventsChanged();
+    }
+  }
+
   private eventsChanged(): void {
     if (!this.paused) {
-      this.snapshot = combinedLogs(this.events, this.nativeRows, this.prefs);
+      this.snapshot = combinedLogs(this.events, this.nativeRows, this.prefs, this.appHistory.concat(this.coreHistory));
       this.filter();
     }
   }
 
   private filter(): void {
-    const result = filterLogs(this.snapshot, this.prefs, this.query);
+    const result = filterLogs(this.snapshot, this.prefs, this.query, this.day, this.group);
     this.count = result.length;
     this.source.replace(result);
   }
@@ -217,6 +233,8 @@ export struct HdyLog {
       const output = await this.invoke(op, field === 'trace' || field === 'stop' ? field : '', opts);
       if (field === 'clear') {
         this.snapshot = [];
+        this.appHistory = [];
+        this.day = '';
         this.onClear();
       }
       if (this.mounted && output.journal) {
@@ -292,9 +310,45 @@ export struct HdyLog {
   sourceMenu() {
     Menu() {
       ForEach(SOURCES, (name: string, index: number) => {
-        MenuItem({ content: name }).selected(this.prefs.source === index).selectIcon(true)
-          .id('hdy-log-source-' + index).onClick((): void => { this.set('source', index); })
+        MenuItem({ content: name }).selected(this.group < 0 && this.prefs.source === index).selectIcon(true)
+          .id('hdy-log-source-' + index).onClick((): void => {
+            this.group = -1;
+            this.set('source', index);
+          })
       }, (name: string): string => name)
+      ForEach(GROUPS, (name: string, index: number) => {
+        MenuItem({ content: name }).selected(this.group === index).selectIcon(true)
+          .id('hdy-log-group-' + index).onClick((): void => {
+            this.group = index;
+            this.filter();
+          })
+      }, (name: string): string => name)
+    }
+  }
+
+  private dates(): string[] {
+    const days: string[] = [''];
+    let start = Number.MAX_SAFE_INTEGER;
+    for (const row of this.snapshot) {
+      if (row.at < start) {
+        const date = new Date(Math.floor(row.at / 1000));
+        days.push(eventDay(row.at));
+        start = date.setHours(0, 0, 0, 0) * 1000;
+      }
+    }
+    return days;
+  }
+
+  @Builder
+  dayMenu() {
+    Menu() {
+      ForEach(this.dates(), (date: string) => {
+        MenuItem({ content: date || '全部日期' }).selected(this.day === date).selectIcon(true)
+          .id('hdy-log-day-' + (date || 'all')).onClick((): void => {
+            this.day = date;
+            this.filter();
+          })
+      }, (date: string): string => date || 'all')
     }
   }
 
@@ -358,7 +412,7 @@ export struct HdyLog {
         .id('hdy-log-export').enabled(!this.exporting)
         .fontColor($r('app.color.ui_control')).backgroundColor($r('app.color.ui_accent'))
         .onClick((): void => { this.export(); })
-      Text('包含连接选项、脱敏事件和最近三份日志，仅保存到所选位置。')
+      Text('包含连接选项、全部留存的关键事件和近期脱敏日志，不受筛选条件影响。')
         .fontColor($r('app.color.ui_secondary')).fontSize(13).width('100%')
     }.width('100%').padding(14).enabled(!this.busy)
     .backgroundColor(this.surface ? Color.Transparent : $r('app.color.ui_surface')).systemMaterial(this.surface)
@@ -403,14 +457,20 @@ export struct HdyLog {
         })
       }.width('100%')
       Row({ space: 6 }) {
-        Button(SOURCES[this.prefs.source] + '  ▾').fontSize(14).height(42)
+        Button((this.group < 0 ? SOURCES[this.prefs.source] : GROUPS[this.group]) + ' ▾').fontSize(14).height(42)
+          .padding({ left: 8, right: 8 }).layoutWeight(1)
           .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
           .bindMenu(this.sourceMenu).id('hdy-log-source')
-        Button((this.prefs.level === 0 ? '全部级别' : LEVELS[this.prefs.level]) + '  ▾').fontSize(14).height(42)
+        Button((this.prefs.level === 0 ? '全部级别' : LEVELS[this.prefs.level]) + ' ▾').fontSize(14).height(42)
+          .padding({ left: 8, right: 8 }).layoutWeight(1)
           .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
           .bindMenu(this.levelMenu).id('hdy-log-level')
+        Button((this.day ? this.day.slice(5) : '全部日期') + ' ▾').fontSize(14).height(42)
+          .padding({ left: 8, right: 8 }).layoutWeight(1)
+          .backgroundColor($r('app.color.ui_container')).fontColor($r('app.color.ui_accent'))
+          .bindMenu(this.dayMenu).id('hdy-log-day').accessibilityText(this.day || '全部日期')
         Text(this.remaining > 0 && !this.expanded ? this.clock() : this.count + ' 条').fontSize(13)
-          .fontColor($r('app.color.ui_secondary')).layoutWeight(1).textAlign(TextAlign.End).id('hdy-log-count')
+          .fontColor($r('app.color.ui_secondary')).textAlign(TextAlign.End).id('hdy-log-count')
       }.width('100%').enabled(!this.busy)
       List({ space: 6 }) {
         if (this.prefs.previous && exitDetails(this.prefs)) {
@@ -442,7 +502,7 @@ export struct HdyLog {
           ListItem() {
             this.row(entry)
           }
-        }, (item: SessionEvent): string => item.id.toString())
+        }, (item: SessionEvent): string => item.source + '-' + item.id)
       }.layoutWeight(1).width('100%').scrollBar(BarState.Off).cachedCount(5)
       if (this.connected) {
         Button('检查连接').id('hdy-recheck').width('100%').height(48).fontSize(16)

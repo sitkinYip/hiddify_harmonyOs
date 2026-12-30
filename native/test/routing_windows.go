@@ -260,8 +260,8 @@ func testRouting() error {
 		return fmt.Errorf("routing session failed, code %d", code)
 	}
 	defer s.close()
-	// A reload request ends before the new file watchers do. Check that the
-	// old snapshot is retired and only the active generation survives.
+	// Snapshots are session-owned, not watched. A hot reload must retire
+	// the old generation and keep the current generation after it returns.
 	pattern := filepath.Join(root, ".session-*.srs")
 	before, err := filepath.Glob(pattern)
 	if err != nil || len(before) == 0 {

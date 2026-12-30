@@ -96,12 +96,20 @@ function simulation() {
   s.activate = id => [...s.active].forEach(fn => fn({id}));
   s.cancel = id => [...s.watchers].forEach(listener => listener({ id, reason: 1, detailedReason: 3 }));
   s.observe = () => {
+    const files = new Map();
     const fileIo = {
       OpenMode: {WRITE_ONLY:1, CREATE:2, TRUNC:4},
-      readTextSync: () => s.journal ?? '',
-      openSync: () => ({fd:1}),
-      writeSync: (_, data) => { s.journal = data; },
-      closeSync() {}
+      accessSync: path => files.has(path),
+      readTextSync: path => files.get(path) ?? '',
+      openSync: path => ({fd:path}),
+      writeSync: (path, data) => { files.set(path,data); return data.length; },
+      closeSync() {},
+      renameSync: (temp,path) => {
+        files.set(path,files.get(temp));
+        files.delete(temp);
+        s.journal = files.get(path);
+      },
+      unlinkSync: path => files.delete(path)
     };
     const logModule = {}, noticeModule = {};
     new Function('exports', 'require', incidentsJs)(logModule, () => ({ fileIo }));
@@ -117,7 +125,7 @@ function simulation() {
     s.incidents = s.read();
     s.notice = new noticeModule.TunnelNotice();
     s.notice.onRemoved = reason => s.incidents.noticeLost(reason);
-    s.notice.onSuspension = (suspended, reason) => s.incidents.noticeSuspension(suspended, reason);
+    s.notice.onSuspension = (...args) => s.incidents.noticeSuspension(...args);
     s.enable = () => s.notice.enable('test.local', true, false, 'PRIVATE', context);
     s.progress = [];
   };
@@ -214,6 +222,34 @@ function simulation() {
     await s.notice.close();
   }
   console.log('PASS transfer task incident categories, persisted redaction and no repost');
+  for (const managed of [true, false]) {
+    const s = simulation();
+    s.observe();
+    if (!managed) s.progress = undefined;
+    await s.enable();
+    s.now = 4000;
+    s.notice.sample(10, 20);
+    await flush();
+    s.now = 5000;
+    s.notice.sample(11, 20); // activity, throttled before publish
+    s.now = 9000;
+    const emit = state => [...s.paused].forEach(fn => fn({continuousTaskId:1, suspendState:state,
+      suspendReason:12, suspendMessage:{reason:11, message:'PRIVATE'}}));
+    emit(true);
+    emit(true);
+    const row = s.read().rows[0];
+    assert.deepEqual([row.age, row.progressAge, row.idle], [9,5,4]);
+    assert.doesNotMatch(s.journal, /PRIVATE/);
+    assert.equal(JSON.parse(s.journal)[0].code, 44);
+    emit(false);
+    s.activate(1);
+    assert.equal(s.read().rows.length, 2);
+    s.suspend(1,19);
+    assert.ok(JSON.parse(s.journal).some(item => item.code === 45));
+    assert.equal(s.starts.length,1);
+    await s.notice.close();
+    assert.equal(s.paused.size + s.active.size + s.watchers.size,0);
+  }
   for (const managed of [true, false]) {
     const s = simulation();
     if (managed) s.progress = [];
@@ -361,6 +397,33 @@ function simulation() {
     s.check();
   }
   console.log('PASS managed notification ID never used for system-only template updates');
+  for (const managed of [false, true]) {
+    const s = simulation();
+    if (managed) s.progress = [];
+    s.task.style = {names:'fixture-a',speed:true};
+    assert.ok(await s.start());
+    s.advance(0,0,0);
+    s.advance(3000,0,0);
+    await flush();
+    const count = () => managed ? s.progress.length : s.publications.length;
+    const base = count();
+    s.task.style = {names:'fixture-a',speed:true};
+    s.advance(3000,0,0);
+    await flush();
+    assert.equal(count(), base, 'same idle presentation');
+    s.task.style = {names:'fixture-b',speed:true};
+    s.advance(3000,0,0);
+    await flush();
+    assert.equal(count(),base+1);
+    s.task.style = {names:'',speed:false};
+    s.advance(3000,0,0);
+    await flush();
+    const visible = managed ? s.progress.at(-1).progressInfo : s.publications.at(-1).template.data;
+    assert.equal(visible.title,'VPN');
+    assert.doesNotMatch(visible.fileName,/fixture-/);
+    await s.task.close();
+    s.check();
+  }
   {
     const s = simulation();
     s.progress = [];
@@ -371,7 +434,7 @@ function simulation() {
       await flush();
     }
     assert.equal(s.starts.length, 1);
-    assert.equal(s.progress.length, 241);
+    assert.equal(s.progress.length, 13, 'initial view plus at most one unchanged view per minute');
     assert.ok(s.progress.every(p => p.continuousTaskId === 1 && !('progressValue' in p.progressInfo)));
     s.progressError = 9800005;
     s.advance(3000, 2, 4);

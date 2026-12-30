@@ -21,7 +21,13 @@ $mapping["$monitor\ohos_health.go"] =
     (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\health_monitoring.go").Path
 $monitorSource = [IO.File]::ReadAllText("$monitor\outbound_monitoring.go")
 $hooks = @{
-    'type OutboundMonitoring struct {' = "type OutboundMonitoring struct {`n`tharmony *HarmonyHealth"
+    # :disabled is the port's explicit opt-out. Keep the registry and
+    # selector observers, but neither a second scheduler nor on-demand
+    # tests of that marker as if it were an actual URL.
+    'type OutboundMonitoring struct {' = "type OutboundMonitoring struct {`n`tharmony *HarmonyHealth`n`tharmonyPassive bool"
+    'm.urls.Store(&urls)' = 'm.urls.Store(&urls)' + "`n`t" + 'm.harmonyPassive = len(urls) == 1 && urls[0] == ":disabled"'
+    'case adapter.StartStatePostStart:' = "case adapter.StartStatePostStart:`n`t`tif m.harmonyPassive { return nil }"
+    'func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {' = "func (m *OutboundMonitoring) enqueueTask(task *testTask) bool {`n`tif m.harmonyPassive { return false }"
     'go m.executeTask(task)' = "if m.harmony != nil { return m.harmony.dispatch(task) }`n`t`tgo m.executeTask(task)"
     'm.learnIpInfo(tag, out, known.IpInfo' = "if m.harmony != nil { return his, nil }`n`tm.learnIpInfo(tag, out, known.IpInfo"
     'done := make(chan struct{})' = "done := make(chan struct{})`n`tm.harmony.childStarted()"
@@ -112,6 +118,21 @@ foreach ($anchor in $observerHooks.Keys) {
 $generated = Join-Path $OutDir 'hdy-dial-observer.go'
 [IO.File]::WriteAllText($generated, $observerSource, [Text.UTF8Encoding]::new($false))
 $mapping[$observer] = $generated
+# ArkTS replaces the active policy on updates. The binary copies made by
+# routing.go:ruleSnapshot are immutable until their owning context ends.
+# Keep the initial load, mutable local watchers and remote updater intact.
+$rule = "$Core\hiddify-sing-box\route\rule"
+$updater = "$rule\rule_set_updater.go"
+$updaterSource = [IO.File]::ReadAllText($updater)
+$anchor = 'if typedRuleSet.path != "" {'
+if ($updaterSource.IndexOf($anchor) -lt 0 -or $updaterSource.IndexOf($anchor) -ne $updaterSource.LastIndexOf($anchor)) {
+    throw 'Review local rule-set watcher selection against the pinned source.'
+}
+$generated = Join-Path $OutDir 'hdy-rule-set-updater.go'
+$selection = 'if typedRuleSet.path != "" && !typedRuleSet.harmonySnapshot() {'
+[IO.File]::WriteAllText($generated, $updaterSource.Replace($anchor, $selection), [Text.UTF8Encoding]::new($false))
+$mapping[$updater] = $generated
+$mapping["$rule\ohos_snapshot.go"] = (Resolve-Path -LiteralPath "$PSScriptRoot\..\native\overlay\snapshot_rule.go").Path
 # Only the system stack's private TCP forwarders need a route back into
 # the protected process's VPN. The mixed stack shares these two listeners.
 $tun = Join-Path $Core 'hiddify-sing-box\replace\sing-tun'

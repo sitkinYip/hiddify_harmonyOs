@@ -72,6 +72,10 @@ class Owner {
 
 let owner: Owner | undefined = undefined;
 
+export function ownsVpnSession(session: string): boolean {
+  return owner?.session === session;
+}
+
 export async function holdOwner(filesDir: string, session: string, onLost: () => void): Promise<void> {
   releaseOwner();
   const instance = new Owner(filesDir, session);

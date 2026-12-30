@@ -58,9 +58,11 @@ const incidents = {};
 const memory = new Map();
 const fileIo = {
   OpenMode:{WRITE_ONLY:1, CREATE:2, TRUNC:4},
+  accessSync: file => memory.has(file),
   readTextSync: file => memory.get(file) ?? '',
   openSync: file => ({fd:file}),
   writeSync: (file, data) => { memory.set(file, data); return data.length; },
+  renameSync: (temp, file) => { memory.set(file, memory.get(temp)); memory.delete(temp); },
   closeSync() {}, unlinkSync: file => memory.delete(file)
 };
 const incidentCode = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/vpn/VpnIncidents.ets'), 'utf8');
@@ -72,16 +74,16 @@ history.open('/private');
 for (let i = 0; i < 24; ++i) history.failure('PRIVATE_TEXT ' + i);
 history.failure('VPN 扩展无响应，请重试');
 history.noticeLost();
-assert.equal(memory.size, 1);
-const [filename, raw] = [...memory][0];
-assert.doesNotMatch(raw, /PRIVATE_TEXT|VPN|[\u4e00-\u9fff]/);
+assert.equal(memory.size, 2);
+const filename = '/private/hdy-vpn-incidents.json';
+assert.doesNotMatch([...memory.values()].join(''), /PRIVATE_TEXT|VPN|[\u4e00-\u9fff]/);
 const reload = new incidents.VpnIncidents();
 reload.open('/private');
-assert.equal(reload.rows.length, 16);
+assert.equal(reload.rows.length, 26);
 assert.match(reload.rows[0].message, /通知/);
 assert.match(reload.rows[1].message, /扩展无响应/);
 assert.equal(reload.rows[1].kind, 7);
-assert.ok(new Set(reload.rows.map(item => item.id)).size === 16);
+assert.ok(new Set(reload.rows.map(item => item.id)).size === 26);
 assert.doesNotMatch(JSON.stringify(reload.rows), /PRIVATE_TEXT/);
 assert.deepEqual(journal.combinedLogs(reload.rows, [], {...setup, since:reload.rows[0].at}), []);
 reload.clear();
@@ -96,6 +98,7 @@ memory.set(filename, '[{"code":-1,"at":2},{"code":1,"at":0,"message":"PRIVATE_TE
 const corrupt = new incidents.VpnIncidents();
 corrupt.open('/private');
 assert.deepEqual(corrupt.rows, []);
+corrupt.clear();
 console.log('PASS bounded numeric VPN failure history, reason labels, redaction, malformed storage and clear');
 console.log('PASS sources, levels, search, 1000/2500/5000 rows, clear, last exit and export allowlist');
 
@@ -164,6 +167,7 @@ assert.equal(reload.rows.length, 7);
 console.log('PASS VPN system reports: process identity, deferred delivery, deduplication, stop and privacy');
 
 // v0.1.2 stored only two broad buckets. Preserve their severity and meaning.
+memory.clear();
 memory.set(filename, JSON.stringify([
   {code:102,at:20,pssKB:'PRIVATE',rssKB:{raw:'PRIVATE'}},
   {code:103,at:19}, {code:115,at:18}, {code:118,at:17}
@@ -196,8 +200,9 @@ for (const [i,[reason,label]] of reasons.entries()) {
 const saved = new incidents.VpnIncidents();
 saved.open('/private');
 assert.deepEqual(saved.rows, upgraded.rows);
-assert.deepEqual(Object.keys(JSON.parse(memory.get(filename))[0]).sort(), ['at','code','pssKB','rssKB']);
-assert.doesNotMatch(JSON.stringify([upgraded.rows, messages, ...memory.values()]), /PRIVATE|test\.local/);
+const newFile = [...memory.keys()].find(name => name !== filename && JSON.parse(memory.get(name)).some(row => row.code === 119));
+assert.deepEqual(Object.keys(JSON.parse(memory.get(newFile))[0]).sort(), ['at','code','pssKB','rssKB']);
+assert.doesNotMatch(JSON.stringify([upgraded.rows, messages, memory.get(newFile)]), /PRIVATE|test\.local/);
 assert.deepEqual(JSON.parse(journal.appReport(upgraded.rows)),
   upgraded.rows.map(({at,level,kind}) => ({at,level,kind})));
 for (const [i,bad] of [0, -1, 1.5, 2147483648, '123 KB','1e3','-12','private',{},true,null].entries()) {
@@ -210,6 +215,87 @@ assert.equal(upgraded.rows[0].level, 3);
 assert.doesNotMatch(upgraded.rows[0].message, /PSS/);
 monitor.stop();
 console.log('PASS VPN memory reports: legacy codes, OS pressure vs process limits, safe KB fields and ZIP labels');
+
+// Each 24-hour bucket is split by event family. A burst in one must not
+// rotate other families or the previous seven complete days.
+memory.clear();
+const realNow = Date.now;
+const dayMs = 86400000;
+const anchor = Date.UTC(2026, 11, 6, 9);
+const reopen = () => {
+  const instance = new incidents.VpnIncidents();
+  instance.open('/private');
+  return instance;
+};
+try {
+  let now = anchor;
+  Date.now = () => now;
+  const stream = reopen();
+  for (let d=0; d<8; ++d) {
+    now = anchor + dayMs*d;
+    stream.systemFault(incidents.VpnFault.LowMemoryKill, now-1, 98304);
+    stream.network('failed');
+    stream.noticeSuspension(true,11,460,34,8);
+  }
+  for (let i=0; i<270; ++i) stream.noticeLost(12);
+  const recent = reopen();
+  const retained = recent.rows;
+  assert.equal(retained.filter(item=>item.group===1).length,8);
+  assert.equal(retained.filter(item=>item.group===2).length,8);
+  assert.equal(retained.filter(item=>item.group===3).length,7+256);
+  assert.ok(retained.some(item=>item.at>=now*1000 && item.reportKind===244));
+  assert.match(retained.find(item=>item.reportKind===244).message,/不合规.*460 秒.*34 秒.*8 秒/);
+  const prior = journal.eventDay(anchor*1000);
+  assert.match(journal.logLine(retained.at(-1)), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
+  const sample = {id:-1,at:1,source:2,kind:0,level:2,message:'同网重连',group:2};
+  const merged = journal.combinedLogs([], [sample], {...setup,capacity:1}, [...retained,sample]);
+  assert.equal(merged.length,retained.length+1, 'a route event should appear only once');
+  assert.equal(journal.filterLogs(merged,setup,'',prior,0).length,3);
+  assert.equal(journal.filterLogs(merged,setup,'',prior,1).length,1);
+  assert.equal(journal.filterLogs(merged,setup,'',prior,2).length,1);
+  assert.equal(journal.filterLogs(merged,setup,'',prior,3).length,1);
+  assert.equal(journal.filterLogs(merged,setup,prior).length,3);
+  const report = JSON.parse(journal.appReport(Array(5000).fill(event),retained));
+  assert.equal(report.length,5000+retained.length);
+  assert.equal(report.at(-1).kind,119);
+  assert.equal(report.find(item=>item.kind===244).progressAge,34);
+  assert.doesNotMatch(JSON.stringify(report), /private-fixture|pss|rss|message|[\u4e00-\u9fff]/i);
+  const labels = goCode.match(/var incidentKinds = \[\.\.\.\]string\{([^}]+)\}/)[1].match(/"[^"]+"/g);
+  const names = incidentCode.match(/const LABELS: string\[\] = \[([^\]]+)\]/)[1].match(/'[^']+'/g);
+  assert.deepEqual(labels.map(v=>v.slice(1,-1)),names.map(v=>v.slice(1,-1)));
+  // Simulated interrupted write followed by a failed rename. Keep the
+  // previous durable record even though this process sees the latest one.
+  const normalWrite = fileIo.writeSync, normalRename = fileIo.renameSync;
+  fileIo.writeSync = (file,data) => normalWrite(file,data.slice(0,7));
+  recent.network('offline');
+  fileIo.writeSync = normalWrite;
+  fileIo.renameSync = () => { throw new Error('test'); };
+  recent.network('online');
+  fileIo.renameSync = normalRename;
+  assert.deepEqual(reopen().rows,retained);
+  assert.ok([...memory.keys()].every(k=>!k.endsWith('.tmp')));
+  now += dayMs;
+  recent.network('recovered');
+  recent.network('PRIVATE');
+  recent.mainExit({previous:6,previousKind:2,previousAt:now-1});
+  recent.mainExit({previous:6,previousKind:2,previousAt:now-1});
+  recent.mainExit({previous:11,previousAt:now-2});
+  recent.noticeSuspension(true,19);
+  recent.noticeSuspension(true,9,-1,0,999999999);
+  const later = reopen();
+  assert.ok(later.rows.every(item=>item.at > anchor*1000+100000));
+  assert.equal(later.rows.filter(item=>item.message.includes('主应用')).length,1);
+  assert.match(later.rows.find(item=>item.message.includes('主应用')).message,/内存超限/);
+  assert.match(later.rows[0].message,/原因 9 · 距进度更新 0 秒$/);
+  assert.match(later.rows[1].message,/用户授权/);
+  assert.equal(later.rows[2].level,2);
+  later.clear();
+  assert.equal(memory.size,0);
+  assert.deepEqual(reopen().rows,[]);
+} finally {
+  Date.now = realNow;
+}
+console.log('PASS 8 daily buckets, independent categories, dates, source deduplication, atomic writes and numeric export');
 
 async function checkLaunch() {
   const index = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
@@ -228,6 +314,7 @@ async function checkLaunch() {
   const page = new Function('AppStorage','core','exitTitle','exitDetails', js + '\nreturn new Page();')(
     storage, core, journal.exitTitle, journal.exitDetails);
   Object.assign(page, {active:true,visible:true, inputContext: () => ({filesDir:'/private'}),
+    controller: { incidents:{ open() {}, mainExit(record) { assert.deepEqual(record,historical); } } },
     getUIContext: () => ({showAlertDialog: dialog => dialogs.push(dialog)}), record: text => events.push(text)});
   await page.openJournal();
   await page.openJournal();
